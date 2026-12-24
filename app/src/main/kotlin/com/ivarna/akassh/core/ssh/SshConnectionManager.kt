@@ -1,0 +1,355 @@
+package com.ivarna.akassh.core.ssh
+
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.KnownHostsStore
+import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.Session
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * The hosts to connect to for [target], outermost jump host first and [target] last.
+ *
+ * @throws IllegalArgumentException if a jump host is missing or the jumps go in a circle
+ */
+fun resolveJumpChain(target: HostProfile, lookup: HostLookup): List<HostProfile> {
+    val chain = ArrayDeque(listOf(target))
+    val visited = mutableSetOf(target.id)
+    var jumpId = target.jumpHostId
+    while (!jumpId.isNullOrBlank()) {
+        val from = chain.first().displayTitle
+        require(visited.add(jumpId)) { "The jump hosts of ${target.displayTitle} go in a circle at $from" }
+        val jump = requireNotNull(lookup.findHost(jumpId)) { "The jump host of $from no longer exists" }
+        chain.addFirst(jump)
+        jumpId = jump.jumpHostId
+    }
+    return chain.toList()
+}
+
+/** An established SSH connection, as the pool sees it. */
+internal interface SshLink {
+    val session: Session
+    val remoteAddress: String
+    val isConnected: Boolean
+
+    /**
+     * Returns true if a [probe] is needed for the change to take effect: with keepalives off, the
+     * reader waits without a timeout and only looks at the interval again once something arrives.
+     */
+    fun setKeepAliveSeconds(seconds: Int): Boolean
+
+    /** Sends one keepalive, which the server answers. Network I/O. */
+    fun probe()
+
+    /** Network I/O. */
+    fun disconnect()
+}
+
+/** Connects a single hop, through the session of the previous one (`via`) if there is one. */
+internal fun interface SshDialer {
+    suspend fun dial(
+        profile: HostProfile,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        options: SshConnectOptions,
+        via: SshSessionLease?,
+    ): SshLink
+}
+
+/**
+ * Shares one SSH connection per saved host between everything that uses it.
+ *
+ * Hosts that aren't saved (quick connect) get a connection of their own. Every hop of a ProxyJump
+ * chain is pooled like any other host, and a connection holds a lease on the hop it runs through.
+ *
+ * Closing leases, [closeAll] and [updateKeepAliveForAll] return at once and may be called on the
+ * main thread; the network work happens in the background.
+ */
+class SshConnectionManager internal constructor(
+    private val dialer: SshDialer,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : SshConnector {
+
+    constructor(knownHosts: KnownHostsStore) : this(JschDialer(HostKeyVerifier(knownHosts)))
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    /** Per host: held while connecting, so that a second user waits for the first one's connection. */
+    private val connectLocks = ConcurrentHashMap<String, Mutex>()
+
+    // A plain monitor, as closing a lease can't suspend. Only ever held for a few field accesses.
+    private val stateLock = Any()
+
+    /** The connections new users may share, by host id. */
+    private val pool = HashMap<String, PooledConnection>()
+
+    /** Every open connection, also unshared and superseded ones; jump hosts before their targets. */
+    private val live = LinkedHashSet<PooledConnection>()
+
+    private var closeCount = 0
+    private var keepAlivePolicy: SshConnectOptions? = null
+    private var keepAlivePolicyCount = 0
+
+    /** @throws IllegalArgumentException for an unusable jump host chain, see [resolveJumpChain] */
+    override suspend fun acquire(
+        profile: HostProfile,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        options: SshConnectOptions,
+    ): SshSessionLease {
+        val chain = resolveJumpChain(profile, lookup)
+        val hops = chain.mapIndexed { index, host ->
+            Hop(
+                profile = host,
+                poolKey = host.id.takeIf { it.isNotBlank() && lookup.findHost(it) != null },
+                route = chain.take(index + 1).map { "${it.username}@${canonicalHostKeyId(it.hostname, it.port)}" },
+            )
+        }
+        val started = synchronized(stateLock) { Snapshot(closeCount, keepAlivePolicyCount) }
+
+        // The connected hop closest to the target saves everything before it. From there, one hop at
+        // a time and holding only that hop's lock.
+        var lease: SshSessionLease? = null
+        var connected = hops.size
+        while (connected > 0) {
+            lease = reuse(hops[connected - 1])
+            if (lease != null) break
+            connected--
+        }
+        for (hop in hops.drop(connected)) {
+            lease = connect(hop, lease, started, lookup, interaction, options)
+        }
+        return checkNotNull(lease)
+    }
+
+    override suspend fun execCommand(
+        profile: HostProfile,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        command: String,
+        timeoutMs: Long,
+        options: SshConnectOptions,
+    ): SshExecResult {
+        val lease = acquire(profile, lookup, interaction, options)
+        try {
+            return withContext(ioDispatcher) { exec(lease, command, timeoutMs) }
+        } finally {
+            lease.close()
+        }
+    }
+
+    /** Applies a new keepalive policy to every connection, also to those still being set up. */
+    fun updateKeepAliveForAll(isInBackground: Boolean, foregroundSeconds: Int, backgroundSeconds: Int) {
+        val policy = SshConnectOptions(
+            foregroundKeepAliveSeconds = foregroundSeconds,
+            backgroundKeepAliveSeconds = backgroundSeconds,
+            isInBackground = isInBackground,
+        )
+        val connections = synchronized(stateLock) {
+            keepAlivePolicy = policy
+            keepAlivePolicyCount++
+            live.toList()
+        }
+        connections.forEach { setKeepAlive(it, policy.effectiveKeepAliveSeconds(it.profile.keepAliveSeconds)) }
+    }
+
+    /** Disconnects everything; attempts that are still connecting fail once they get through. */
+    fun closeAll() {
+        val connections = synchronized(stateLock) {
+            closeCount++
+            pool.clear()
+            live.toList().also { all ->
+                all.forEach { it.isClosed = true }
+                live.clear()
+            }
+        }
+        // Targets first, while the hosts they run through can still carry the goodbye.
+        scope.launch { connections.asReversed().forEach { it.tearDown() } }
+    }
+
+    private suspend fun connect(
+        hop: Hop,
+        via: SshSessionLease?,
+        started: Snapshot,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        options: SshConnectOptions,
+    ): SshSessionLease {
+        var parent = via
+        try {
+            return withConnectLock(hop.poolKey) {
+                reuse(hop) ?: run {
+                    val link = dialer.dial(hop.profile, lookup, interaction, options, via)
+                    // Nothing below suspends, so a cancellation can't lose the connection.
+                    val connection = PooledConnection(hop, link, via)
+                    val lease = register(connection, started)
+                    if (lease == null) {
+                        scope.launch { runCatching { link.disconnect() } }
+                        throw IOException("The connection was closed")
+                    }
+                    parent = null
+                    lease
+                }
+            }
+        } finally {
+            // Failed, or someone else connected this hop in the meantime.
+            parent?.close()
+        }
+    }
+
+    private suspend fun <T> withConnectLock(poolKey: String?, block: suspend () -> T): T {
+        if (poolKey == null) return block()
+        return connectLocks.getOrPut(poolKey) { Mutex() }.withLock { block() }
+    }
+
+    /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
+    private fun reuse(hop: Hop): SshSessionLease? = synchronized(stateLock) {
+        val connection = hop.poolKey?.let { pool[it] } ?: return null
+        // The route differs once the host, or a jump host before it, was edited. Leases that are
+        // out keep the old connection until they close.
+        if (!connection.link.isConnected || connection.hop.route != hop.route) {
+            pool.remove(hop.poolKey)
+            return null
+        }
+        connection.leases++
+        Lease(connection, hop.profile)
+    }
+
+    /** Null if [closeAll] ran since the connection attempt [started]. */
+    private fun register(connection: PooledConnection, started: Snapshot): SshSessionLease? {
+        val changedPolicy = synchronized(stateLock) {
+            if (closeCount != started.closeCount) return null
+            connection.leases++
+            live += connection
+            connection.hop.poolKey?.let { pool[it] = connection }
+            keepAlivePolicy.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
+        }
+        if (changedPolicy != null) {
+            setKeepAlive(connection, changedPolicy.effectiveKeepAliveSeconds(connection.profile.keepAliveSeconds))
+        }
+        return Lease(connection, connection.profile)
+    }
+
+    private fun release(connection: PooledConnection) {
+        synchronized(stateLock) {
+            if (--connection.leases > 0 || connection.isClosed) return
+            connection.isClosed = true
+            live -= connection
+            val poolKey = connection.hop.poolKey
+            if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
+        }
+        scope.launch { connection.tearDown() }
+    }
+
+    private fun setKeepAlive(connection: PooledConnection, seconds: Int) {
+        if (connection.link.setKeepAliveSeconds(seconds.coerceAtLeast(0))) {
+            // Fails when the connection died in the meantime, which its reader reports.
+            scope.launch { runCatching { connection.link.probe() } }
+        }
+    }
+
+    private suspend fun exec(lease: SshSessionLease, command: String, timeoutMs: Long): SshExecResult {
+        val stdout = BoundedOutput(MAX_EXEC_OUTPUT_BYTES)
+        val stderr = BoundedOutput(MAX_EXEC_OUTPUT_BYTES)
+        val channel = lease.session.openChannel("exec") as? ChannelExec
+            ?: throw IOException("Couldn't open a command channel")
+        try {
+            channel.setCommand(command)
+            channel.setInputStream(null)
+            channel.setOutputStream(stdout)
+            channel.setErrStream(stderr)
+            withTimeoutOrNull(timeoutMs) {
+                runInterruptible { channel.connect(timeoutMs.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()) }
+                // Closed comes after all output and the exit status.
+                while (!channel.isClosed) delay(EXEC_POLL_MS)
+                true
+            } ?: throw SocketTimeoutException("The command didn't finish within $timeoutMs ms")
+            if (channel.exitStatus < 0 && !lease.isConnected) {
+                throw IOException("The connection was lost while the command ran")
+            }
+            return SshExecResult(channel.exitStatus, stdout.text(), stderr.text(), lease.resolvedRemoteAddress)
+        } finally {
+            channel.disconnect()
+        }
+    }
+
+    private class Snapshot(val closeCount: Int, val keepAlivePolicyCount: Int)
+
+    /** @property poolKey null for a host that isn't saved, whose connection is not shared */
+    private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
+
+    /** The mutable fields are guarded by [stateLock]. */
+    private class PooledConnection(val hop: Hop, val link: SshLink, private val parent: SshSessionLease?) {
+        var leases = 0
+        var isClosed = false
+
+        val profile: HostProfile get() = hop.profile
+
+        fun tearDown() {
+            try {
+                runCatching { link.disconnect() }
+            } finally {
+                parent?.close()
+            }
+        }
+    }
+
+    private inner class Lease(
+        private val connection: PooledConnection,
+        override val hostProfile: HostProfile,
+    ) : SshSessionLease {
+        private val isReleased = AtomicBoolean()
+
+        override val session: Session get() = connection.link.session
+        override val resolvedRemoteAddress: String get() = connection.link.remoteAddress
+        override val isConnected: Boolean get() = !isReleased.get() && connection.link.isConnected
+
+        override fun setKeepAliveSeconds(seconds: Int) {
+            if (!isReleased.get()) setKeepAlive(connection, seconds)
+        }
+
+        override fun close() {
+            if (isReleased.compareAndSet(false, true)) release(connection)
+        }
+    }
+
+    private companion object {
+        const val MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
+        const val EXEC_POLL_MS = 20L
+    }
+}
+
+/** Keeps the first [limit] bytes and drops the rest, so a chatty command can't fill the memory. */
+internal class BoundedOutput(private val limit: Int) : OutputStream() {
+    private val bytes = ByteArrayOutputStream()
+
+    @Synchronized
+    override fun write(b: Int) {
+        if (bytes.size() < limit) bytes.write(b)
+    }
+
+    @Synchronized
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        bytes.write(b, off, minOf(len, limit - bytes.size()))
+    }
+
+    @Synchronized
+    fun text(): String = bytes.toByteArray().decodeToString()
+}

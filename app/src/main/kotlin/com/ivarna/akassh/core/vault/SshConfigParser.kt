@@ -1,0 +1,424 @@
+package com.ivarna.akassh.core.vault
+
+import java.util.UUID
+
+/** One host to import, already linked: tunnels to it by id, and it to its jump host. */
+data class ImportedConfigEntry(
+    /** The `Host` alias, or the `ProxyJump` value of a jump host that has no alias of its own. */
+    val alias: String,
+    val host: HostProfile,
+    val tunnels: List<PortForwardRule> = emptyList(),
+    /** `IdentityFile` paths on the computer the config came from: a hint for which key to attach. */
+    val identityFiles: List<String> = emptyList(),
+)
+
+/** A line of the config that the import leaves out. */
+data class SshConfigWarning(
+    /** 1-based. */
+    val line: Int,
+    /** The lowercase keyword, e.g. `proxycommand`. */
+    val keyword: String,
+    val reason: Reason,
+) {
+    enum class Reason {
+        /** Valid in OpenSSH, but the app has no equivalent. */
+        UNSUPPORTED,
+        INVALID_VALUE,
+
+        /** The jump hosts lead back to the host itself. */
+        PROXY_JUMP_LOOP,
+    }
+}
+
+data class SshConfigImport(
+    val entries: List<ImportedConfigEntry>,
+    val warnings: List<SshConfigWarning>,
+) {
+    val hosts: List<HostProfile>
+        get() = entries.map { it.host }
+
+    val tunnels: List<PortForwardRule>
+        get() = entries.flatMap { it.tunnels }
+}
+
+/** What was typed into quick connect; [hostname] has no brackets around an IPv6 address. */
+data class QuickConnectTarget(
+    val username: String?,
+    val hostname: String,
+    val port: Int = 22,
+)
+
+/** Reads OpenSSH client configs (`~/.ssh/config`) and `user@host:port` targets. */
+object SshConfigParser {
+
+    /**
+     * Turns every concrete `Host` alias into a profile, with the settings `ssh <alias>` would use:
+     * all matching blocks count, wildcard ones too, and the first value found wins.
+     *
+     * Hosts without a `User` get [defaultUsername]. Pass the result to
+     * [VaultRepository.importHostsAndTunnels].
+     */
+    fun parse(
+        text: String,
+        defaultUsername: String = "",
+        newId: () -> String = { UUID.randomUUID().toString() },
+    ): SshConfigImport {
+        val warnings = LinkedHashSet<SshConfigWarning>()
+        val blocks = readBlocks(text, warnings)
+        return ConfigResolver(blocks, warnings, defaultUsername, newId).resolve()
+    }
+
+    /** Parses `[ssh://][user@]host[:port]`; IPv6 needs `[brackets]` when a port follows. Null if malformed. */
+    fun parseQuickConnect(input: String): QuickConnectTarget? =
+        parseTarget(input)?.let { QuickConnectTarget(it.username, it.hostname, it.port ?: DEFAULT_PORT) }
+}
+
+private const val DEFAULT_PORT = 22
+private const val LOOPBACK = "127.0.0.1"
+private const val ALL_INTERFACES = "0.0.0.0"
+private const val URI_SCHEME = "ssh://"
+
+private class Option(val line: Int, val keyword: String, val args: List<String>)
+
+private class Block(val patterns: List<String>) {
+    val options = mutableListOf<Option>()
+
+    /** At least one pattern matches, and no `!negated` one does. */
+    fun matches(alias: String): Boolean {
+        val (negated, positive) = patterns.partition { it.startsWith("!") }
+        return positive.any { globMatches(it, alias) } && negated.none { globMatches(it.drop(1), alias) }
+    }
+}
+
+private fun globMatches(pattern: String, value: String): Boolean {
+    val regex = pattern.replace(Regex("\\*+"), "*").map {
+        when (it) {
+            '*' -> ".*"
+            '?' -> "."
+            else -> Regex.escape(it.toString())
+        }
+    }
+    return Regex(regex.joinToString("")).matches(value)
+}
+
+private val OPTION_LINE = Regex("""([^\s="]+)(?:\s*=\s*|\s+)(.*)""")
+
+private fun readBlocks(text: String, warnings: MutableSet<SshConfigWarning>): List<Block> {
+    // Options above the first Host apply to every host.
+    val blocks = mutableListOf(Block(listOf("*")))
+    text.removePrefix("\uFEFF").lineSequence().forEachIndexed { index, raw ->
+        val line = raw.trim()
+        if (line.isEmpty() || line.startsWith("#")) return@forEachIndexed
+        val match = OPTION_LINE.matchEntire(line)
+        val keyword = (match?.groupValues?.get(1) ?: line).lowercase()
+        val args = match?.let { tokenize(it.groupValues[2]) }.orEmpty()
+        fun warn(reason: SshConfigWarning.Reason) {
+            warnings += SshConfigWarning(index + 1, keyword, reason)
+        }
+        if (args.isEmpty()) warn(SshConfigWarning.Reason.INVALID_VALUE)
+        when (keyword) {
+            "host" -> blocks += Block(args)
+            "match" -> {
+                val matchesAll = args.singleOrNull().equals("all", ignoreCase = true)
+                if (!matchesAll && args.isNotEmpty()) warn(SshConfigWarning.Reason.UNSUPPORTED)
+                // Without patterns the block, and so its options, applies to nothing.
+                blocks += Block(if (matchesAll) listOf("*") else emptyList())
+            }
+            "include" -> if (args.isNotEmpty()) warn(SshConfigWarning.Reason.UNSUPPORTED)
+            else -> if (args.isNotEmpty()) blocks.last().options += Option(index + 1, keyword, args)
+        }
+    }
+    return blocks
+}
+
+/** Splits like OpenSSH: quotes group words, a word starting with `#` ends the line. Null if a quote stays open. */
+private fun tokenize(text: String): List<String>? {
+    val tokens = mutableListOf<String>()
+    var i = 0
+    while (true) {
+        while (i < text.length && text[i].isWhitespace()) i++
+        if (i == text.length || text[i] == '#') return tokens
+        val token = StringBuilder()
+        var quote: Char? = null
+        while (i < text.length && (quote != null || !text[i].isWhitespace())) {
+            val c = text[i]
+            val next = text.getOrNull(i + 1)
+            when {
+                c == '\\' && (next == '"' || next == '\'' || next == '\\' || (next == ' ' && quote == null)) -> {
+                    token.append(next)
+                    i++
+                }
+                quote == null && (c == '"' || c == '\'') -> quote = c
+                c == quote -> quote = null
+                else -> token.append(c)
+            }
+            i++
+        }
+        if (quote != null) return null
+        tokens += token.toString()
+    }
+}
+
+private class ConfigResolver(
+    private val blocks: List<Block>,
+    private val warnings: MutableSet<SshConfigWarning>,
+    private val defaultUsername: String,
+    private val newId: () -> String,
+) {
+    private data class Endpoint(val hostname: String, val port: Int, val username: String)
+
+    private val aliasIds: Map<String, String> = blocks
+        .flatMap { it.patterns }
+        .filterNot { it.isEmpty() || it.startsWith("!") || '*' in it || '?' in it }
+        .distinct()
+        .associateWith { newId() }
+
+    /** Jump hosts without an alias of their own, by the `ProxyJump` chain that leads to them. */
+    private val unnamedJumpIds = mutableMapOf<String, String>()
+    private val unnamedJumps = mutableListOf<ImportedConfigEntry>()
+
+    /** Line of the `ProxyJump` each host id got its jump host from. */
+    private val jumpLines = mutableMapOf<String, Int>()
+
+    fun resolve(): SshConfigImport {
+        val named = aliasIds.map { (alias, id) ->
+            val options = optionsFor(alias)
+            ImportedConfigEntry(
+                alias = alias,
+                host = profile(id, name = alias, endpoint(alias), options, configuredJump(alias, options)),
+                tunnels = options.mapNotNull { forwardRule(it, id, alias) },
+                identityFiles = identityFiles(options),
+            )
+        }
+        return SshConfigImport(withoutLoops(named + unnamedJumps), warnings.toList())
+    }
+
+    private fun optionsFor(alias: String): List<Option> = blocks.filter { it.matches(alias) }.flatMap { it.options }
+
+    /** The first value [parse] accepts; the ones it rejects on the way are reported. */
+    private fun <T : Any> List<Option>.first(keyword: String, parse: (String) -> T?): T? =
+        filter { it.keyword == keyword }.firstNotNullOfOrNull { option ->
+            parse(option.args.first()).also {
+                if (it == null) warn(option, SshConfigWarning.Reason.INVALID_VALUE)
+            }
+        }
+
+    private fun identityFiles(options: List<Option>): List<String> = options
+        .filter { it.keyword == "identityfile" }
+        .map { it.args.first() }
+        .filterNot { it.equals("none", ignoreCase = true) }
+        .distinct()
+
+    private fun warn(option: Option, reason: SshConfigWarning.Reason) {
+        warnings += SshConfigWarning(option.line, option.keyword, reason)
+    }
+
+    private fun endpoint(alias: String, username: String? = null, port: Int? = null): Endpoint {
+        val options = optionsFor(alias)
+        return Endpoint(
+            hostname = options.first("hostname") { expandHostName(it, alias).ifBlank { null } } ?: alias,
+            port = port ?: options.first("port", ::parsePort) ?: DEFAULT_PORT,
+            username = username ?: options.first("user") { it.ifBlank { null } } ?: defaultUsername,
+        )
+    }
+
+    private fun profile(
+        id: String,
+        name: String,
+        endpoint: Endpoint,
+        options: List<Option>,
+        jump: Jump?,
+    ): HostProfile {
+        if (jump != null) jumpLines[id] = jump.option.line
+        return HostProfile(
+            id = id,
+            name = name,
+            hostname = endpoint.hostname,
+            port = endpoint.port,
+            username = endpoint.username,
+            jumpHostId = jump?.let(::jumpHostId),
+            keepAliveSeconds = options.first("serveraliveinterval", ::parseSeconds),
+        )
+    }
+
+    /** The hops of one `ProxyJump`, first to connect first. */
+    private class Jump(val option: Option, val hops: List<String>)
+
+    private fun configuredJump(alias: String, options: List<Option>): Jump? {
+        // The two share one slot in OpenSSH: whichever comes first turns the other off.
+        val option = options.firstOrNull { it.keyword == "proxyjump" || it.keyword == "proxycommand" } ?: return null
+        if (option.args.first().equals("none", ignoreCase = true)) return null
+        if (option.keyword == "proxycommand") {
+            warn(option, SshConfigWarning.Reason.UNSUPPORTED)
+            return null
+        }
+        val hops = option.args.joinToString("").split(',')
+        val targets = hops.map(::parseTarget)
+        if (null in targets) {
+            warn(option, SshConfigWarning.Reason.INVALID_VALUE)
+            return null
+        }
+        // `Host *` with `ProxyJump bastion` matches the bastion too, which is then reached directly.
+        if (targets.any { it?.hostname == alias }) return null
+        return Jump(option, hops)
+    }
+
+    private fun jumpHostId(jump: Jump): String? {
+        val target = parseTarget(jump.hops.last()) ?: return null
+        val wanted = endpoint(target.hostname, target.username, target.port)
+        val earlierHops = jump.hops.dropLast(1)
+        if (earlierHops.isEmpty()) {
+            val sameEndpoint = aliasIds.keys.filter { endpoint(it) == wanted }
+            val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
+            if (alias != null) return aliasIds[alias]
+        }
+        val chain = jump.hops.joinToString(",")
+        unnamedJumpIds[chain]?.let { return it }
+        // Known before its own jump host is looked up, so hosts that jump in a circle end here.
+        val id = newId().also { unnamedJumpIds[chain] = it }
+        val options = optionsFor(target.hostname)
+        val nextJump = if (earlierHops.isEmpty()) {
+            configuredJump(target.hostname, options)
+        } else {
+            Jump(jump.option, earlierHops)
+        }
+        // No tunnels: OpenSSH doesn't open any on jump connections.
+        unnamedJumps += ImportedConfigEntry(
+            alias = jump.hops.last(),
+            host = profile(id, name = jump.hops.last(), wanted, options, nextJump),
+            identityFiles = identityFiles(options),
+        )
+        return id
+    }
+
+    private fun withoutLoops(entries: List<ImportedConfigEntry>): List<ImportedConfigEntry> {
+        val jumpIds = entries.associate { it.host.id to it.host.jumpHostId }
+        return entries.map { entry ->
+            val visited = mutableSetOf<String>()
+            var hop = entry.host.jumpHostId
+            while (hop != null && visited.add(hop)) hop = jumpIds[hop]
+            if (entry.host.id !in visited) return@map entry
+            val line = jumpLines[entry.host.id] ?: 0
+            warnings += SshConfigWarning(line, "proxyjump", SshConfigWarning.Reason.PROXY_JUMP_LOOP)
+            entry.copy(host = entry.host.copy(jumpHostId = null))
+        }
+    }
+
+    private fun forwardRule(option: Option, hostId: String, alias: String): PortForwardRule? {
+        val direction = when (option.keyword) {
+            "localforward" -> ForwardDirection.LOCAL
+            "remoteforward" -> ForwardDirection.REMOTE
+            "dynamicforward" -> ForwardDirection.DYNAMIC
+            else -> return null
+        }
+        val target = option.args.getOrNull(1)
+        // Unix sockets, and a RemoteForward without a target (a SOCKS proxy on the server).
+        val isSocket = option.args.first().startsWith("/") || target?.startsWith("/") == true
+        if (isSocket || (direction == ForwardDirection.REMOTE && target == null)) {
+            warn(option, SshConfigWarning.Reason.UNSUPPORTED)
+            return null
+        }
+        val listen = splitPort(option.args.first())
+        val destination = target?.let(::splitPort)
+        val destinationHost = destination?.first.orEmpty()
+        if (listen == null || (direction != ForwardDirection.DYNAMIC && destinationHost.isEmpty())) {
+            warn(option, SshConfigWarning.Reason.INVALID_VALUE)
+            return null
+        }
+        val (bind, listenPort) = listen
+        val destinationPort = destination?.second ?: 0
+        val rule = PortForwardRule(
+            id = newId(),
+            name = "$alias :$listenPort",
+            hostId = hostId,
+            direction = direction,
+            bindAddress = when (bind) {
+                null -> LOOPBACK
+                "", "*" -> ALL_INTERFACES
+                else -> bind
+            },
+            localPort = listenPort,
+            // ssh opens a config's forwards with every session.
+            autoStartWithSession = true,
+        )
+        return when (direction) {
+            ForwardDirection.LOCAL -> rule.copy(remoteHost = destinationHost, remotePort = destinationPort)
+            ForwardDirection.REMOTE ->
+                rule.copy(remotePort = listenPort, localHost = destinationHost, localPort = destinationPort)
+            ForwardDirection.DYNAMIC -> rule
+        }
+    }
+}
+
+private fun expandHostName(value: String, alias: String): String =
+    value.replace(Regex("%[%h]")) { if (it.value == "%h") alias else "%" }
+
+/** Only ASCII digits: [String.toIntOrNull] alone would take `+22` and other scripts' digits. */
+private fun parsePort(text: String): Int? =
+    text.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..65535 }
+
+/** OpenSSH time: `45`, `90s`, `1m30s`, `1h`. */
+private fun parseSeconds(text: String): Int? {
+    val value = text.lowercase()
+    if (!Regex("([0-9]{1,9}[smhdw]?)+").matches(value)) return null
+    val total = Regex("([0-9]+)([smhdw]?)").findAll(value).sumOf { part ->
+        val (number, unit) = part.destructured
+        number.toLong() * when (unit) {
+            "m" -> 60L
+            "h" -> 3_600L
+            "d" -> 86_400L
+            "w" -> 604_800L
+            else -> 1L
+        }
+    }
+    return total.takeIf { it <= Int.MAX_VALUE }?.toInt()
+}
+
+/** Splits `port`, `host:port` or `[ipv6]:port`; the host is null when there is none. */
+private fun splitPort(value: String): Pair<String?, Int>? {
+    if (value.startsWith("[")) {
+        val end = value.indexOf("]:")
+        if (end < 0) return null
+        return parsePort(value.substring(end + 2))?.let { value.substring(1, end) to it }
+    }
+    val colon = value.lastIndexOf(':')
+    val host = if (colon < 0) null else value.substring(0, colon)
+    if (host != null && ':' in host) return null
+    return parsePort(value.substring(colon + 1))?.let { host to it }
+}
+
+private class Target(val username: String?, val hostname: String, val port: Int?)
+
+private val IPV6 = Regex("[0-9a-fA-F:.]+(%[^\\s\\[\\]]+)?")
+
+private fun parseTarget(input: String): Target? {
+    var text = input.trim()
+    val isUri = text.startsWith(URI_SCHEME, ignoreCase = true)
+    if (isUri) text = text.drop(URI_SCHEME.length).removeSuffix("/")
+    if (text.isEmpty() || text.any { it.isWhitespace() || it == '/' }) return null
+
+    val at = text.lastIndexOf('@')
+    val username = if (at < 0) null else text.substring(0, at)
+    // In a URI, user:password would put the password into the username.
+    if (username != null && (username.isEmpty() || (isUri && ':' in username))) return null
+
+    val address = text.substring(at + 1)
+    val isBareIpv6 = !address.startsWith("[") && address.count { it == ':' } > 1
+    val hasPort = !isBareIpv6 && ':' in address.substringAfterLast(']')
+    val hostname: String
+    val port: Int?
+    if (hasPort) {
+        val (host, number) = splitPort(address) ?: return null
+        hostname = host.orEmpty()
+        port = number
+    } else {
+        hostname = if (address.startsWith("[")) address.removeSurrounding("[", "]") else address
+        port = null
+    }
+    val valid = when {
+        hostname.isEmpty() || hostname.startsWith("-") -> false
+        address.startsWith("[") || isBareIpv6 -> ':' in hostname && IPV6.matches(hostname)
+        else -> hostname.none { it in "[]:" }
+    }
+    return if (valid) Target(username, hostname, port) else null
+}

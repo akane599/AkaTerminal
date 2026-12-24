@@ -1,0 +1,320 @@
+package com.ivarna.akassh.core.ssh
+
+import com.ivarna.akassh.core.vault.AuthMethod
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
+import com.jcraft.jsch.UIKeyboardInteractive
+import com.jcraft.jsch.UserInfo
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/** The user dismissed a password, passphrase or keyboard-interactive prompt. */
+class SshAuthCancelledException : JSchException("Authentication was cancelled")
+
+/** Connects and authenticates with JSch. */
+internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
+
+    override suspend fun dial(
+        profile: HostProfile,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        options: SshConnectOptions,
+        via: SshSessionLease?,
+    ): SshLink {
+        val sockets = TrackingSocketFactory(options.connectTimeoutMs)
+        var opened: Session? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                CryptoBootstrap.ensureInitialized()
+                val jsch = JSch()
+                try {
+                    if (profile.authMethod == AuthMethod.KEY) addKey(jsch, profile, lookup, interaction)
+                    withRoute(profile, options, via) { host, port ->
+                        val session = jsch.getSession(profile.username, host, port)
+                        opened = session
+                        val prompts = AuthPrompts(profile, interaction)
+                        configure(session, profile, options, sockets, prompts, interaction)
+                        connect(session, sockets, prompts, options)
+                        JschLink(
+                            session = session,
+                            // The tunnel's loopback end says nothing about a jumped host. Its name is
+                            // the only address known here; the jump host is what resolved it.
+                            remoteAddress = if (via == null) sockets.remoteAddress ?: host else connectName(profile),
+                        )
+                    }
+                } finally {
+                    // Only needed to log in: this wipes the decrypted private key.
+                    jsch.removeAllIdentity()
+                }
+            }
+        } catch (e: Throwable) {
+            // Also when cancelled just after connecting, with the result already lost.
+            withContext(NonCancellable + Dispatchers.IO) {
+                sockets.abort()
+                opened?.disconnect()
+            }
+            throw e
+        }
+    }
+
+    /** Runs [connect] with the address to dial: the host itself, or a tunnel to it through [via]. */
+    private suspend fun withRoute(
+        profile: HostProfile,
+        options: SshConnectOptions,
+        via: SshSessionLease?,
+        connect: suspend (host: String, port: Int) -> SshLink,
+    ): SshLink {
+        if (via == null) return connect(connectName(profile), profile.port)
+        val tunnelPort = via.session.setPortForwardingL(
+            LOOPBACK, 0, connectName(profile), profile.port, null, options.connectTimeoutMs,
+        )
+        try {
+            return connect(LOOPBACK, tunnelPort)
+        } finally {
+            // Stops listening, as any app could connect to the port. The open connection stays.
+            // Throws if the jump session is gone, and the port with it.
+            runCatching { via.session.delPortForwardingL(LOOPBACK, tunnelPort) }
+        }
+    }
+
+    private suspend fun addKey(jsch: JSch, profile: HostProfile, lookup: HostLookup, interaction: SshInteraction) {
+        val keyId = profile.keyId ?: throw JSchException("No SSH key is selected for ${profile.displayTitle}")
+        val key = lookup.findKey(keyId)
+            ?: throw JSchException("The SSH key of ${profile.displayTitle} no longer exists")
+        val privateKey = key.privateKeyPem.encodeToByteArray()
+        val publicKey = key.publicKeyOpenSsh.takeIf { it.isNotBlank() }?.encodeToByteArray()
+        var passphrase: ByteArray? = null
+        try {
+            val parsed = KeyPair.load(jsch, privateKey, publicKey)
+            val isEncrypted = parsed.isEncrypted
+            parsed.dispose()
+            if (isEncrypted) {
+                val text = key.passphrase
+                    ?: interaction.promptPassphrase(key.name)
+                    ?: throw SshAuthCancelledException()
+                passphrase = text.encodeToByteArray()
+            }
+            jsch.addIdentity(key.name, privateKey, publicKey, passphrase)
+        } finally {
+            privateKey.fill(0)
+            passphrase?.fill(0)
+        }
+    }
+
+    private fun configure(
+        session: Session,
+        profile: HostProfile,
+        options: SshConnectOptions,
+        sockets: TrackingSocketFactory,
+        prompts: AuthPrompts,
+        interaction: SshInteraction,
+    ) {
+        session.setSocketFactory(sockets)
+        session.setDaemonThread(true)
+        // The real target, never the tunnel's 127.0.0.1:<port>.
+        session.hostKeyAlias = canonicalHostKeyId(profile.hostname, profile.port)
+        session.hostKeyRepository = TofuHostKeyRepository(verifier, profile.hostname, profile.port, interaction)
+        // The repository asks the user; JSch then only has to obey.
+        session.setConfig("StrictHostKeyChecking", "yes")
+        session.setConfig(
+            "PreferredAuthentications",
+            when (profile.authMethod) {
+                // The others after the key: servers may want a second factor, or not know the key yet.
+                AuthMethod.KEY -> "publickey,keyboard-interactive,password"
+                AuthMethod.PASSWORD -> "password,keyboard-interactive"
+                AuthMethod.ASK_EVERY_TIME -> "keyboard-interactive,password"
+            },
+        )
+        // Not in JSch's default offer, but all that some hardened servers accept.
+        for (direction in listOf("cipher.c2s", "cipher.s2c")) {
+            session.setConfig(direction, "${session.getConfig(direction)},${CryptoBootstrap.CHACHA20_POLY1305}")
+        }
+        session.userInfo = prompts
+        if (profile.authMethod == AuthMethod.PASSWORD && !profile.password.isNullOrEmpty()) {
+            session.setPassword(profile.password.encodeToByteArray())
+        }
+        session.serverAliveCountMax = KEEP_ALIVE_MAX_MISSED
+        session.serverAliveInterval = keepAliveMillis(options.effectiveKeepAliveSeconds(profile.keepAliveSeconds))
+    }
+
+    /** [Session.connect], but a cancellation also interrupts the socket and any open prompt. */
+    private suspend fun connect(
+        session: Session,
+        sockets: TrackingSocketFactory,
+        prompts: AuthPrompts,
+        options: SshConnectOptions,
+    ) = coroutineScope {
+        var isConnected = false
+        val watcher = launch(Dispatchers.IO, CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!isConnected) sockets.abort()
+            }
+        }
+        try {
+            runInterruptible(Dispatchers.IO) { session.connect(options.connectTimeoutMs) }
+            isConnected = true
+        } catch (e: JSchException) {
+            throw if (prompts.isCancelled) SshAuthCancelledException().apply { initCause(e) } else e
+        } finally {
+            watcher.cancel()
+        }
+    }
+
+    private companion object {
+        const val LOOPBACK = "127.0.0.1"
+
+        /** As OpenSSH: a connection is lost after three unanswered keepalives. */
+        const val KEEP_ALIVE_MAX_MISSED = 3
+
+        /** The host name without the brackets an IPv6 address may be written in. */
+        fun connectName(profile: HostProfile): String =
+            profile.hostname.trim().removePrefix("[").removeSuffix("]")
+    }
+}
+
+private fun keepAliveMillis(seconds: Int): Int =
+    (seconds.coerceAtLeast(0) * 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+private class JschLink(override val session: Session, override val remoteAddress: String) : SshLink {
+
+    override val isConnected: Boolean get() = session.isConnected
+
+    @Synchronized
+    override fun setKeepAliveSeconds(seconds: Int): Boolean {
+        val wasOff = session.serverAliveInterval == 0
+        try {
+            session.serverAliveInterval = keepAliveMillis(seconds)
+        } catch (_: JSchException) {
+            // The socket is closed already.
+            return false
+        }
+        return wasOff && seconds > 0
+    }
+
+    override fun probe() = session.sendKeepAliveMsg()
+
+    override fun disconnect() = session.disconnect()
+}
+
+/**
+ * Opens the connection's TCP socket, with the kernel's keepalive on: it is all that watches the
+ * connection while SSH keepalives are off in the background.
+ */
+internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : SocketFactory {
+
+    private var current: Socket? = null
+    private var isAborted = false
+
+    /** The address that answered, once connected. */
+    @Volatile
+    var remoteAddress: String? = null
+        private set
+
+    override fun createSocket(host: String, port: Int): Socket {
+        var failure: IOException? = null
+        for (address in InetAddress.getAllByName(host)) {
+            val socket = track(Socket())
+            try {
+                socket.keepAlive = true
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(address, port), connectTimeoutMs)
+                remoteAddress = socket.inetAddress.hostAddress
+                return socket
+            } catch (e: IOException) {
+                socket.close()
+                failure?.let(e::addSuppressed)
+                failure = e
+            }
+        }
+        throw failure ?: IOException("$host has no address")
+    }
+
+    override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+
+    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+
+    /** Closes the socket, which ends any I/O on it, and refuses to open another. */
+    @Synchronized
+    fun abort() {
+        isAborted = true
+        runCatching { current?.close() }
+    }
+
+    @Synchronized
+    private fun track(socket: Socket): Socket {
+        if (isAborted) throw IOException("The connection attempt was cancelled")
+        current = socket
+        return socket
+    }
+}
+
+/** Passes JSch's login prompts on to the user. Called on the connecting thread, which waits. */
+private class AuthPrompts(
+    private val profile: HostProfile,
+    private val interaction: SshInteraction,
+) : UserInfo, UIKeyboardInteractive {
+
+    private var typedPassword: String? = null
+
+    /** Once set, nothing is asked any more: JSch would go on to the next login method. */
+    @Volatile
+    var isCancelled = false
+        private set
+
+    override fun promptPassword(message: String?): Boolean {
+        typedPassword = ask { interaction.promptPassword(profile.displayTitle, profile.username) }
+        return typedPassword != null
+    }
+
+    override fun getPassword(): String? = typedPassword.also { typedPassword = null }
+
+    override fun promptKeyboardInteractive(
+        destination: String?,
+        name: String?,
+        instruction: String?,
+        prompt: Array<String>,
+        echo: BooleanArray,
+    ): Array<String>? {
+        // A message without questions, which still has to be answered.
+        if (prompt.isEmpty()) return emptyArray()
+        val fields = prompt.mapIndexed { index, text -> KeyboardInteractiveField(text, echo[index]) }
+        return ask { interaction.promptKeyboardInteractive(name.orEmpty(), instruction.orEmpty(), fields) }
+            ?.toTypedArray()
+    }
+
+    private fun <T : Any> ask(question: suspend () -> T?): T? {
+        if (isCancelled) return null
+        return runBlocking { question() }.also { if (it == null) isCancelled = true }
+    }
+
+    // The key was decrypted before connecting.
+    override fun promptPassphrase(message: String?): Boolean = false
+
+    override fun getPassphrase(): String? = null
+
+    // Only asked about host keys, which TofuHostKeyRepository decides.
+    override fun promptYesNo(message: String?): Boolean = false
+
+    override fun showMessage(message: String?) = Unit
+}

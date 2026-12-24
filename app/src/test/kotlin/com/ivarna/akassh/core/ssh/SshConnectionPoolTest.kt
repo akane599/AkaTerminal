@@ -1,0 +1,269 @@
+package com.ivarna.akassh.core.ssh
+
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.jcraft.jsch.Session
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SshConnectionPoolTest {
+
+    private val dialer = FakeDialer()
+    private val manager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.Unconfined)
+    private val interaction = FakeInteraction()
+
+    private val a = host("a")
+
+    @Test
+    fun sameHost_sharesOneConnectionUntilTheLastLeaseCloses() = runTest {
+        val lookup = FakeLookup(a)
+        val first = acquire(a, lookup)
+        val second = acquire(a, lookup)
+        assertEquals(listOf("a"), dialer.dialed)
+
+        first.close()
+        first.close()
+        assertFalse(first.isConnected)
+        assertTrue("closing one lease twice must not release the other", second.isConnected)
+
+        second.close()
+        assertEquals(listOf("a"), dialer.disconnected)
+
+        acquire(a, lookup)
+        assertEquals(listOf("a", "a"), dialer.dialed)
+    }
+
+    @Test
+    fun simultaneousUsers_waitForOneConnection() = runTest(UnconfinedTestDispatcher()) {
+        val lookup = FakeLookup(a, host("b"))
+        val gate = CompletableDeferred<Unit>()
+        dialer.beforeConnected = { if (it.id == "a") gate.await() }
+        val first = async { acquire(a, lookup) }
+        val second = async { acquire(a, lookup) }
+
+        // Another host isn't held up by the slow one.
+        assertTrue(acquire(host("b"), lookup).isConnected)
+
+        gate.complete(Unit)
+        assertTrue(first.await().isConnected && second.await().isConnected)
+        assertEquals(1, dialer.dialed.count { it == "a" })
+    }
+
+    @Test
+    fun cancelledConnection_leavesTheHostUsable() = runTest(UnconfinedTestDispatcher()) {
+        val lookup = FakeLookup(a)
+        dialer.beforeConnected = { CompletableDeferred<Unit>().await() }
+        val stuck = async { acquire(a, lookup) }
+        stuck.cancel()
+
+        dialer.beforeConnected = {}
+        assertTrue(acquire(a, lookup).isConnected)
+    }
+
+    @Test
+    fun deadConnection_isReplaced() = runTest {
+        val lookup = FakeLookup(a)
+        val dead = acquire(a, lookup)
+        dialer.links.single().isConnected = false
+
+        val fresh = acquire(a, lookup)
+        assertEquals(2, dialer.links.size)
+
+        // The old lease must not take the new connection with it.
+        dead.close()
+        assertTrue(fresh.isConnected)
+        assertTrue(acquire(a, lookup).isConnected)
+        assertEquals(2, dialer.links.size)
+    }
+
+    @Test
+    fun editedHost_getsANewConnection() = runTest {
+        val lookup = FakeLookup(a)
+        val old = acquire(a, lookup)
+        val edited = a.copy(hostname = "new.example.com")
+        lookup.hosts["a"] = edited
+
+        acquire(edited, lookup)
+
+        assertEquals(2, dialer.links.size)
+        assertTrue(old.isConnected)
+    }
+
+    @Test
+    fun unsavedHosts_areNotShared() = runTest {
+        val quick = host("")
+        acquire(quick, FakeLookup())
+        acquire(quick, FakeLookup())
+        acquire(host("temporary"), FakeLookup())
+        acquire(host("temporary"), FakeLookup())
+
+        assertEquals(4, dialer.links.size)
+        manager.closeAll()
+        assertTrue(dialer.links.none { it.isConnected })
+    }
+
+    @Test
+    fun jumpChain_connectsInOrderAndClosesInReverse() = runTest {
+        val target = host("a", jump = "b")
+        val lookup = FakeLookup(target, host("b", jump = "c"), host("c"))
+
+        val lease = acquire(target, lookup)
+        assertEquals(listOf("c", "b", "a"), dialer.dialed)
+        assertEquals(listOf(null, "c", "b"), dialer.links.map { it.via?.hostProfile?.id })
+
+        lease.close()
+        assertEquals(listOf("a", "b", "c"), dialer.disconnected)
+    }
+
+    @Test
+    fun jumpHost_isSharedAndOutlivesOneOfItsTargets() = runTest {
+        val a = host("a", jump = "j")
+        val b = host("b", jump = "j")
+        val lookup = FakeLookup(a, b, host("j"))
+        val toA = acquire(a, lookup)
+        val toB = acquire(b, lookup)
+        assertEquals(listOf("j", "a", "b"), dialer.dialed)
+
+        toA.close()
+        assertEquals(listOf("a"), dialer.disconnected)
+        toB.close()
+        assertEquals(listOf("a", "b", "j"), dialer.disconnected)
+    }
+
+    @Test
+    fun failedTarget_releasesTheJumpHost() = runTest {
+        val target = host("a", jump = "j")
+        dialer.beforeConnected = { if (it.id == "a") throw IOException("refused") }
+
+        val failure = runCatching { acquire(target, FakeLookup(target, host("j"))) }.exceptionOrNull()
+
+        assertEquals("refused", failure?.message)
+        assertEquals(listOf("j"), dialer.disconnected)
+    }
+
+    @Test
+    fun closeAll_disconnectsTargetsBeforeTheirJumpHosts() = runTest {
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, host("j"))
+        val lease = acquire(target, lookup)
+
+        manager.closeAll()
+        lease.close()
+
+        assertEquals(listOf("a", "j"), dialer.disconnected)
+    }
+
+    @Test
+    fun closeAll_alsoStopsAConnectionInProgress() = runTest(UnconfinedTestDispatcher()) {
+        val gate = CompletableDeferred<Unit>()
+        dialer.beforeConnected = { gate.await() }
+        val connecting = async { runCatching { acquire(a, FakeLookup(a)) } }
+
+        manager.closeAll()
+        gate.complete(Unit)
+
+        assertTrue(connecting.await().exceptionOrNull() is IOException)
+        assertEquals(listOf("a"), dialer.disconnected)
+    }
+
+    @Test
+    fun keepAlive_followsTheAppAndTheHostOverride() = runTest {
+        val eager = host("b", keepAlive = 10)
+        val lookup = FakeLookup(a, eager)
+        acquire(a, lookup)
+        acquire(eager, lookup)
+        val (linkA, linkB) = dialer.links
+
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        assertEquals(listOf(0, 0), listOf(linkA.keepAlive, linkB.keepAlive))
+        assertEquals(0, linkA.probes)
+
+        manager.updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 0)
+        assertEquals(listOf(45, 10), listOf(linkA.keepAlive, linkB.keepAlive))
+        assertEquals("a reader without a timeout has to be woken", 1, linkA.probes)
+    }
+
+    @Test
+    fun keepAlive_reachesAConnectionInProgress() = runTest(UnconfinedTestDispatcher()) {
+        val gate = CompletableDeferred<Unit>()
+        dialer.beforeConnected = { gate.await() }
+        val connecting = async { acquire(a, FakeLookup(a)) }
+
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        gate.complete(Unit)
+        connecting.await()
+
+        assertEquals(0, dialer.links.single().keepAlive)
+    }
+
+    @Test
+    fun boundedOutput_dropsTheExcess() {
+        val output = BoundedOutput(4)
+        output.write("abc".toByteArray())
+        output.write("def".toByteArray())
+        output.write('g'.code)
+
+        assertEquals("abcd", output.text())
+    }
+
+    private suspend fun acquire(profile: HostProfile, lookup: HostLookup) =
+        manager.acquire(profile, lookup, interaction, SshConnectOptions())
+
+    private class FakeDialer : SshDialer {
+        val dialed = mutableListOf<String>()
+        val disconnected = mutableListOf<String>()
+        val links = mutableListOf<FakeLink>()
+        var beforeConnected: suspend (HostProfile) -> Unit = {}
+
+        override suspend fun dial(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+            via: SshSessionLease?,
+        ): SshLink {
+            dialed += profile.id
+            beforeConnected(profile)
+            val keepAlive = options.effectiveKeepAliveSeconds(profile.keepAliveSeconds)
+            return FakeLink(profile, via, keepAlive) { disconnected += profile.id }.also { links += it }
+        }
+    }
+
+    private class FakeLink(
+        val profile: HostProfile,
+        val via: SshSessionLease?,
+        var keepAlive: Int,
+        private val onDisconnect: () -> Unit,
+    ) : SshLink {
+        var probes = 0
+
+        override val session: Session get() = error("No real session")
+        override val remoteAddress = "192.0.2.1"
+        override var isConnected = true
+
+        override fun setKeepAliveSeconds(seconds: Int): Boolean {
+            val wasOff = keepAlive == 0
+            keepAlive = seconds
+            return wasOff && seconds > 0
+        }
+
+        override fun probe() {
+            probes++
+        }
+
+        override fun disconnect() {
+            if (isConnected) onDisconnect()
+            isConnected = false
+        }
+    }
+}
