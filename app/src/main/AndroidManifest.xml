@@ -2,113 +2,47 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Critical for FluxLinux -> Termux Communication -->
-    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- "Hold wakelock" on the terminal notification / drawer (opt-in, released with the last session). -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.ACCESS_SUPERUSER" />
-    <!-- Shared storage on Android 8-10 (Android 11+ uses the ivarna-only all-files access). -->
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+    <!-- "Hold wakelock" for terminal sessions (opt-in, released with the last session). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <queries>
-        <package android:name="com.termux" />
-        <package android:name="com.termux.x11" />
-    </queries>
-
+    <!-- allowBackup is off; the rules still matter, since Android 12+ can run a
+         device-to-device transfer regardless of it. -->
     <application
-        android:name=".FluxApp"
-        android:allowBackup="true"
+        android:name=".AkaSshApp"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"
-        android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
-        android:theme="@style/Theme.FluxLinux"
+        android:theme="@style/Theme.AkaSSH"
         tools:targetApi="31">
 
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:enabled="true"
-            android:exported="true"
-            android:multiprocess="false"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-        <!-- Ubuntu home + filesystem as roots in the system file picker / Files app. -->
-        <provider
-            android:name=".core.files.UbuntuDocumentsProvider"
-            android:authorities="${applicationId}.documents"
-            android:exported="true"
-            android:grantUriPermissions="true"
-            android:permission="android.permission.MANAGE_DOCUMENTS">
-            <intent-filter>
-                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-            </intent-filter>
-        </provider>
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTask"
-            android:windowSoftInputMode="adjustResize"
-            android:theme="@style/Theme.FluxLinux">
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!--
-              Script callbacks (`am start -d fluxlinux://callback?...` from install scripts).
-              Not BROWSABLE: web pages must not be able to fire it.
-            -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="fluxlinux" android:host="callback" />
-            </intent-filter>
         </activity>
 
-        <!-- Keep-alive during base desktop / onboarding install (rootfs + XFCE). -->
         <service
-            android:name=".core.service.BaseInstallService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
-        <!--
-          specialUse subtype: user-initiated in-app Linux terminals (host / proot /
-          chroot shells) kept alive with a visible, stoppable notification while
-          the user leaves the app.
-        -->
-        <service
-            android:name=".core.service.AppTerminalService"
-            android:enabled="true"
+            android:name=".core.service.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps user-started in-app terminal / distro install sessions alive with a visible notification so shells are not killed when the user switches apps." />
-        </service>
-
-        <!-- Desktop / XFCE keep-alive while graphical session is running -->
-        <service
-            android:name=".core.service.DesktopSessionService"
-            android:enabled="true"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps host GUI services (X11 / Pulse / desktop session) alive with a visible notification while XFCE is running." />
+                android:value="Keeps user-started SSH, Mosh, SFTP and port-forwarding connections alive with a visible, stoppable notification while the user is in another app." />
         </service>
 
     </application>
