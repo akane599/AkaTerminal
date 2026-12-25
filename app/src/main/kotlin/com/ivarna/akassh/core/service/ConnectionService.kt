@@ -1,0 +1,239 @@
+package com.ivarna.akassh.core.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.ivarna.akassh.MainActivity
+import com.ivarna.akassh.R
+import com.ivarna.akassh.core.runtime.AppRuntime
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
+
+/**
+ * Keeps terminal sessions and tunnels alive behind a notification while the app is in the background.
+ * What a start command does is up to [ConnectionServiceCommands].
+ */
+class ConnectionService : Service() {
+
+    private inner class PlatformActions(private val startId: Int) : ConnectionServiceCommands.Actions {
+        override fun liveSessionCount(): Int = AppRuntime.sessions.sessionCount
+        override fun liveTunnelCount(): Int = AppRuntime.tunnels.activeCount
+        override fun exitAll() = AppExit.exitAll(this@ConnectionService)
+        override fun toggleWakeLock() = TerminalWakeLock.toggle(this@ConnectionService)
+        override fun releaseWakeLock() = TerminalWakeLock.release()
+
+        override fun stop() {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            // Does nothing if another command is on its way. Stopping regardless would crash the app
+            // if that one came through startForegroundService().
+            isStarted = !stopSelfResult(startId)
+        }
+
+        override fun showForeground(sessions: Int, tunnels: Int) {
+            isStarted = true
+            startAsForeground(createNotification(sessions, tunnels))
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ConnectionServiceCommands.onStartCommand(
+            action = intent?.action,
+            sessionsExtra = intent?.getIntExtra(EXTRA_SESSION_COUNT, 0) ?: 0,
+            tunnelsExtra = intent?.getIntExtra(EXTRA_TUNNEL_COUNT, 0) ?: 0,
+            actions = PlatformActions(startId),
+        )
+        // The connections live in this process and die with it.
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isStarted = false
+        TerminalWakeLock.release()
+        super.onDestroy()
+    }
+
+    private fun startAsForeground(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: RuntimeException) {
+            // Refused in the background. The next update from the foreground tries again.
+            Log.e(TAG, "startForeground failed", e)
+        }
+    }
+
+    private fun createNotification(sessions: Int, tunnels: Int): Notification {
+        val isHeld = TerminalWakeLock.held.value
+        val summary = ConnectionServiceCommands.summary(sessions, tunnels)
+        val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
+        val open = Intent(this, MainActivity::class.java)
+            .putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_flux)
+            .setContentTitle(getString(R.string.terminal_notification_title))
+            .setContentText(
+                if (isHeld) getString(R.string.terminal_notification_wakelock_held, summary) else summary,
+            )
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, PENDING_INTENT_FLAGS))
+            .addAction(0, getString(R.string.terminal_notification_exit), commandIntent(ACTION_EXIT))
+            .addAction(
+                0,
+                getString(if (isHeld) R.string.terminal_wakelock_release else R.string.terminal_wakelock_hold),
+                commandIntent(ACTION_TOGGLE_WAKELOCK),
+            )
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+    }
+
+    private fun commandIntent(action: String): PendingIntent =
+        PendingIntent.getService(this, 0, intent(this).setAction(action), PENDING_INTENT_FLAGS)
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.terminal_notification_channel),
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = getString(R.string.terminal_notification_channel_desc)
+            setShowBadge(false)
+        }
+        getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+    }
+
+    companion object {
+        const val ACTION_EXIT = "com.ivarna.akassh.action.EXIT"
+        const val ACTION_TOGGLE_WAKELOCK = "com.ivarna.akassh.action.TOGGLE_WAKELOCK"
+        const val EXTRA_SESSION_COUNT = "com.ivarna.akassh.extra.SESSION_COUNT"
+        const val EXTRA_TUNNEL_COUNT = "com.ivarna.akassh.extra.TUNNEL_COUNT"
+
+        private const val TAG = "ConnectionService"
+        private const val CHANNEL_ID = "connections"
+        private const val NOTIFICATION_ID = 1001
+        private const val PENDING_INTENT_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+
+        /** Whether the service runs, or was asked to. */
+        @Volatile
+        private var isStarted = false
+
+        /** Starts, updates or stops the service for that many open connections. Calls must not overlap. */
+        fun sync(ctx: Context, sessions: Int, tunnels: Int) {
+            val update = intent(ctx)
+                .putExtra(EXTRA_SESSION_COUNT, sessions)
+                .putExtra(EXTRA_TUNNEL_COUNT, tunnels)
+            val isNeeded = sessions + tunnels > 0
+            try {
+                when {
+                    // Also allowed in the background, which startForegroundService() isn't.
+                    isStarted -> ctx.startService(update)
+                    isNeeded -> {
+                        isStarted = true
+                        ctx.startForegroundService(update)
+                    }
+                    else -> TerminalWakeLock.release()
+                }
+            } catch (e: RuntimeException) {
+                // Refused in the background. The connections go on without protection until the next call.
+                Log.w(TAG, "Couldn't update the service", e)
+                isStarted = false
+                if (!isNeeded) {
+                    TerminalWakeLock.release()
+                    ctx.stopService(update)
+                }
+            }
+        }
+
+        /** Holds or releases the wakelock and updates the notification. Call from the foreground. */
+        fun toggleWakeLock(ctx: Context) {
+            try {
+                ctx.startService(intent(ctx).setAction(ACTION_TOGGLE_WAKELOCK))
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Couldn't toggle the wakelock", e)
+            }
+        }
+
+        private fun intent(ctx: Context) = Intent(ctx, ConnectionService::class.java)
+    }
+}
+
+/** What [ConnectionService] does with a start command, with the side effects behind [Actions]. */
+internal object ConnectionServiceCommands {
+
+    interface Actions {
+        /** What is open right now, whatever the last update said. */
+        fun liveSessionCount(): Int
+        fun liveTunnelCount(): Int
+        fun exitAll()
+        fun toggleWakeLock()
+        fun releaseWakeLock()
+
+        /** Leaves the foreground and stops the service. */
+        fun stop()
+
+        /** Enters the foreground, or updates the notification. */
+        fun showForeground(sessions: Int, tunnels: Int)
+    }
+
+    fun onStartCommand(action: String?, sessionsExtra: Int, tunnelsExtra: Int, actions: Actions) {
+        when (action) {
+            ConnectionService.ACTION_EXIT -> {
+                actions.exitAll()
+                actions.releaseWakeLock()
+                actions.stop()
+            }
+            ConnectionService.ACTION_TOGGLE_WAKELOCK -> {
+                // The live counts: if the start was refused in the background, connections are open
+                // without the service, and the toggle is what starts it.
+                val sessions = actions.liveSessionCount()
+                val tunnels = actions.liveTunnelCount()
+                if (sessions + tunnels > 0) actions.toggleWakeLock()
+                show(sessions, tunnels, actions)
+            }
+            else -> show(sessionsExtra, tunnelsExtra, actions)
+        }
+    }
+
+    private fun show(sessions: Int, tunnels: Int, actions: Actions) {
+        if (sessions + tunnels > 0) {
+            actions.showForeground(sessions, tunnels)
+        } else {
+            // The wakelock never outlives the connections.
+            actions.releaseWakeLock()
+            actions.stop()
+        }
+    }
+
+    /** "2 sessions · 1 tunnel", without what there is none of. */
+    fun summary(sessions: Int, tunnels: Int): String = listOfNotNull(
+        count(sessions, "session"),
+        count(tunnels, "tunnel"),
+    ).joinToString(" · ")
+
+    private fun count(count: Int, noun: String): String? = when {
+        count <= 0 -> null
+        count == 1 -> "1 $noun"
+        else -> "$count ${noun}s"
+    }
+}

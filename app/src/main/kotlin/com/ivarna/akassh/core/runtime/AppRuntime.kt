@@ -1,0 +1,144 @@
+package com.ivarna.akassh.core.runtime
+
+import android.content.Context
+import androidx.annotation.MainThread
+import com.ivarna.akassh.core.mosh.MoshPowerState
+import com.ivarna.akassh.core.mosh.MoshSspTransport
+import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
+import com.ivarna.akassh.core.service.ConnectionService
+import com.ivarna.akassh.core.sftp.SftpRepository
+import com.ivarna.akassh.core.ssh.CryptoBootstrap
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnectionManager
+import com.ivarna.akassh.core.ssh.SshShellTransport
+import com.ivarna.akassh.core.terminal.SessionRegistry
+import com.ivarna.akassh.core.tunnel.TunnelManager
+import com.ivarna.akassh.core.tunnel.TunnelManagerHolder
+import com.ivarna.akassh.core.utils.BatteryPreferences
+import com.ivarna.akassh.core.vault.VaultHolder
+import com.ivarna.akassh.core.vault.VaultRepository
+import com.ivarna.akassh.core.vault.VaultState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+
+/** The app's connections and what keeps them going, created once and shared by all screens and the service. */
+object AppRuntime {
+
+    lateinit var vault: VaultRepository
+        private set
+    lateinit var ssh: SshConnectionManager
+        private set
+    lateinit var interactionBridge: SshInteractionBridge
+        private set
+    lateinit var tunnels: TunnelManager
+        private set
+    lateinit var sftp: SftpRepository
+        private set
+    lateinit var sessions: SessionRegistry
+        private set
+    lateinit var powerMonitor: PowerAndNetworkMonitor
+        private set
+
+    private lateinit var appContext: Context
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Parent of the automatic tunnel starts, each of which goes through several rules. */
+    private val tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+    private var isInitialized = false
+
+    /** Called by the Application; later calls do nothing. */
+    @MainThread
+    fun initialize(context: Context) {
+        if (isInitialized) return
+        isInitialized = true
+        appContext = context.applicationContext
+
+        // Loading BouncyCastle would hold up the start. Whoever connects first waits for it.
+        scope.launch { CryptoBootstrap.ensureInitialized() }
+
+        vault = VaultHolder.get(appContext)
+        ssh = SshConnectionManager(vault)
+        interactionBridge = SshInteractionBridge()
+        tunnels = TunnelManagerHolder.getOrCreate {
+            TunnelManager(ssh, onActiveCountChanged = { syncService(appContext) })
+        }
+        sftp = SftpRepository(ssh)
+        sessions = SessionRegistry(
+            vault = vault,
+            scope = scope,
+            createSsh = { profile, onStateChanged ->
+                SshShellTransport(ssh, profile, vault, interactionBridge, connectOptions(), onStateChanged)
+            },
+            createMosh = { profile, powerState ->
+                MoshSspTransport(ssh, profile, vault, interactionBridge, connectOptions(), powerState)
+            },
+            startTunnels = { host, rules ->
+                scope.launch(tunnelStarts) {
+                    tunnels.startAutoTunnelsForHost(host, rules, vault, interactionBridge, connectOptions())
+                }
+            },
+            onCountChanged = ::syncService,
+            // Tunnels of the same host run over the same connection.
+            onDisconnected = { tunnels.refreshLiveness() },
+        )
+        powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
+        powerMonitor.start(appContext)
+        scope.launch(Dispatchers.Main) {
+            vault.state.map { it is VaultState.Unlocked }.distinctUntilChanged().filter { it }.collect {
+                // With the app lock on, the return to the foreground came while the vault was locked.
+                if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
+            }
+        }
+    }
+
+    /** The current battery policy, for everything that opens a connection. */
+    fun connectOptions(): SshConnectOptions = SshConnectOptions(
+        foregroundKeepAliveSeconds = BatteryPreferences.getSshKeepAliveSeconds(appContext),
+        backgroundKeepAliveSeconds = BatteryPreferences.getSshBackgroundKeepAliveSeconds(appContext),
+        isInBackground = !powerMonitor.isEffectivelyForeground.value,
+    )
+
+    /** Returns at once. Unlike [TunnelManager.stopAll], also ends automatic starts that have rules left. */
+    fun stopAllTunnels() {
+        tunnelStarts.cancelChildren()
+        scope.launch { tunnels.stopAll() }
+    }
+
+    /** Locked, so that the last call is the one with the latest counts, from whatever thread. */
+    @Synchronized
+    private fun syncService(context: Context) =
+        ConnectionService.sync(context, sessions.sessionCount, tunnels.activeCount)
+
+    private object PowerListener : PowerAndNetworkMonitor.Listener {
+
+        override fun onPolicyChanged(isInBackground: Boolean, moshPowerState: MoshPowerState) {
+            ssh.updateKeepAliveForAll(
+                isInBackground,
+                BatteryPreferences.getSshKeepAliveSeconds(appContext),
+                BatteryPreferences.getSshBackgroundKeepAliveSeconds(appContext),
+            )
+            sessions.applyMoshPowerState(moshPowerState)
+        }
+
+        override fun onForegroundReturn() {
+            tunnels.refreshLiveness()
+            sessions.onForegroundReturn(appContext)
+            // The system may have refused to start the service from the background.
+            syncService(appContext)
+        }
+
+        override fun onNetworkChanged() {
+            sessions.onNetworkChanged()
+            tunnels.refreshLiveness()
+        }
+
+        override fun onNetworkLost() = tunnels.refreshLiveness()
+    }
+}

@@ -10,6 +10,7 @@ import com.ivarna.akassh.core.vault.PortForwardRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -153,6 +155,23 @@ class TunnelManager internal constructor(
     suspend fun stopTunnelsForHost(hostId: String) = stopWhere { it.rule.hostId == hostId }
 
     suspend fun stopAll() = stopWhere { true }
+
+    /**
+     * Marks tunnels whose connection was lost as failed, which nothing else does while they are idle.
+     * Returns at once and may be called on any thread.
+     */
+    fun refreshLiveness() {
+        val lost = synchronized(lock) {
+            val dead = tunnels.values.filter { it.state.status == TunnelStatus.ACTIVE && !it.isAlive }
+            dead.forEach { it.state = it.state.copy(status = TunnelStatus.ERROR, errorMessage = "Connection lost") }
+            if (dead.isNotEmpty()) publish()
+            dead
+        }
+        if (lost.isEmpty()) return
+        notifyActiveCount()
+        // Frees the listening ports.
+        CoroutineScope(ioDispatcher).launch { lost.forEach { it.release() } }
+    }
 
     private suspend fun stopWhere(predicate: (ActiveTunnel) -> Boolean) = withContext(NonCancellable) {
         val matching = synchronized(lock) { (tunnels.values + closing.values).filter { predicate(it.state) } }

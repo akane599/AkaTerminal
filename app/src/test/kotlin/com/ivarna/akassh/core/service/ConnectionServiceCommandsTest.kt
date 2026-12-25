@@ -1,0 +1,65 @@
+package com.ivarna.akassh.core.service
+
+import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_EXIT
+import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_TOGGLE_WAKELOCK
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ConnectionServiceCommandsTest {
+
+    private class Recorder(private val sessions: Int, private val tunnels: Int) : ConnectionServiceCommands.Actions {
+        val calls = mutableListOf<String>()
+
+        override fun liveSessionCount(): Int = sessions
+        override fun liveTunnelCount(): Int = tunnels
+        override fun exitAll() { calls += "exitAll" }
+        override fun toggleWakeLock() { calls += "toggle" }
+        override fun releaseWakeLock() { calls += "release" }
+        override fun stop() { calls += "stop" }
+        override fun showForeground(sessions: Int, tunnels: Int) { calls += "show $sessions+$tunnels" }
+    }
+
+    /** @param sent the counts in the command; [live] what is really open */
+    private fun start(action: String?, sent: Pair<Int, Int> = 0 to 0, live: Pair<Int, Int> = 0 to 0): List<String> {
+        val recorder = Recorder(live.first, live.second)
+        ConnectionServiceCommands.onStartCommand(action, sent.first, sent.second, recorder)
+        return recorder.calls
+    }
+
+    @Test
+    fun `an update with open connections shows them`() {
+        assertEquals(listOf("show 2+1"), start(null, sent = 2 to 1))
+        assertEquals(listOf("show 1+0"), start(null, sent = 1 to 0))
+        assertEquals(listOf("show 0+1"), start(null, sent = 0 to 1))
+    }
+
+    @Test
+    fun `an update without open connections releases the wakelock and stops`() {
+        assertEquals(listOf("release", "stop"), start(null, sent = 0 to 0, live = 2 to 2))
+    }
+
+    @Test
+    fun `the toggle goes by the live counts`() {
+        assertEquals(listOf("toggle", "show 2+0"), start(ACTION_TOGGLE_WAKELOCK, live = 2 to 0))
+        assertEquals(listOf("toggle", "show 0+1"), start(ACTION_TOGGLE_WAKELOCK, sent = 4 to 4, live = 0 to 1))
+    }
+
+    @Test
+    fun `the toggle never acquires the wakelock without connections`() {
+        assertEquals(listOf("release", "stop"), start(ACTION_TOGGLE_WAKELOCK, sent = 3 to 0))
+    }
+
+    @Test
+    fun `exit closes everything, releases the wakelock and stops`() {
+        assertEquals(listOf("exitAll", "release", "stop"), start(ACTION_EXIT, live = 2 to 1))
+        assertEquals(listOf("exitAll", "release", "stop"), start(ACTION_EXIT))
+    }
+
+    @Test
+    fun `the summary leaves out what there is none of`() {
+        assertEquals("2 sessions", ConnectionServiceCommands.summary(2, 0))
+        assertEquals("1 tunnel", ConnectionServiceCommands.summary(0, 1))
+        assertEquals("2 sessions · 1 tunnel", ConnectionServiceCommands.summary(2, 1))
+        assertEquals("1 session · 3 tunnels", ConnectionServiceCommands.summary(1, 3))
+    }
+}

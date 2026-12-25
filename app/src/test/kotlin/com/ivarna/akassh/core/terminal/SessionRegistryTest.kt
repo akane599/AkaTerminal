@@ -1,0 +1,409 @@
+package com.ivarna.akassh.core.terminal
+
+import com.ivarna.akassh.core.mosh.MoshConnectionState
+import com.ivarna.akassh.core.mosh.MoshPowerState
+import com.ivarna.akassh.core.mosh.MoshSspTransport
+import com.ivarna.akassh.core.mosh.MoshStatus
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.SshShellTransport
+import com.ivarna.akassh.core.ssh.SshTransportState
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.utils.BatteryPreferences
+import com.ivarna.akassh.core.utils.FakePrefsContext
+import com.ivarna.akassh.core.vault.ConnectionProtocol
+import com.ivarna.akassh.core.vault.ForwardDirection
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.VaultCipher
+import com.ivarna.akassh.core.vault.VaultRepository
+import com.termux.terminal.TerminalSession
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+/** The test plays the transports: they are never started, as no terminal is ever laid out. */
+class SessionRegistryTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val ctx = FakePrefsContext()
+    private val web = host("web", name = "Web server")
+    private val rule = PortForwardRule(
+        "auto", "auto", "web", ForwardDirection.DYNAMIC, localPort = 1080, autoStartWithSession = true,
+    )
+
+    /** What each SSH transport reports its states to, oldest first. */
+    private val sshStates = mutableListOf<(SshTransportState) -> Unit>()
+    private val sshProfiles = mutableListOf<HostProfile>()
+    private val moshPowerStates = mutableListOf<MoshPowerState>()
+    private val startedTunnels = mutableListOf<String>()
+    private var countChanges = 0
+    private var disconnects = 0
+
+    private lateinit var vault: VaultRepository
+    private lateinit var registry: SessionRegistry
+
+    @Before
+    fun setUp() {
+        val plain = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray) = plaintext
+            override fun decrypt(ciphertext: ByteArray) = ciphertext
+        }
+        vault = VaultRepository(File(temp.root, "vault.enc"), plain, ioDispatcher = Dispatchers.Unconfined)
+        runBlocking {
+            vault.unlock()
+            vault.upsertHost(web)
+            vault.upsertTunnel(rule)
+            vault.upsertTunnel(rule.copy(id = "manual", autoStartWithSession = false))
+            vault.upsertTunnel(rule.copy(id = "other", hostId = "db"))
+        }
+        registry = SessionRegistry(
+            vault = vault,
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            createSsh = { profile, onState ->
+                sshStates += onState
+                sshProfiles += profile
+                SshShellTransport(NoConnector, profile, vault, FakeInteraction())
+            },
+            createMosh = { _, power ->
+                moshPowerStates += power
+                MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
+            },
+            startTunnels = { _, rules -> startedTunnels += rules.map { it.id } },
+            onCountChanged = { countChanges++ },
+            onDisconnected = { disconnects++ },
+        )
+    }
+
+    private object NoConnector : SshConnector {
+        override suspend fun acquire(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+        ): SshSessionLease = error("Never started")
+
+        override suspend fun execCommand(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            command: String,
+            timeoutMs: Long,
+            options: SshConnectOptions,
+        ): SshExecResult = error("Never started")
+    }
+
+    private fun open(profile: HostProfile = web): String =
+        (registry.openSession(ctx, profile) as OpenSessionResult.Opened).sessionId
+
+    private fun tab(id: String): ManagedSession = registry.sessions.value.single { it.id == id }
+
+    private val ids: List<String> get() = registry.sessions.value.map { it.id }
+
+    /** Has the main thread process the end of the session, as its message queue doesn't run here. */
+    private fun finish(session: TerminalSession, exitStatus: Int) {
+        TerminalSession::class.java
+            .getDeclaredMethod("handleMessage", Int::class.java, Int::class.java, String::class.java)
+            .apply { isAccessible = true }
+            .invoke(session, 4, exitStatus, "")
+        assertFalse(session.isRunning)
+        assertEquals(exitStatus, session.exitStatus)
+    }
+
+    private fun disconnect(id: String, exitStatus: Int, reason: String = "Gone") {
+        sshStates.last()(SshTransportState.Disconnected(reason))
+        finish(tab(id).session, exitStatus)
+    }
+
+    @Test
+    fun `the active tab after closing one`() {
+        fun after(active: Int, closed: Int, sizeAfter: Int) =
+            SessionRegistry.activeIndexAfterClose(active, closed, sizeAfter)
+
+        assertEquals("last one closed", -1, after(active = 0, closed = 0, sizeAfter = 0))
+        assertEquals("none active", -1, after(active = -1, closed = 0, sizeAfter = 2))
+        assertEquals("active first closed", 0, after(active = 0, closed = 0, sizeAfter = 2))
+        assertEquals("active middle closed", 1, after(active = 1, closed = 1, sizeAfter = 2))
+        assertEquals("active last closed", 1, after(active = 2, closed = 2, sizeAfter = 2))
+        assertEquals("lower closed", 1, after(active = 2, closed = 0, sizeAfter = 2))
+        assertEquals("higher closed", 0, after(active = 0, closed = 2, sizeAfter = 2))
+    }
+
+    @Test
+    fun `opening adds a connecting tab and switches to it`() {
+        val first = open()
+        val second = open()
+
+        assertEquals(listOf(first, second), ids)
+        assertEquals(second, registry.activeSession?.id)
+        assertEquals("Web server", tab(first).title)
+        assertEquals(SessionConnectionState.CONNECTING, tab(first).connectionState)
+        assertEquals(2, countChanges)
+    }
+
+    @Test
+    fun `there is a limit to the tabs`() {
+        repeat(SessionRegistry.MAX_TABS) { open() }
+
+        assertEquals(OpenSessionResult.MaxTabs, registry.openSession(ctx, web))
+
+        assertEquals(12, registry.sessionCount)
+        assertEquals(12, sshStates.size)
+        registry.closeSession(ctx, 0)
+        open()
+    }
+
+    @Test
+    fun `a locked vault opens nothing`() {
+        vault.lock()
+        assertEquals(OpenSessionResult.VaultLocked, registry.openSession(ctx, web))
+        assertEquals(0, registry.sessionCount)
+        assertEquals(0, countChanges)
+    }
+
+    @Test
+    fun `closing tabs keeps the right one active`() {
+        val (a, b, c) = List(3) { open() }
+        registry.switchSession(1)
+        registry.switchSession(7)
+        assertEquals(b, registry.activeSession?.id)
+
+        val closed = tab(a).session
+        registry.closeSession(ctx, 0)
+        assertEquals(b, registry.activeSession?.id)
+        finish(closed, 0)
+        assertEquals(listOf(b, c), ids)
+
+        registry.closeSession(ctx, 0)
+        assertEquals(c, registry.activeSession?.id)
+        registry.closeSession(ctx, 0)
+        assertNull(registry.activeSession)
+        assertEquals(-1, registry.activeIndex.value)
+        assertEquals(6, countChanges)
+    }
+
+    @Test
+    fun `closing the others, or all`() {
+        val kept = List(3) { open() }[1]
+        registry.closeOtherSessions(ctx, 1)
+        assertEquals(listOf(kept), ids)
+        assertEquals(kept, registry.activeSession?.id)
+
+        registry.closeAll(ctx)
+        assertEquals(0, registry.sessionCount)
+        assertEquals(-1, registry.activeIndex.value)
+    }
+
+    @Test
+    fun `an SSH tab follows its transport`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        assertEquals(SessionConnectionState.CONNECTED, tab(id).connectionState)
+        assertNull(tab(id).statusNote)
+        assertFalse(tab(id).needsAttention)
+
+        disconnect(id, exitStatus = -1, reason = "Connection reset")
+
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+        assertEquals("Connection reset", tab(id).statusNote)
+        assertTrue(tab(id).needsAttention)
+        assertFalse(tab(id).cleanExit)
+        assertEquals(1, disconnects)
+    }
+
+    @Test
+    fun `connecting starts the host's automatic tunnels and records the time`() {
+        open()
+        assertEquals(emptyList<String>(), startedTunnels)
+        assertEquals(0L, vault.findHost("web")?.lastConnectedAt)
+
+        sshStates.last()(SshTransportState.Connected)
+
+        assertEquals(listOf("auto"), startedTunnels)
+        assertTrue(checkNotNull(vault.findHost("web")).lastConnectedAt > 0)
+
+        registry.openSession(ctx, web, startAutoTunnels = false)
+        sshStates.last()(SshTransportState.Connected)
+        assertEquals(listOf("auto"), startedTunnels)
+    }
+
+    @Test
+    fun `an end that only the terminal noticed is shown too`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        finish(tab(id).session, -1)
+
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+        assertEquals("The connection was lost", tab(id).statusNote)
+        // Closing its transport reports another end, which isn't news.
+        sshStates.last()(SshTransportState.Disconnected("Closed"))
+        assertEquals("The connection was lost", tab(id).statusNote)
+        assertEquals(1, disconnects)
+    }
+
+    @Test
+    fun `reconnecting replaces the session in place, with the host as it is now`() {
+        val (a, b) = List(2) { open() }
+        val old = tab(a).session
+        runBlocking { vault.upsertHost(web.copy(name = "Renamed")) }
+
+        registry.reconnectSession(ctx, a)
+
+        assertEquals(listOf(a, b), ids)
+        assertEquals(b, registry.activeSession?.id)
+        assertNotSame(old, tab(a).session)
+        assertEquals("Renamed", tab(a).title)
+        assertEquals(SessionConnectionState.CONNECTING, tab(a).connectionState)
+
+        // Whatever the old connection still has to say is not about the new one.
+        sshStates.first()(SshTransportState.Disconnected("Closed"))
+        finish(old, 0)
+        assertEquals(SessionConnectionState.CONNECTING, tab(a).connectionState)
+        assertFalse(tab(a).cleanExit)
+    }
+
+    @Test
+    fun `reconnecting needs the vault`() {
+        val id = open()
+        val session = tab(id).session
+        vault.lock()
+        registry.reconnectSession(ctx, id)
+        assertEquals(session, tab(id).session)
+        assertEquals("Unlock the vault to reconnect", tab(id).statusNote)
+    }
+
+    @Test
+    fun `a dropped session reconnects when the app returns`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        sshStates.last()(SshTransportState.Disconnected("Gone"))
+        // The terminal doesn't know yet, so it could still be a clean exit.
+        registry.onForegroundReturn(ctx)
+        assertEquals(1, sshProfiles.size)
+
+        finish(tab(id).session, -1)
+        registry.onForegroundReturn(ctx)
+
+        assertEquals(2, sshProfiles.size)
+        assertEquals(SessionConnectionState.CONNECTING, tab(id).connectionState)
+        // Still at it, so there's nothing to do.
+        registry.onForegroundReturn(ctx)
+        assertEquals(2, sshProfiles.size)
+    }
+
+    @Test
+    fun `a clean exit is not reconnected`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        disconnect(id, exitStatus = 0, reason = "Exited with status 0")
+        assertTrue(tab(id).cleanExit)
+        assertFalse(tab(id).needsAttention)
+
+        registry.onForegroundReturn(ctx)
+
+        assertEquals(1, sshProfiles.size)
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+    }
+
+    @Test
+    fun `a normal non-zero shell exit is not reconnected automatically`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        disconnect(id, exitStatus = 130, reason = "Exited with status 130")
+        assertFalse(tab(id).cleanExit)
+
+        registry.onForegroundReturn(ctx)
+
+        assertEquals(1, sshProfiles.size)
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+    }
+
+    @Test
+    fun `nothing reconnects by itself when that is turned off or the vault is locked`() {
+        disconnect(open(), exitStatus = -1)
+        BatteryPreferences.setAutoReconnectForeground(ctx, false)
+        registry.onForegroundReturn(ctx)
+
+        BatteryPreferences.setAutoReconnectForeground(ctx, true)
+        vault.lock()
+        registry.onForegroundReturn(ctx)
+        assertEquals(1, sshProfiles.size)
+
+        runBlocking { vault.unlock() }
+        registry.onForegroundReturn(ctx)
+        assertEquals(2, sshProfiles.size)
+    }
+
+    @Test
+    fun `automatic reconnects give up after a few failures, until one works or the user asks`() {
+        val id = open()
+        fun returnOften() = repeat(10) {
+            if (!tab(id).session.isRunning) registry.onForegroundReturn(ctx)
+            if (tab(id).session.isRunning) disconnect(id, exitStatus = -1)
+        }
+        returnOften()
+        assertEquals(1 + SessionRegistry.MAX_AUTO_RECONNECTS, sshProfiles.size)
+
+        registry.reconnectSession(ctx, id)
+        sshStates.last()(SshTransportState.Connected)
+        returnOften()
+        assertEquals(2 + 2 * SessionRegistry.MAX_AUTO_RECONNECTS, sshProfiles.size)
+    }
+
+    @Test
+    fun `Mosh sessions get the current power state and are not reconnected`() {
+        registry.applyMoshPowerState(MoshPowerState.BACKGROUND_ECO)
+        val id = open(web.copy(protocol = ConnectionProtocol.MOSH))
+        assertEquals(listOf(MoshPowerState.BACKGROUND_ECO), moshPowerStates)
+        assertEquals(ConnectionProtocol.MOSH, tab(id).protocol)
+        registry.applyMoshPowerState(MoshPowerState.FOREGROUND)
+        registry.onNetworkChanged()
+
+        finish(tab(id).session, -1)
+        registry.onForegroundReturn(ctx)
+
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+        assertEquals(1, moshPowerStates.size)
+        registry.closeAll(ctx)
+    }
+
+    @Test
+    fun `Mosh status texts`() {
+        fun text(state: MoshConnectionState, silentMs: Long = 0, error: String? = null) =
+            MoshStatus(state, silentMs, rttMs = 42, errorReason = error).toSessionStatus()
+
+        assertEquals(
+            SessionStatus(SessionConnectionState.CONNECTED, rttMs = 42),
+            text(MoshConnectionState.CONNECTED),
+        )
+        assertEquals(
+            SessionStatus(SessionConnectionState.CONNECTED, "No answer (8s)", needsAttention = true, rttMs = 42),
+            text(MoshConnectionState.CONNECTED, silentMs = 8_400),
+        )
+        assertEquals("Syncing…", text(MoshConnectionState.SYNCING).note)
+        assertEquals("Syncing… (8s)", text(MoshConnectionState.SYNCING, silentMs = 8_000).note)
+        assertEquals("No route (8s)", text(MoshConnectionState.SYNCING, silentMs = 8_000, error = "No route").note)
+        assertEquals("Connecting…", text(MoshConnectionState.CONNECTING).note)
+        assertEquals(
+            SessionStatus(SessionConnectionState.DISCONNECTED, "Killed", needsAttention = true, rttMs = 42),
+            text(MoshConnectionState.DISCONNECTED, error = "Killed"),
+        )
+    }
+}
