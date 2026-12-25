@@ -1,34 +1,36 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.kts.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
-
 # Compose and Material Icons ship their own R8 rules, so there's no blanket keep here: R8
 # shrinks and optimizes them. A keep on androidx.compose.** kept all ~11k icon classes
 # (half the dex) and blocked R8's Compose optimizations.
 -dontwarn androidx.compose.**
 
-# OkHttp rules
--dontwarn okhttp3.**
--dontwarn okio.**
--keep class okhttp3.** { *; }
--keep class okio.** { *; }
+# App code.
+-keep class com.ivarna.akassh.** { *; }
 
-# Keep data classes used with intents
--keepclassmembers class * implements android.os.Parcelable {
-    static ** CREATOR;
+# Embedded terminal (terminal-view + :terminal-emulator).
+-keep class com.termux.** { *; }
+
+# JSch loads its ciphers, key exchanges, signatures, MACs and compression by class name from
+# its config table (Class.forName), so R8 sees no reference to them. The classes it can't find
+# are optional integrations we don't ship (agent sockets, loggers, GSS-API).
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+
+# BouncyCastle: the JCE provider registers its algorithms by class name.
+-keep class org.bouncycastle.jce.provider.BouncyCastleProvider { *; }
+-keep class org.bouncycastle.jcajce.provider.** { *; }
+# Used directly: AES-OCB (Mosh) and Ed25519/X25519 (keys, key exchange).
+-keep class org.bouncycastle.crypto.modes.OCBBlockCipher { *; }
+-keep class org.bouncycastle.crypto.engines.AESEngine { *; }
+-keep class org.bouncycastle.crypto.**.Ed25519* { *; }
+-keep class org.bouncycastle.crypto.**.X25519* { *; }
+-dontwarn org.bouncycastle.**
+
+# kotlinx.serialization looks serializers up through each @Serializable class's companion. The
+# library ships the general rules; these keep ours even if the app keep above is narrowed.
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault,InnerClasses
+-keepclassmembers @kotlinx.serialization.Serializable class com.ivarna.akassh.** {
+    static ** Companion;
 }
-
-# Keep app code package (applicationId may be com.zenithblue.fluxlinux but
-# Kotlin sources stay under com.ivarna.fluxlinux for both flavors).
--keep class com.ivarna.fluxlinux.** { *; }
-
-# Embedded Termux:X11 (cloned module) — keep everything; CmdEntryPoint is
-# launched by class name from app_process and activities via reflection.
--dontwarn com.termux.x11.**
--keep class com.termux.x11.** { *; }
-
-# Shizuku: PhantomProcessFixer calls the private Shizuku.newProcess by reflection.
--keep class rikka.shizuku.Shizuku { private static rikka.shizuku.ShizukuRemoteProcess newProcess(java.lang.String[], java.lang.String[], java.lang.String); }
+-keepclasseswithmembers class com.ivarna.akassh.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

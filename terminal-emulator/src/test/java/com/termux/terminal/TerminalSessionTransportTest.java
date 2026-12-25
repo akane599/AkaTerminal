@@ -1,0 +1,484 @@
+package com.termux.terminal;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.After;
+import org.junit.Test;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/** A {@link TerminalSession} over a {@link TerminalTransport}; the test thread plays the main thread. */
+public class TerminalSessionTransportTest {
+
+    private static final int COLUMNS = 40;
+    private static final int ROWS = 4;
+    private static final int TIMEOUT_MS = 5000;
+
+    private final FakeTransport transport = new FakeTransport();
+    private final FakeMainThread mainThread = new FakeMainThread();
+    private final RecordingClient client = new RecordingClient();
+    private final TerminalSession session = new TerminalSession(transport, 100, client, mainThread);
+
+    @After
+    public void stopWriterThread() {
+        session.finishIfRunning();
+    }
+
+    @Test
+    public void transportStartsOnce_withTheFirstSize() {
+        assertTrue(session.isRunning());
+        assertNull(session.getEmulator());
+        assertTrue(transport.starts.isEmpty());
+
+        session.updateSize(COLUMNS, ROWS);
+        session.updateSize(COLUMNS + 1, ROWS);
+
+        assertEquals(List.of("40x4"), transport.starts);
+        assertTrue(session.isRunning());
+        assertEquals(0, session.getPid());
+        assertNull(session.getCwd());
+    }
+
+    @Test
+    public void remoteOutput_reachesTheEmulator_andNotifiesTheClient() {
+        session.updateSize(COLUMNS, ROWS);
+        byte[] data = bytes("xxhello\u001b]0;web-01\u0007yy");
+        transport.listener.onOutput(data, 2, data.length - 4);
+        assertEquals("", screenText());
+
+        mainThread.runMessages(session);
+
+        assertEquals("hello", screenText());
+        assertEquals("web-01", session.getTitle());
+        assertEquals(1, client.textChanges);
+    }
+
+    @Test(timeout = 4 * TIMEOUT_MS)
+    public void outputLargerThanTheQueue_arrivesWhole() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        StringBuilder sent = new StringBuilder();
+        for (int i = 0; i < 12000; i++) sent.append(i).append("\r\n");
+        byte[] data = bytes(sent.toString());
+        assertTrue(data.length > 3 * 16384);
+
+        // One call, as an SSH channel would deliver a large packet; it blocks until drained.
+        Thread io = new Thread(() -> transport.listener.onOutput(data, 0, data.length));
+        io.start();
+        while (io.isAlive()) {
+            mainThread.runMessages(session);
+            io.join(1);
+        }
+        mainThread.runMessages(session);
+
+        assertTrue(screenText(), screenText().endsWith("11998\n11999"));
+    }
+
+    @Test
+    public void userInput_reachesTheTransport_onlyOnceStarted() throws Exception {
+        session.write("lost");
+        session.updateSize(COLUMNS, ROWS);
+        session.write("ls\r");
+        assertEquals("ls\r", transport.awaitInput(3));
+        session.writeCodePoint(true, 'ş');
+        assertEquals("\u001bş", transport.awaitInput(3));
+        session.write(new byte[0], 0, 0);
+    }
+
+    @Test
+    public void terminalReplies_goBackThroughTheTransport() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        transport.receive("\u001b[6n");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[1;1R", transport.awaitInput(6));
+    }
+
+    @Test
+    public void resizeBurst_reachesTheTransportOnce_whileTheGridFollowsAtOnce() {
+        session.updateSize(COLUMNS, 40);
+        for (int rows = 39; rows >= 20; rows--) session.updateSize(COLUMNS, rows);
+        assertEquals(20, session.getEmulator().mRows);
+        assertTrue(transport.resizes.isEmpty());
+
+        mainThread.runDelayed();
+
+        assertEquals(List.of("40x20"), transport.resizes);
+    }
+
+    @Test
+    public void pendingResize_isDroppedWhenTheSessionEnds() {
+        session.updateSize(COLUMNS, ROWS);
+        session.updateSize(COLUMNS, 20);
+        transport.listener.onClosed(0, null);
+        mainThread.runMessages(session);
+        mainThread.runDelayed();
+        assertTrue(transport.resizes.isEmpty());
+    }
+
+    @Test
+    public void finishIfRunning_closesOnce_andEndsCleanly() {
+        session.updateSize(COLUMNS, ROWS);
+        session.finishIfRunning();
+        session.finishIfRunning();
+        // The transport's own report comes late, and as an error.
+        transport.listener.onClosed(-1, "socket closed");
+        mainThread.runMessages(session);
+        session.finishIfRunning();
+        mainThread.runMessages(session);
+
+        assertEquals(1, transport.closes);
+        assertEquals(1, client.finished);
+        assertFalse(session.isRunning());
+        assertEquals(0, session.getExitStatus());
+        assertEquals("[Session ended]", screenText());
+    }
+
+    @Test
+    public void finishBeforeStart_ends_andNeverConnects() {
+        session.finishIfRunning();
+        mainThread.runMessages(session);
+        assertFalse(session.isRunning());
+        assertEquals(1, client.finished);
+
+        session.updateSize(COLUMNS, ROWS);
+
+        assertNotNull(session.getEmulator());
+        assertTrue(transport.starts.isEmpty());
+    }
+
+    @Test
+    public void remoteExit_showsLastOutputThenTheCode_andReleasesTheTransport() {
+        session.updateSize(COLUMNS, ROWS);
+        transport.receive("bye");
+        transport.listener.onClosed(3, null);
+        transport.listener.onClosed(0, "again");
+        assertTrue(session.isRunning());
+
+        mainThread.runMessages(session);
+
+        assertFalse(session.isRunning());
+        assertEquals(3, session.getExitStatus());
+        assertEquals("bye\n[Session ended (code 3)]", screenText());
+        assertEquals(1, client.finished);
+        assertEquals(1, transport.closes);
+        // Late output and typing go nowhere, and don't block.
+        transport.receive("late");
+        session.write(new byte[100_000], 0, 100_000);
+        mainThread.runMessages(session);
+        assertEquals("bye\n[Session ended (code 3)]", screenText());
+    }
+
+    @Test
+    public void droppedConnection_showsTheReason() {
+        session.updateSize(COLUMNS, ROWS);
+        transport.listener.onClosed(-1, "Connection reset");
+        mainThread.runMessages(session);
+        assertEquals(-1, session.getExitStatus());
+        assertEquals("[Disconnected: Connection reset]", screenText());
+    }
+
+    @Test(timeout = 4 * TIMEOUT_MS)
+    public void failedWrite_endsTheSession_andTypingNeverBlocks() throws Exception {
+        transport.writeError = new IOException("Broken pipe");
+        session.updateSize(COLUMNS, ROWS);
+        session.write("a");
+        // Far more than the queue holds, with nobody reading it.
+        session.write(new byte[100_000], 0, 100_000);
+        assertTrue(mainThread.awaitMessage());
+        mainThread.runMessages(session);
+
+        assertFalse(session.isRunning());
+        assertEquals("[Disconnected: Broken pipe]", screenText());
+    }
+
+    @Test(timeout = 4 * TIMEOUT_MS)
+    public void closingWhileAWriteIsBlocked_isStillACleanEnd() throws Exception {
+        transport.blockWritesUntilClosed = true;
+        session.updateSize(COLUMNS, ROWS);
+        session.write("a");
+        assertTrue(transport.writing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        session.finishIfRunning();
+        mainThread.runMessages(session);
+        assertEquals(0, session.getExitStatus());
+        assertEquals("[Session ended]", screenText());
+    }
+
+    @Test(timeout = 4 * TIMEOUT_MS)
+    public void writing_neverBlocks_whileTheTransportIsStalled() throws Exception {
+        transport.stallWrites = new CountDownLatch(1);
+        session.updateSize(COLUMNS, ROWS);
+        session.write("a");
+        assertTrue(transport.writing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+
+        // This is the main thread: any wait for the transport would run into the timeout.
+        byte[] paste = new byte[300_000];
+        for (int i = 0; i < paste.length; i++) paste[i] = (byte) i;
+        session.write(paste, 0, paste.length);
+        session.write("b");
+        transport.stallWrites.countDown();
+
+        assertEquals('a', (int) transport.input.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        for (int i = 0; i < paste.length; i++) {
+            assertEquals(paste[i], (byte) transport.input.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        }
+        assertEquals("b", transport.awaitInput(1));
+    }
+
+    @Test(timeout = 4 * TIMEOUT_MS)
+    public void inputBeyondTheLimit_isDropped_andNeverBlocks() throws Exception {
+        transport.blockWritesUntilClosed = true;
+        session.updateSize(COLUMNS, ROWS);
+        session.write("a");
+        assertTrue(transport.writing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        for (int i = 0; i < 10; i++) session.write(new byte[1024 * 1024], 0, 1024 * 1024);
+        assertEquals(8, client.warnings);
+        assertTrue(session.isRunning());
+    }
+
+    @Test
+    public void inputQueue_takesWritesWhole_untilTheSoftLimit() {
+        InputQueue queue = new InputQueue(10);
+        assertTrue(queue.offer(bytes("xx12345678"), 2, 8));
+        assertTrue("passes the limit, but whole", queue.offer(bytes("abcdef"), 0, 6));
+        assertFalse(queue.offer(bytes("g"), 0, 1));
+
+        byte[] read = new byte[9];
+        assertEquals(9, queue.read(read));
+        assertEquals("12345678a", new String(read, StandardCharsets.UTF_8));
+        assertTrue(queue.offer(bytes("g"), 0, 1));
+        assertEquals(6, queue.read(read));
+        assertEquals("bcdefg", new String(read, 0, 6, StandardCharsets.UTF_8));
+
+        queue.offer(bytes("late"), 0, 4);
+        queue.close();
+        assertEquals(-1, queue.read(read));
+        assertFalse(queue.offer(bytes("h"), 0, 1));
+    }
+
+    @Test
+    public void inputQueue_keepsTheOrder_whileItGrowsAndShrinks() {
+        InputQueue queue = new InputQueue(1024 * 1024);
+        byte next = 0;
+        byte expected = 0;
+        byte[] read = new byte[3000];
+        for (int round = 0; round < 40; round++) {
+            byte[] data = new byte[round < 20 ? 5000 : 100];
+            for (int i = 0; i < data.length; i++) data[i] = next++;
+            assertTrue(queue.offer(data, 0, data.length));
+            int count = queue.read(read);
+            for (int i = 0; i < count; i++) assertEquals(expected++, read[i]);
+        }
+    }
+
+    @Test
+    public void bracketedPaste_isOneWrite() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        transport.receive("\u001b[?2004h");
+        mainThread.runMessages(session);
+        session.getEmulator().paste("a\nb");
+        assertEquals("\u001b[200~a\rb\u001b[201~", transport.awaitInput(15));
+        assertEquals(1, transport.writes);
+    }
+
+    private String screenText() {
+        return session.getEmulator().getScreen().getTranscriptText().trim();
+    }
+
+    private static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static final class FakeTransport implements TerminalTransport {
+        final List<String> starts = new ArrayList<>();
+        final List<String> resizes = new ArrayList<>();
+        final BlockingQueue<Byte> input = new LinkedBlockingQueue<>();
+        final CountDownLatch writing = new CountDownLatch(1);
+        final CountDownLatch closed = new CountDownLatch(1);
+        volatile IOException writeError;
+        volatile boolean blockWritesUntilClosed;
+        /** Holds writes up until it opens. */
+        volatile CountDownLatch stallWrites;
+        volatile int writes;
+        Listener listener;
+        int closes;
+
+        @Override
+        public void start(int columns, int rows, Listener listener) {
+            starts.add(columns + "x" + rows);
+            this.listener = listener;
+        }
+
+        @Override
+        public void write(byte[] data, int offset, int length) throws IOException {
+            writing.countDown();
+            if (writeError != null) throw writeError;
+            if (blockWritesUntilClosed) {
+                try {
+                    closed.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("Socket closed");
+            }
+            if (stallWrites != null) {
+                try {
+                    stallWrites.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            writes++;
+            for (int i = 0; i < length; i++) input.add(data[offset + i]);
+        }
+
+        @Override
+        public void resize(int columns, int rows) {
+            resizes.add(columns + "x" + rows);
+        }
+
+        @Override
+        public void close() {
+            closes++;
+            closed.countDown();
+        }
+
+        void receive(String text) {
+            byte[] data = bytes(text);
+            listener.onOutput(data, 0, data.length);
+        }
+
+        String awaitInput(int count) throws InterruptedException {
+            byte[] read = new byte[count];
+            for (int i = 0; i < count; i++) {
+                Byte next = input.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                assertNotNull("only " + i + " of " + count + " bytes were written", next);
+                read[i] = next;
+            }
+            return new String(read, StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Collects what the session sends to the main thread; the test runs it. */
+    private static final class FakeMainThread implements TerminalSession.MainThread {
+        private record Sent(int what, int exitCode, String reason) {
+        }
+
+        private final BlockingQueue<Sent> messages = new LinkedBlockingQueue<>();
+        private final List<Runnable> delayed = new ArrayList<>();
+
+        @Override
+        public void send(int what, int exitCode, String reason) {
+            messages.add(new Sent(what, exitCode, reason));
+        }
+
+        @Override
+        public void postDelayed(Runnable task, long delayMs) {
+            delayed.add(task);
+        }
+
+        @Override
+        public void cancel(Runnable task) {
+            delayed.remove(task);
+        }
+
+        void runMessages(TerminalSession session) {
+            Sent next;
+            while ((next = messages.poll()) != null) session.handleMessage(next.what, next.exitCode, next.reason);
+        }
+
+        void runDelayed() {
+            List<Runnable> due = new ArrayList<>(delayed);
+            delayed.clear();
+            due.forEach(Runnable::run);
+        }
+
+        boolean awaitMessage() throws InterruptedException {
+            Sent next = messages.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return next != null && messages.add(next);
+        }
+    }
+
+    private static final class RecordingClient implements TerminalSessionClient {
+        int textChanges;
+        int finished;
+        int warnings;
+
+        @Override
+        public void onTextChanged(TerminalSession changedSession) {
+            textChanges++;
+        }
+
+        @Override
+        public void onTitleChanged(TerminalSession changedSession) {
+        }
+
+        @Override
+        public void onSessionFinished(TerminalSession finishedSession) {
+            finished++;
+        }
+
+        @Override
+        public void onCopyTextToClipboard(TerminalSession session, String text) {
+        }
+
+        @Override
+        public void onPasteTextFromClipboard(TerminalSession session) {
+        }
+
+        @Override
+        public void onBell(TerminalSession session) {
+        }
+
+        @Override
+        public void onColorsChanged(TerminalSession session) {
+        }
+
+        @Override
+        public void onTerminalCursorStateChange(boolean state) {
+        }
+
+        @Override
+        public Integer getTerminalCursorStyle() {
+            return null;
+        }
+
+        @Override
+        public void logError(String tag, String message) {
+        }
+
+        @Override
+        public void logWarn(String tag, String message) {
+            warnings++;
+        }
+
+        @Override
+        public void logInfo(String tag, String message) {
+        }
+
+        @Override
+        public void logDebug(String tag, String message) {
+        }
+
+        @Override
+        public void logVerbose(String tag, String message) {
+        }
+
+        @Override
+        public void logStackTraceWithMessage(String tag, String message, Exception e) {
+        }
+
+        @Override
+        public void logStackTrace(String tag, Exception e) {
+        }
+    }
+}

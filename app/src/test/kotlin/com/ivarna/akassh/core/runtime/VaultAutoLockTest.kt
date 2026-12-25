@@ -1,0 +1,112 @@
+package com.ivarna.akassh.core.runtime
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class VaultAutoLockTest {
+
+    private val transfers = MutableStateFlow(0)
+    private var locks = 0
+
+    /** How long the device slept, during which coroutine delays stand still. */
+    private var sleptMs = 0L
+
+    private fun TestScope.autoLock() = VaultAutoLock(
+        scope = backgroundScope,
+        activeTransfers = transfers,
+        lockVault = { locks++ },
+        graceMs = 30_000,
+        elapsedRealtimeMs = { testScheduler.currentTime + sleptMs },
+    )
+
+    @Test
+    fun `the vault locks in the background, not only on return`() = runTest {
+        val autoLock = autoLock()
+        autoLock.onBackground()
+        advanceTimeBy(30_000)
+        assertEquals(0, locks)
+        advanceTimeBy(1)
+        assertEquals(1, locks)
+    }
+
+    @Test
+    fun `a file picker doesn't lock it`() = runTest {
+        val autoLock = autoLock()
+        autoLock.onBackground()
+        advanceTimeBy(29_000)
+        autoLock.onForeground()
+        advanceTimeBy(60_000)
+        assertEquals(0, locks)
+        assertFalse(autoLock.isUnlockDue.value)
+    }
+
+    @Test
+    fun `time spent asleep counts on return`() = runTest {
+        val autoLock = autoLock()
+        autoLock.onBackground()
+        advanceTimeBy(5_000)
+        sleptMs = 60_000
+        autoLock.onForeground()
+        assertEquals(1, locks)
+    }
+
+    @Test
+    fun `a transfer puts the lock off until it is over`() = runTest {
+        val autoLock = autoLock()
+        transfers.value = 1
+        autoLock.onBackground()
+        advanceTimeBy(600_000)
+        assertEquals(0, locks)
+
+        transfers.value = 0
+        runCurrent()
+        assertEquals(1, locks)
+    }
+
+    @Test
+    fun `returning during a transfer asks for the unlock and leaves the vault open`() = runTest {
+        val autoLock = autoLock()
+        transfers.value = 1
+        autoLock.onBackground()
+        advanceTimeBy(600_000)
+        autoLock.onForeground()
+        assertTrue(autoLock.isUnlockDue.value)
+        assertEquals(0, locks)
+
+        // Leaving for a moment is no way around it.
+        autoLock.onBackground()
+        advanceTimeBy(1_000)
+        autoLock.onForeground()
+        assertTrue(autoLock.isUnlockDue.value)
+
+        autoLock.onAuthenticated()
+        transfers.value = 0
+        advanceTimeBy(60_000)
+        assertFalse(autoLock.isUnlockDue.value)
+        assertEquals(0, locks)
+    }
+
+    @Test
+    fun `without the unlock, the vault locks when the transfer is over`() = runTest {
+        val autoLock = autoLock()
+        transfers.value = 1
+        autoLock.onBackground()
+        advanceTimeBy(600_000)
+        autoLock.onForeground()
+
+        transfers.value = 0
+        runCurrent()
+
+        assertEquals(1, locks)
+        assertFalse(autoLock.isUnlockDue.value)
+    }
+}

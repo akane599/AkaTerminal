@@ -1,14 +1,12 @@
 // termux-app terminal-emulator v0.118.0 (GPLv3), vendored from
 // https://github.com/termux/termux-app/tree/v0.118.0/terminal-emulator.
-// Carries local fixes: TerminalSession.java (M6, never SIGKILL pid 0; pty resizes coalesced by
+// Pure Java: upstream's JNI pty and subprocess are gone. Local changes:
+// TerminalSession.java (runs over a TerminalTransport such as SSH or Mosh; resizes coalesced by
 // PtySizeCoalescer.java),
 // TerminalEmulator.java (CSI < / CSI = consumed, not printed),
 // TerminalBuffer.java (the word at a tap spans wrapped rows in the transcript, in
-// linear time),
-// TerminalColorScheme.java (default text, background and cursor are the app's
-// tokens) and src/main/jni/termux.c (L33, close ptm on errors, retry waitpid on EINTR).
-// Built here so libtermux.so is compiled from source with 16 KB page alignment
-// (jitpack's prebuilt ships 4 KB LOAD alignment).
+// linear time) and
+// TerminalColorScheme.java (default text, background and cursor are the app's tokens).
 plugins {
     id("com.android.library")
 }
@@ -16,29 +14,24 @@ plugins {
 android {
     namespace = "com.termux.terminal"
     compileSdk = 36
-    ndkVersion = "29.0.14206865"
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         minSdk = 26
-        externalNativeBuild {
-            ndkBuild {
-                cFlags += listOf("-std=c11", "-Wall", "-Wextra", "-Werror", "-Os", "-fno-stack-protector", "-Wl,--gc-sections")
-            }
-        }
-        // Same as the app's host binaries and libXlorie: arm64-v8a only.
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
-    }
-
-    externalNativeBuild {
-        ndkBuild {
-            path = file("src/main/jni/Android.mk")
-        }
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

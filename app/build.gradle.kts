@@ -110,6 +110,10 @@ android {
                 // BouncyCastle's jar signatures don't match the dexed classes.
                 "/META-INF/BC*.DSA",
                 "/META-INF/BC*.SF",
+                // BouncyCastle's tables for the Picnic signature and messages for X.509 reviews: 1.3 MB
+                // that nothing here loads.
+                "org/bouncycastle/pqc/crypto/picnic/**",
+                "org/bouncycastle/x509/**",
                 // Baseline profiles are off for F-Droid reproducible builds.
                 "**.prof",
                 "assets/dexopt/baseline.prof",

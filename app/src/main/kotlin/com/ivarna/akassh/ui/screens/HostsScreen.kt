@@ -95,7 +95,7 @@ private enum class HostsDialog { NEW, EDIT, DELETE, QUICK_CONNECT, IMPORT }
 
 /**
  * The home screen: tap a host to connect. [onConnectHost] gets saved hosts, [onQuickConnect] one that
- * is in no list and has an id of its own.
+ * is in no list and has an id of its own, and [onSaveAndConnect] one like it that has to be saved first.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -109,6 +109,7 @@ fun HostsScreen(
     onOpenSftp: (HostProfile) -> Unit,
     onOpenActiveTerminal: () -> Unit,
     onSaveHost: (HostProfile) -> Unit,
+    onSaveAndConnect: (HostProfile) -> Unit,
     onDeleteHost: (String) -> Unit,
     onImportConfig: (List<HostProfile>, List<PortForwardRule>) -> Unit,
     modifier: Modifier = Modifier,
@@ -209,12 +210,7 @@ fun HostsScreen(
             keys = keys,
             onConnect = { host, save ->
                 closeDialog()
-                if (save) {
-                    onSaveHost(host)
-                    onConnectHost(host)
-                } else {
-                    onQuickConnect(host)
-                }
+                if (save) onSaveAndConnect(host) else onQuickConnect(host)
             },
             onDismiss = closeDialog,
         )

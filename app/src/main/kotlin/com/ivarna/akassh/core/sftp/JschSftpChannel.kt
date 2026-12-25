@@ -38,15 +38,26 @@ internal class JschSftpChannel(
 
     override fun lstat(path: String): SftpAttributes = call(path) { it.lstat(literal(path)).toAttributes() }
 
+    // Doesn't know wildcards.
+    override fun realpath(path: String): String = call(path) { it.realpath(path) }
+
     override fun openRead(path: String): InputStream = GuardedInput(call(path) { it.get(literal(path)) })
 
     override fun openWrite(path: String): OutputStream = GuardedOutput(call(path) { it.put(literal(path)) })
 
-    // The one operation without wildcards.
+    // Doesn't know wildcards.
     override fun mkdir(path: String) = call(path) { it.mkdir(path) }
 
     override fun rename(oldPath: String, newPath: String) =
         call(oldPath) { it.rename(literal(oldPath), literal(newPath)) }
+
+    override fun chmod(path: String, mode: Int) = call(path) { it.chmod(mode, literal(path)) }
+
+    override fun chown(path: String, uid: Int, gid: Int) = call(path) {
+        // The group first: a file that was given away is no longer ours to change.
+        it.chgrp(gid, literal(path))
+        it.chown(uid, literal(path))
+    }
 
     override fun rm(path: String) = call(path) { it.rm(literal(path)) }
 
@@ -145,6 +156,9 @@ internal class JschSftpChannel(
         /** JSch takes paths for patterns: without this, deleting a file named `*` would empty its directory. */
         fun literal(path: String): String = path.replace(WILDCARDS) { "\\" + it.value }
 
+        /** 07777 */
+        const val MODE_BITS = 0xfff
+
         val WILDCARDS = Regex("""[\\*?]""")
 
         fun SftpATTRS.toAttributes() = SftpAttributes(
@@ -154,6 +168,9 @@ internal class JschSftpChannel(
             // An unsigned number in an int.
             modifiedEpochSec = mTime.toLong() and 0xffffffffL,
             permissionsString = permissionsString,
+            mode = (permissions and MODE_BITS).takeIf { flags and SftpATTRS.SSH_FILEXFER_ATTR_PERMISSIONS != 0 },
+            uid = uId.takeIf { flags and SftpATTRS.SSH_FILEXFER_ATTR_UIDGID != 0 },
+            gid = gId.takeIf { flags and SftpATTRS.SSH_FILEXFER_ATTR_UIDGID != 0 },
         )
     }
 }

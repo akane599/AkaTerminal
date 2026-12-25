@@ -57,6 +57,10 @@ class SessionRegistryTest {
     private var countChanges = 0
     private var disconnects = 0
 
+    /** The live sessions at each count change. */
+    private val liveCounts = mutableListOf<Int>()
+    private val copied = mutableListOf<String>()
+
     private lateinit var vault: VaultRepository
     private lateinit var registry: SessionRegistry
 
@@ -87,8 +91,12 @@ class SessionRegistryTest {
                 MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
             },
             startTunnels = { _, rules -> startedTunnels += rules.map { it.id } },
-            onCountChanged = { countChanges++ },
+            onCountChanged = {
+                countChanges++
+                liveCounts += registry.liveSessionCount
+            },
             onDisconnected = { disconnects++ },
+            copyText = { _, text -> copied += text },
         )
     }
 
@@ -229,6 +237,44 @@ class SessionRegistryTest {
     }
 
     @Test
+    fun `a session that ended isn't live any more, though its tab stays`() {
+        val (a, b) = List(2) { open() }
+        sshStates[0](SshTransportState.Connected)
+        assertEquals(2, registry.liveSessionCount)
+
+        // Noticed by the transport first, or only by the terminal.
+        sshStates[0](SshTransportState.Disconnected("Gone"))
+        assertEquals(1, registry.liveSessionCount)
+        finish(tab(b).session, 0)
+
+        assertEquals(0, registry.liveSessionCount)
+        assertEquals(2, registry.sessionCount)
+        assertEquals(listOf(1, 2, 1, 0), liveCounts)
+        // The terminal's own news of an end that is known already.
+        finish(tab(a).session, -1)
+        assertEquals(listOf(1, 2, 1, 0), liveCounts)
+
+        registry.reconnectSession(ctx, a)
+        assertEquals(1, registry.liveSessionCount)
+        assertEquals(1, liveCounts.last())
+    }
+
+    @Test
+    fun `only the tab in view may write to the clipboard`() {
+        val (a, b) = List(2) { open() }
+        tab(a).session.onCopyTextToClipboard("from the background")
+        tab(b).session.onCopyTextToClipboard("in view")
+        assertEquals(listOf("in view"), copied)
+
+        registry.switchSession(0)
+        tab(a).session.onCopyTextToClipboard("now in view")
+        val closed = tab(b).session
+        registry.closeSession(ctx, 1)
+        closed.onCopyTextToClipboard("closed")
+        assertEquals(listOf("in view", "now in view"), copied)
+    }
+
+    @Test
     fun `connecting starts the host's automatic tunnels and records the time`() {
         open()
         assertEquals(emptyList<String>(), startedTunnels)
@@ -294,10 +340,6 @@ class SessionRegistryTest {
         val id = open()
         sshStates.last()(SshTransportState.Connected)
         sshStates.last()(SshTransportState.Disconnected("Gone"))
-        // The terminal doesn't know yet, so it could still be a clean exit.
-        registry.onForegroundReturn(ctx)
-        assertEquals(1, sshProfiles.size)
-
         finish(tab(id).session, -1)
         registry.onForegroundReturn(ctx)
 
@@ -306,6 +348,34 @@ class SessionRegistryTest {
         // Still at it, so there's nothing to do.
         registry.onForegroundReturn(ctx)
         assertEquals(2, sshProfiles.size)
+    }
+
+    @Test
+    fun `a session whose end is still being processed reconnects right after`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        sshStates.last()(SshTransportState.Disconnected("Gone"))
+        // The terminal doesn't know yet, so it could still be a clean exit.
+        registry.onForegroundReturn(ctx)
+        assertEquals(1, sshProfiles.size)
+
+        finish(tab(id).session, -1)
+
+        assertEquals(2, sshProfiles.size)
+        assertEquals(SessionConnectionState.CONNECTING, tab(id).connectionState)
+    }
+
+    @Test
+    fun `a session that turns out to have exited isn't reconnected right after`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+        sshStates.last()(SshTransportState.Disconnected("Exited"))
+        registry.onForegroundReturn(ctx)
+
+        finish(tab(id).session, 0)
+
+        assertEquals(1, sshProfiles.size)
+        assertTrue(tab(id).cleanExit)
     }
 
     @Test

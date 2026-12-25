@@ -48,12 +48,18 @@ interface SshInteraction {
     ): List<String>?
 }
 
-/** Tunable connection options reflecting current battery/foreground policy. */
+/**
+ * Tunable connection options reflecting current battery/foreground policy.
+ *
+ * @property isolated connect separately, jump hosts included, instead of sharing the host's connection.
+ *   JSch has one reader per connection: a forward whose client stops reading holds up everything on it.
+ */
 data class SshConnectOptions(
     val foregroundKeepAliveSeconds: Int = 45,
     val backgroundKeepAliveSeconds: Int = 0,
     val connectTimeoutMs: Int = 15_000,
     val isInBackground: Boolean = false,
+    val isolated: Boolean = false,
 ) {
     fun effectiveKeepAliveSeconds(hostOverrideSeconds: Int?): Int {
         if (isInBackground) return backgroundKeepAliveSeconds.coerceAtLeast(0)
@@ -64,8 +70,8 @@ data class SshConnectOptions(
 /**
  * Reference-counted lease on an established JSch [Session].
  *
- * Multiple consumers (shell, SFTP, port forwards) targeting the same [HostProfile] can share
- * one multiplexed TCP/SSH connection. Closing a lease decrements the refcount; when the last
+ * Multiple consumers (shells, SFTP) targeting the same [HostProfile] share one multiplexed TCP/SSH
+ * connection, unless they ask for an [isolated][SshConnectOptions.isolated] one. Closing a lease decrements the refcount; when the last
  * lease closes, the underlying session (and any ProxyJump parent leases) disconnect cleanly.
  */
 interface SshSessionLease : Closeable {

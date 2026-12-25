@@ -767,7 +767,7 @@ internal fun TerminalDrawerSheet(
             )
         }
         // The service drops the lock with the last connection, so there is nothing to hold without one.
-        val canHold = sessions.isNotEmpty()
+        val canHold = wakeLockHeld || sessions.any { !it.isDisconnected }
         DrawerActionRow(
             icon = Icons.Sharp.Coffee,
             label = stringResource(R.string.terminal_drawer_wakelock),

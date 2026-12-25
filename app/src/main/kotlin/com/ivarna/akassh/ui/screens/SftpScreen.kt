@@ -113,6 +113,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.R
+import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.sftp.RemoteFileEntry
 import com.ivarna.akassh.core.sftp.SftpPaths
 import com.ivarna.akassh.core.sftp.SftpRepository
@@ -162,6 +163,9 @@ private val FILE_ROW_HEIGHT = 52.dp
 /**
  * The files of [host], over the connection its terminals and tunnels use too. Leaving the screen ends
  * its SFTP sessions (and a transfer), nothing else on the connection.
+ *
+ * @param isCovered the app is locked, and hides this screen while its transfer goes on: no dialog may
+ *   show above the cover
  */
 @Composable
 fun SftpScreen(
@@ -172,6 +176,7 @@ fun SftpScreen(
     connectOptions: () -> SshConnectOptions,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    isCovered: Boolean = false,
 ) {
     // Another host starts from scratch, with the old one's sessions closed.
     key(host.id) {
@@ -191,7 +196,7 @@ fun SftpScreen(
         LaunchedEffect(browser, browser.attempt) { browser.connect() }
         LaunchedEffect(browser.path) { savedPath = browser.path }
         DisposableEffect(browser) { onDispose { browser.close() } }
-        SftpBrowserContent(browser, onBack, modifier)
+        SftpBrowserContent(browser, isCovered, onBack, modifier)
     }
 }
 
@@ -438,7 +443,7 @@ private class SftpBrowser(
                 val chosen = if (taken.isEmpty() || askToReplace(taken, files)) files else files - taken.toSet()
                 chosen.forEachIndexed { index, file ->
                     transfer.begin(file.name, index + 1, chosen.size)
-                    uploadFile(session, file, dir, transfer)
+                    uploadFile(session, file, dir, isNew = file.name !in existing, transfer)
                 }
                 if (chosen.size == 1) "Uploaded ${chosen.first().name}" else "Uploaded ${chosen.size} files"
             }
@@ -451,9 +456,9 @@ private class SftpBrowser(
         current.isCancelling = true
         transferJob?.cancel()
         // Cancelling alone waits for the next chunk, which a dead connection never delivers.
-        transferSession?.close()
+        transferSession?.closeAfterCancelling()
         say(
-            if (current.isUpload) "Upload cancelled. The last file may be incomplete on the server."
+            if (current.isUpload) "Upload cancelled. A new file may be incomplete on the server."
             else "Download cancelled",
         )
     }
@@ -468,7 +473,7 @@ private class SftpBrowser(
     fun close() {
         loadJob?.cancel()
         transferJob?.cancel()
-        transferSession?.close()
+        transferSession?.closeAfterCancelling()
         session?.close()
         session = null
     }
@@ -519,6 +524,8 @@ private class SftpBrowser(
         }
         transfer = started
         transferJob = scope.launch {
+            // It goes on with the app in the background, also when no terminal is open.
+            AppRuntime.beginSftpTransfer()
             try {
                 say(withContext(Dispatchers.IO) { work(started) })
             } catch (e: CancellationException) {
@@ -528,6 +535,7 @@ private class SftpBrowser(
                 ensureActive()
                 say(e.readable())
             } finally {
+                AppRuntime.endSftpTransfer()
                 transfer = null
                 if (uploadDir != null && uploadDir == path && phase == SftpPhase.Ready) refresh()
             }
@@ -550,6 +558,7 @@ private class SftpBrowser(
         session: SftpSession,
         file: SftpUploadSource,
         dir: String,
+        isNew: Boolean,
         transfer: SftpTransfer,
     ) {
         val input = resolver.openInputStream(file.uri) ?: throw IOException("Couldn't read ${file.name}")
@@ -557,7 +566,11 @@ private class SftpBrowser(
             try {
                 session.upload(it, SftpPaths.join(dir, file.name), file.sizeBytes, transfer::report)
             } catch (e: IOException) {
-                throw IOException("${e.readable()}. ${file.name} may be incomplete on the server.", e)
+                throw if (isNew) {
+                    IOException("${e.readable()}. ${file.name} may be incomplete on the server.", e)
+                } else {
+                    e
+                }
             }
         }
     }
@@ -654,7 +667,12 @@ private fun sftpDetails(entry: RemoteFileEntry): String = listOfNotNull(
 ).joinToString(" · ")
 
 @Composable
-private fun SftpBrowserContent(browser: SftpBrowser, onBack: () -> Unit, modifier: Modifier = Modifier) {
+private fun SftpBrowserContent(
+    browser: SftpBrowser,
+    isCovered: Boolean,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var renaming by remember { mutableStateOf<RemoteFileEntry?>(null) }
@@ -753,6 +771,7 @@ private fun SftpBrowserContent(browser: SftpBrowser, onBack: () -> Unit, modifie
         }
     }
 
+    if (isCovered) return
     selected?.let { entry ->
         SftpActionSheet(
             entry = entry,

@@ -15,21 +15,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** @property isDirectory false for a symlink, whatever it points to */
+/**
+ * @property isDirectory false for a symlink, whatever it points to
+ * @property mode the permission bits, `0xfff` at most, or null if the server didn't say; the same goes
+ *   for [uid] and [gid]
+ */
 internal data class SftpAttributes(
     val isDirectory: Boolean,
     val isSymlink: Boolean,
     val sizeBytes: Long,
     val modifiedEpochSec: Long,
     val permissionsString: String,
+    val mode: Int? = null,
+    val uid: Int? = null,
+    val gid: Int? = null,
 )
 
 internal data class SftpItem(val name: String, val attributes: SftpAttributes)
@@ -53,6 +62,9 @@ internal interface SftpChannelApi : Closeable {
     /** Doesn't follow a symlink at [path]. */
     fun lstat(path: String): SftpAttributes
 
+    /** [path] with all symlinks followed. */
+    fun realpath(path: String): String
+
     fun openRead(path: String): InputStream
 
     /** Creates or truncates the file. Closing the stream can fail too, and then so has the upload. */
@@ -62,6 +74,10 @@ internal interface SftpChannelApi : Closeable {
 
     /** May replace an existing [newPath]. */
     fun rename(oldPath: String, newPath: String)
+
+    fun chmod(path: String, mode: Int)
+
+    fun chown(path: String, uid: Int, gid: Int)
 
     /** Removes a file, or a symlink itself. */
     fun rm(path: String)
@@ -151,7 +167,9 @@ class SftpSession internal constructor(
     }
 
     /**
-     * Replaces an existing file. A transfer that fails or is cancelled leaves what was written until then.
+     * Replaces an existing file only once all of [input] has arrived next to it: if the transfer fails or
+     * is cancelled, the old file is still there. A new file keeps what was written until then, and so
+     * does an existing one in a directory that takes no new files.
      *
      * [onProgress] is called on a background thread. [input] is not closed.
      */
@@ -161,7 +179,28 @@ class SftpSession internal constructor(
         totalBytes: Long = -1L,
         onProgress: (TransferProgress) -> Unit = {},
     ) = onChannel {
-        channel.openWrite(resolve(remotePath)).use { copy(input, it, totalBytes, onProgress) }
+        val path = resolve(remotePath)
+        val existing = try {
+            requireFile(path)
+        } catch (_: FileNotFoundException) {
+            null
+        }
+        // Replacing a symlink itself would leave the file it points to as it was.
+        val target = if (existing == null) path else channel.realpath(path)
+        val staged = existing?.let { createStaged(target) }
+        if (existing == null || staged == null) {
+            channel.openWrite(path).use { copy(input, it, totalBytes, onProgress) }
+            return@onChannel
+        }
+        try {
+            channel.openWrite(staged).use { copy(input, it, totalBytes, onProgress) }
+            copyAccess(existing, staged)
+            currentCoroutineContext().ensureActive()
+            replace(target, staged)
+        } catch (e: Throwable) {
+            runCatching { channel.rm(staged) }
+            throw e
+        }
     }
 
     suspend fun mkdir(path: String) = onChannel { channel.mkdir(resolve(path)) }
@@ -213,6 +252,17 @@ class SftpSession internal constructor(
         content.decodeToString(0, end)
     }
 
+    /**
+     * [close], but an operation that was cancelled gets up to [timeoutMs] to clean up after itself. It
+     * may never end on its own, on a dead connection.
+     */
+    fun closeAfterCancelling(timeoutMs: Long = CLEANUP_TIMEOUT_MS) {
+        CoroutineScope(ioDispatcher).launch {
+            withTimeoutOrNull(timeoutMs) { mutex.withLock { } }
+            close()
+        }
+    }
+
     /** Returns at once, also on the main thread; a running operation fails. */
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
@@ -238,6 +288,63 @@ class SftpSession internal constructor(
 
     private fun requireFile(path: String): SftpAttributes =
         channel.stat(path).also { if (it.isDirectory) throw IOException("$path is a directory") }
+
+    /** An empty file next to [target] that nobody else can read, or null if there can't be one. */
+    private fun createStaged(target: String): String? {
+        val staged = siblingOf(target, "tmp")
+        try {
+            channel.openWrite(staged).close()
+        } catch (_: IOException) {
+            return null
+        }
+        // The file it replaces may be a secret.
+        ignoringRefusal { channel.chmod(staged, OWNER_ONLY) }
+        return staged
+    }
+
+    /** As far as the server allows: only root may give files away. */
+    private fun copyAccess(from: SftpAttributes, to: String) {
+        if (from.uid != null && from.gid != null) {
+            ignoringRefusal {
+                val now = channel.lstat(to)
+                if (now.uid != from.uid || now.gid != from.gid) channel.chown(to, from.uid, from.gid)
+            }
+        }
+        // Last, as a new owner clears some of the bits.
+        if (from.mode != null) ignoringRefusal { channel.chmod(to, from.mode) }
+    }
+
+    /** Moves [staged] to [target]. At any moment, one of the two versions is complete on the server. */
+    private fun replace(target: String, staged: String) {
+        try {
+            channel.rename(staged, target)
+            return
+        } catch (e: IOException) {
+            if (!lease.isConnected) throw e
+        }
+        // The server doesn't rename over existing files.
+        val backup = siblingOf(target, "bak")
+        channel.rename(target, backup)
+        try {
+            channel.rename(staged, target)
+        } catch (e: IOException) {
+            try {
+                channel.rename(backup, target)
+            } catch (_: IOException) {
+                throw IOException("$target couldn't be replaced; the old file is now $backup", e)
+            }
+            throw e
+        }
+        ignoringRefusal { channel.rm(backup) }
+    }
+
+    private inline fun ignoringRefusal(operation: () -> Unit) {
+        try {
+            operation()
+        } catch (_: IOException) {
+            // The next operation reports a lost connection.
+        }
+    }
 
     private fun toEntry(dir: String, item: SftpItem): RemoteFileEntry {
         val path = SftpPaths.join(dir, item.name)
@@ -307,6 +414,15 @@ class SftpSession internal constructor(
 
     private companion object {
         const val BUFFER_BYTES = 64 * 1024
+        const val CLEANUP_TIMEOUT_MS = 3_000L
+
+        /** 0600 */
+        const val OWNER_ONLY = 0x180
+
+        fun siblingOf(path: String, extension: String): String = SftpPaths.join(
+            SftpPaths.parent(path),
+            ".akassh-upload-${UUID.randomUUID().toString().take(8)}.$extension",
+        )
 
         /** Names with a slash are not valid, and could lead out of the directory (here or on this device). */
         fun isChild(name: String): Boolean = name.isNotEmpty() && name != "." && name != ".." && '/' !in name

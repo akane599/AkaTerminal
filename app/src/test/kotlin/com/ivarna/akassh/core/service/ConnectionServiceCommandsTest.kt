@@ -7,22 +7,35 @@ import org.junit.Test
 
 class ConnectionServiceCommandsTest {
 
-    private class Recorder(private val sessions: Int, private val tunnels: Int) : ConnectionServiceCommands.Actions {
+    private class Recorder(
+        private val sessions: Int,
+        private val tunnels: Int,
+        private val transfers: Int,
+    ) : ConnectionServiceCommands.Actions {
         val calls = mutableListOf<String>()
 
         override fun liveSessionCount(): Int = sessions
         override fun liveTunnelCount(): Int = tunnels
+        override fun liveTransferCount(): Int = transfers
         override fun exitAll() { calls += "exitAll" }
         override fun toggleWakeLock() { calls += "toggle" }
         override fun releaseWakeLock() { calls += "release" }
         override fun stop() { calls += "stop" }
-        override fun showForeground(sessions: Int, tunnels: Int) { calls += "show $sessions+$tunnels" }
+        override fun showForeground(sessions: Int, tunnels: Int, transfers: Int) {
+            calls += "show $sessions+$tunnels" + if (transfers > 0) "+$transfers" else ""
+        }
     }
 
-    /** @param sent the counts in the command; [live] what is really open */
-    private fun start(action: String?, sent: Pair<Int, Int> = 0 to 0, live: Pair<Int, Int> = 0 to 0): List<String> {
-        val recorder = Recorder(live.first, live.second)
-        ConnectionServiceCommands.onStartCommand(action, sent.first, sent.second, recorder)
+    /** @param sent the sessions and tunnels in the command; [live] what is really open */
+    private fun start(
+        action: String?,
+        sent: Pair<Int, Int> = 0 to 0,
+        live: Pair<Int, Int> = 0 to 0,
+        sentTransfers: Int = 0,
+        liveTransfers: Int = 0,
+    ): List<String> {
+        val recorder = Recorder(live.first, live.second, liveTransfers)
+        ConnectionServiceCommands.onStartCommand(action, sent.first, sent.second, sentTransfers, recorder)
         return recorder.calls
     }
 
@@ -36,6 +49,14 @@ class ConnectionServiceCommandsTest {
     @Test
     fun `an update without open connections releases the wakelock and stops`() {
         assertEquals(listOf("release", "stop"), start(null, sent = 0 to 0, live = 2 to 2))
+    }
+
+    @Test
+    fun `a file transfer alone keeps the service going until it is over`() {
+        assertEquals(listOf("show 0+0+1"), start(null, sentTransfers = 1))
+        assertEquals(listOf("toggle", "show 0+0+1"), start(ACTION_TOGGLE_WAKELOCK, liveTransfers = 1))
+        assertEquals(listOf("release", "stop"), start(null, sentTransfers = 0, liveTransfers = 1))
+        assertEquals(listOf("release", "stop"), start(ACTION_TOGGLE_WAKELOCK, sentTransfers = 1))
     }
 
     @Test
@@ -61,5 +82,7 @@ class ConnectionServiceCommandsTest {
         assertEquals("1 tunnel", ConnectionServiceCommands.summary(0, 1))
         assertEquals("2 sessions · 1 tunnel", ConnectionServiceCommands.summary(2, 1))
         assertEquals("1 session · 3 tunnels", ConnectionServiceCommands.summary(1, 3))
+        assertEquals("1 session · 1 transfer", ConnectionServiceCommands.summary(1, 0, 1))
+        assertEquals("2 transfers", ConnectionServiceCommands.summary(0, 0, 2))
     }
 }

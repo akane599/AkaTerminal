@@ -9,6 +9,7 @@ import com.jcraft.jsch.Session
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -23,6 +24,7 @@ import java.io.OutputStream
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The hosts to connect to for [target], outermost jump host first and [target] last.
@@ -36,7 +38,9 @@ fun resolveJumpChain(target: HostProfile, lookup: HostLookup): List<HostProfile>
     while (!jumpId.isNullOrBlank()) {
         val from = chain.first().displayTitle
         require(visited.add(jumpId)) { "The jump hosts of ${target.displayTitle} go in a circle at $from" }
-        val jump = requireNotNull(lookup.findHost(jumpId)) { "The jump host of $from no longer exists" }
+        val jump = requireNotNull(lookup.findHost(jumpId)) {
+            if (lookup.isUnlocked) "The jump host of $from no longer exists" else "Unlock the vault to use a jump host"
+        }
         chain.addFirst(jump)
         jumpId = jump.jumpHostId
     }
@@ -49,6 +53,12 @@ internal interface SshLink {
     val remoteAddress: String
     val isConnected: Boolean
 
+    /** When something last arrived, in [System.nanoTime]. */
+    val lastReadAtNanos: Long
+
+    /** False while the reader is busy passing on what arrived, so that an answer may be waiting unread. */
+    val isAwaitingData: Boolean
+
     /**
      * Returns true if a [probe] is needed for the change to take effect: with keepalives off, the
      * reader waits without a timeout and only looks at the interval again once something arrives.
@@ -60,6 +70,9 @@ internal interface SshLink {
 
     /** Network I/O. */
     fun disconnect()
+
+    /** [disconnect] without a goodbye, whose sending could block for minutes on a dead connection. */
+    fun abort()
 }
 
 /** Connects a single hop, through the session of the previous one (`via`) if there is one. */
@@ -76,18 +89,25 @@ internal fun interface SshDialer {
 /**
  * Shares one SSH connection per saved host between everything that uses it.
  *
- * Hosts that aren't saved (quick connect) get a connection of their own. Every hop of a ProxyJump
- * chain is pooled like any other host, and a connection holds a lease on the hop it runs through.
+ * Hosts that aren't saved (quick connect) get a connection of their own, and so does whoever asks for
+ * an [isolated][SshConnectOptions.isolated] one. Every hop of a ProxyJump chain is pooled like any
+ * other host, and a connection holds a lease on the hop it runs through.
  *
  * Closing leases, [closeAll] and [updateKeepAliveForAll] return at once and may be called on the
  * main thread; the network work happens in the background.
+ *
+ * @param onDeadSessionDetected called in the background after a connection that didn't answer its
+ *   [probe][SshLink.probe] was cut off. Its leases aren't connected any more by then.
  */
 class SshConnectionManager internal constructor(
     private val dialer: SshDialer,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onDeadSessionDetected: () -> Unit = {},
+    private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
 ) : SshConnector {
 
-    constructor(knownHosts: KnownHostsStore) : this(JschDialer(HostKeyVerifier(knownHosts)))
+    constructor(knownHosts: KnownHostsStore, onDeadSessionDetected: () -> Unit = {}) :
+        this(JschDialer(HostKeyVerifier(knownHosts)), onDeadSessionDetected = onDeadSessionDetected)
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
@@ -118,7 +138,7 @@ class SshConnectionManager internal constructor(
         val hops = chain.mapIndexed { index, host ->
             Hop(
                 profile = host,
-                poolKey = host.id.takeIf { it.isNotBlank() && lookup.findHost(it) != null },
+                poolKey = host.id.takeIf { !options.isolated && it.isNotBlank() && lookup.findHost(it) != null },
                 route = chain.take(index + 1).map { "${it.username}@${canonicalHostKeyId(it.hostname, it.port)}" },
             )
         }
@@ -260,9 +280,31 @@ class SshConnectionManager internal constructor(
 
     private fun setKeepAlive(connection: PooledConnection, seconds: Int) {
         if (connection.link.setKeepAliveSeconds(seconds.coerceAtLeast(0))) {
-            // Fails when the connection died in the meantime, which its reader reports.
-            scope.launch { runCatching { connection.link.probe() } }
+            connection.replaceProbe(scope.launch { probe(connection) })
+        } else if (seconds <= 0) {
+            // Back in the background, where an answer may take its time.
+            connection.replaceProbe(null)
         }
+    }
+
+    /**
+     * Cuts the connection off if it doesn't answer. Nothing else would for a quarter of an hour: its
+     * reader still waits without a timeout, and TCP goes on resending.
+     */
+    private suspend fun probe(connection: PooledConnection) {
+        val link = connection.link
+        val sentAt = System.nanoTime()
+        // On its own, as it blocks while the connection takes no more data. Fails when the connection
+        // died in the meantime, which its reader reports.
+        scope.launch { runCatching { link.probe() } }
+        delay(probeTimeoutMs)
+        if (!link.isConnected || !link.isAwaitingData || link.lastReadAtNanos - sentAt >= 0) return
+        synchronized(stateLock) {
+            val poolKey = connection.hop.poolKey
+            if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
+        }
+        runCatching { link.abort() }
+        onDeadSessionDetected()
     }
 
     private suspend fun exec(lease: SshSessionLease, command: String, timeoutMs: Long): SshExecResult {
@@ -292,7 +334,7 @@ class SshConnectionManager internal constructor(
 
     private class Snapshot(val closeCount: Int, val keepAlivePolicyCount: Int)
 
-    /** @property poolKey null for a host that isn't saved, whose connection is not shared */
+    /** @property poolKey null for a connection that isn't shared */
     private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
 
     /** The mutable fields are guarded by [stateLock]. */
@@ -300,9 +342,16 @@ class SshConnectionManager internal constructor(
         var leases = 0
         var isClosed = false
 
+        private val probe = AtomicReference<Job?>()
+
         val profile: HostProfile get() = hop.profile
 
+        fun replaceProbe(next: Job?) {
+            probe.getAndSet(next)?.cancel()
+        }
+
         fun tearDown() {
+            replaceProbe(null)
             try {
                 runCatching { link.disconnect() }
             } finally {
@@ -333,6 +382,7 @@ class SshConnectionManager internal constructor(
     private companion object {
         const val MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
         const val EXEC_POLL_MS = 20L
+        const val PROBE_TIMEOUT_MS = 10_000L
     }
 }
 

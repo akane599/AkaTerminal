@@ -15,6 +15,11 @@ data class VaultData(
     val tunnels: List<PortForwardRule> = emptyList(),
     val knownHosts: List<KnownHostEntry> = emptyList(),
 ) {
+    /** Keeps the contents out of logs. */
+    override fun toString(): String =
+        "VaultData(version=$version, hosts=${hosts.size}, keys=${keys.size}, tunnels=${tunnels.size}, " +
+            "knownHosts=${knownHosts.size})"
+
     companion object {
         const val CURRENT_VERSION = 1
     }
@@ -77,6 +82,11 @@ data class HostProfile(
 
     val endpointLabel: String
         get() = if (port == 22) "$username@$hostname" else "$username@$hostname:$port"
+
+    /** Without [password], and without [startupCommand], which can hold secrets too. */
+    override fun toString(): String =
+        "HostProfile(id=$id, name=$name, endpoint=$endpointLabel, protocol=$protocol, authMethod=$authMethod, " +
+            "keyId=$keyId, hasPassword=${password != null}, jumpHostId=$jumpHostId)"
 }
 
 @Serializable
@@ -89,7 +99,12 @@ data class SshKeyRecord(
     val passphrase: String? = null,
     val fingerprintSha256: String,
     val createdAt: Long = 0L,
-)
+) {
+    /** Without [privateKeyPem] and [passphrase]. */
+    override fun toString(): String =
+        "SshKeyRecord(id=$id, name=$name, algorithm=$algorithm, fingerprintSha256=$fingerprintSha256, " +
+            "hasPassphrase=${passphrase != null})"
+}
 
 @Serializable
 data class PortForwardRule(
@@ -153,6 +168,9 @@ interface KnownHostsStore {
 
 /** Narrow read-only seam for resolving host profiles (ProxyJump) and SSH keys. */
 interface HostLookup {
+    /** While false nothing is found, which says nothing about whether it exists. */
+    val isUnlocked: Boolean get() = true
+
     fun findHost(hostId: String): HostProfile?
     fun findKey(keyId: String): SshKeyRecord?
 }

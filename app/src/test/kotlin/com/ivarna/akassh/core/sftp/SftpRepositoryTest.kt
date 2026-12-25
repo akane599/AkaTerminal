@@ -195,6 +195,98 @@ class SftpRepositoryTest {
     }
 
     @Test
+    fun `an upload that fails or is cancelled leaves the existing file alone`() = runTest {
+        val old = content(10)
+        remote.file("/home/akane/notes", old)
+        val session = open()
+
+        val broken = object : InputStream() {
+            var isFirst = true
+            override fun read(): Int = error("Too slow")
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                if (isFirst) len.also { isFirst = false } else throw IOException("The network is gone")
+        }
+        assertFails { session.upload(broken, "notes") }
+        val cancelled = launch(UnconfinedTestDispatcher(testScheduler)) {
+            session.upload(ByteArrayInputStream(content(1_000_000)), "notes") { if (it.bytesTransferred > 0) cancel() }
+        }
+        cancelled.join()
+        remote.closeError = IOException("Disk full")
+        remote.closeErrorFor = { remote.files.getValue(it).mode == 0x180 }
+        assertFails { session.upload(ByteArrayInputStream(content(20)), "notes") }
+
+        assertTrue(cancelled.isCancelled)
+        assertArrayEquals(old, remote.files.getValue("/home/akane/notes").content)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/notes"), remote.files.keys)
+        assertEquals(0, remote.openStreams)
+    }
+
+    @Test
+    fun `an upload replaces a file with its permissions and owner`() = runTest {
+        remote.file("/home/akane/run.sh", content(10), mode = 0x1ed, uid = 33)
+
+        open().upload(ByteArrayInputStream(content(20)), "run.sh")
+
+        val replaced = remote.files.getValue("/home/akane/run.sh")
+        assertArrayEquals(content(20), replaced.content)
+        assertEquals(0x1ed, replaced.mode)
+        assertEquals(33, replaced.uid)
+        assertEquals(4, remote.files.size)
+    }
+
+    @Test
+    fun `an upload to a symlink replaces the file it points to`() = runTest {
+        remote.dir("/data")
+        remote.file("/data/bashrc", content(10))
+        remote.link("/home/akane/.bashrc", "/data/bashrc")
+
+        open().upload(ByteArrayInputStream(content(20)), ".bashrc")
+
+        assertEquals("/data/bashrc", remote.files.getValue("/home/akane/.bashrc").linkTarget)
+        assertArrayEquals(content(20), remote.files.getValue("/data/bashrc").content)
+        assertEquals(6, remote.files.size)
+    }
+
+    @Test
+    fun `an upload works on servers that don't rename over a file`() = runTest {
+        remote.file("/home/akane/a", content(10))
+        remote.canRename = { _, to -> to !in remote.files }
+
+        open().upload(ByteArrayInputStream(content(20)), "a")
+
+        assertArrayEquals(content(20), remote.files.getValue("/home/akane/a").content)
+        assertEquals(4, remote.files.size)
+    }
+
+    @Test
+    fun `the old file comes back when the new one can't be moved into place`() = runTest {
+        remote.file("/home/akane/a", content(10))
+        remote.canRename = { from, _ -> !from.endsWith(".tmp") }
+
+        assertFails { open().upload(ByteArrayInputStream(content(20)), "a") }
+
+        assertArrayEquals(content(10), remote.files.getValue("/home/akane/a").content)
+        assertEquals(4, remote.files.size)
+    }
+
+    @Test
+    fun `an upload writes to the file itself where the directory takes no others`() = runTest {
+        remote.file("/home/akane/a", content(10))
+        remote.canCreate = { false }
+
+        open().upload(ByteArrayInputStream(content(20)), "a")
+
+        assertArrayEquals(content(20), remote.files.getValue("/home/akane/a").content)
+    }
+
+    @Test
+    fun `an upload doesn't replace a directory`() = runTest {
+        remote.dir("/home/akane/a")
+        assertFails { open().upload(ByteArrayInputStream(content(20)), "a") }
+        assertTrue(remote.files.getValue("/home/akane/a").isDirectory)
+    }
+
+    @Test
     fun `an upload the server rejects at the end has failed`() = runTest {
         remote.closeError = IOException("Disk full")
 
@@ -364,6 +456,8 @@ class SftpRepositoryTest {
         var content: ByteArray = ByteArray(0),
         val size: Long? = null,
         val modified: Long = 0,
+        var mode: Int = 0x1a4,
+        var uid: Int = 1000,
     ) {
         fun attributes() = SftpAttributes(
             isDirectory = isDirectory,
@@ -371,6 +465,9 @@ class SftpRepositoryTest {
             sizeBytes = size ?: content.size.toLong(),
             modifiedEpochSec = modified,
             permissionsString = "",
+            mode = mode,
+            uid = uid,
+            gid = 100,
         )
     }
 
@@ -384,6 +481,9 @@ class SftpRepositoryTest {
         val extraItems = mutableListOf<String>()
         var onListed: (String) -> Unit = {}
         var closeError: IOException? = null
+        var closeErrorFor: (String) -> Boolean = { true }
+        var canRename: (from: String, to: String) -> Boolean = { _, _ -> true }
+        var canCreate: (String) -> Boolean = { true }
         var closeCount = 0
         var openStreams = 0
         var bytesRead = 0L
@@ -392,8 +492,15 @@ class SftpRepositoryTest {
             files[path] = Node(isDirectory = true, modified = modified)
         }
 
-        fun file(path: String, content: ByteArray = ByteArray(0), size: Long? = null, modified: Long = 0) {
-            files[path] = Node(content = content, size = size, modified = modified)
+        fun file(
+            path: String,
+            content: ByteArray = ByteArray(0),
+            size: Long? = null,
+            modified: Long = 0,
+            mode: Int = 0x1a4,
+            uid: Int = 1000,
+        ) {
+            files[path] = Node(content = content, size = size, modified = modified, mode = mode, uid = uid)
         }
 
         fun link(path: String, target: String) {
@@ -433,12 +540,14 @@ class SftpRepositoryTest {
         }
 
         override fun openWrite(path: String): OutputStream {
-            val node = Node().also { files[path] = it }
+            val target = follow(path)
+            if (target !in files && !canCreate(target)) throw IOException("$path: Permission denied")
+            val node = files.getOrPut(target) { Node() }.also { it.content = ByteArray(0) }
             openStreams++
             return object : ByteArrayOutputStream() {
                 override fun close() {
                     openStreams--
-                    closeError?.let { throw it }
+                    closeError?.takeIf { closeErrorFor(target) }?.let { throw it }
                     node.content = toByteArray()
                 }
             }
@@ -446,7 +555,18 @@ class SftpRepositoryTest {
 
         override fun mkdir(path: String) = dir(path)
 
+        override fun realpath(path: String) = follow(path)
+
+        override fun chmod(path: String, mode: Int) {
+            node(path).mode = mode
+        }
+
+        override fun chown(path: String, uid: Int, gid: Int) {
+            node(path).uid = uid
+        }
+
         override fun rename(oldPath: String, newPath: String) {
+            if (!canRename(oldPath, newPath)) throw IOException("$newPath: Failure")
             files[newPath] = node(oldPath)
             files.remove(oldPath)
         }

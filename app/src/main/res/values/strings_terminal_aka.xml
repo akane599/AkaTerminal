@@ -4,6 +4,6 @@
     <string name="terminal_aka_session_running">Running</string>
     <string name="terminal_aka_session_exited">Exited</string>
     <string name="terminal_aka_session_failed">Exited with an error</string>
-    <!-- A session row read aloud: its name, then its state ("Ubuntu Shell, Running"). -->
+    <!-- A session row read aloud: its name, then its state ("web-01, Running"). -->
     <string name="terminal_aka_session_named">%1$s, %2$s</string>
 </resources>

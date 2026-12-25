@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AkaTerminal mark (in-app: About, the terminal's empty state): the launcher icon as a
+<!-- AkaSSH mark (in-app: About, the terminal's empty state): the launcher icon as a
      rounded tile. Drawn for this app. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"

@@ -1,0 +1,268 @@
+package com.ivarna.akassh.core.ssh
+
+import com.ivarna.akassh.core.sftp.SftpRepository
+import com.ivarna.akassh.core.tunnel.TunnelManager
+import com.ivarna.akassh.core.vault.AuthMethod
+import com.ivarna.akassh.core.vault.ForwardDirection
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.KeyAlgorithm
+import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.SshKeyManager
+import com.ivarna.akassh.core.vault.SshKeyRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.Closeable
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/** Talks to an sshd that it starts for itself on the machine that runs the tests; skipped where there is none. */
+class SshRealServerIntegrationTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val deaths = CountDownLatch(1)
+    private lateinit var server: Process
+    private lateinit var network: Network
+    private lateinit var manager: SshConnectionManager
+    private lateinit var profile: HostProfile
+    private lateinit var lookup: HostLookup
+
+    @Before
+    fun startServer() {
+        assumeTrue(File(SSHD).canExecute() && File(SFTP_SERVER).canExecute())
+        val hostKey = temp.newFile("host_key").apply {
+            writeText(SshKeyManager.generateKey("host", KeyAlgorithm.ED25519).privateKeyPem)
+            Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-------"))
+        }
+        val key = SshKeyManager.generateKey("user", KeyAlgorithm.ED25519)
+        val authorized = temp.newFile("authorized_keys").apply { writeText(key.publicKeyOpenSsh + "\n") }
+        val port = ServerSocket(0).use { it.localPort }
+        val config = temp.newFile("sshd_config").apply {
+            writeText(
+                """
+                ListenAddress 127.0.0.1:$port
+                HostKey $hostKey
+                AuthorizedKeysFile $authorized
+                PidFile none
+                StrictModes no
+                UsePAM no
+                Subsystem sftp $SFTP_SERVER
+                """.trimIndent() + "\n",
+            )
+        }
+        server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
+            .redirectErrorStream(true).redirectOutput(temp.newFile("sshd.log")).start()
+        awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !server.isAlive }
+        assumeTrue("sshd doesn't run without root here", server.isAlive)
+
+        network = Network(port)
+        profile = HostProfile(
+            id = "local",
+            name = "local",
+            hostname = "127.0.0.1",
+            port = network.port,
+            username = System.getProperty("user.name").orEmpty(),
+            authMethod = AuthMethod.KEY,
+            keyId = key.id,
+        )
+        lookup = object : HostLookup {
+            override fun findHost(hostId: String): HostProfile? = profile.takeIf { it.id == hostId }
+            override fun findKey(keyId: String): SshKeyRecord = key
+        }
+        manager = SshConnectionManager(
+            JschDialer(HostKeyVerifier(FakeKnownHosts())),
+            Dispatchers.IO,
+            onDeadSessionDetected = deaths::countDown,
+            probeTimeoutMs = 1_000,
+        )
+    }
+
+    @After
+    fun stopServer() {
+        if (::manager.isInitialized) manager.closeAll()
+        if (::network.isInitialized) network.close()
+        if (::server.isInitialized) server.destroy()
+    }
+
+    private suspend fun acquire() = manager.acquire(profile, lookup, FakeInteraction())
+
+    private fun returnToForeground() {
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        // Until the reader waits without a timeout, as it does after a while in the background.
+        Thread.sleep(100)
+        manager.updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 0)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun silentConnection_isCutOffOnReturn_andReplaced() = runBlocking {
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        val lease = manager.acquire(profile, lookup, FakeInteraction(), SshConnectOptions(isInBackground = true))
+
+        returnToForeground()
+        Thread.sleep(1_500)
+        assertTrue("a server that answers keeps its connection", lease.isConnected)
+
+        network.isSilent = true
+        returnToForeground()
+        assertTrue(deaths.await(5, TimeUnit.SECONDS))
+        assertFalse(lease.isConnected)
+
+        network.isSilent = false
+        assertTrue(acquire().isConnected)
+        lease.close()
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun stoppedForward_endsItsOpenConnections_andLeavesTheTerminalAlone() = runBlocking {
+        val terminal = acquire()
+        val tunnels = TunnelManager(manager)
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { service ->
+            val rule = PortForwardRule(
+                "r", "r", profile.id, ForwardDirection.LOCAL, localPort = 0, remotePort = service.localPort,
+            )
+            val tunnel = tunnels.startTunnel(rule, profile, lookup, FakeInteraction()).getOrThrow()
+            Socket("127.0.0.1", tunnel.boundPort).use { client ->
+                service.accept().use { remote ->
+                    client.getOutputStream().write(7)
+                    assertEquals(7, remote.getInputStream().read())
+
+                    tunnels.stopTunnel(rule.id)
+
+                    assertEquals(-1, runCatching { remote.getInputStream().read() }.getOrDefault(-1))
+                    assertEquals(-1, runCatching { client.getInputStream().read() }.getOrDefault(-1))
+                }
+            }
+        }
+        assertTrue(terminal.isConnected)
+        assertEquals(0, manager.execCommand(profile, lookup, FakeInteraction(), "true").exitCode)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun stalledForward_doesntHoldUpTheTerminalsConnection() = runBlocking {
+        acquire()
+        val tunnels = TunnelManager(manager)
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { service ->
+            val rule = PortForwardRule(
+                "r", "r", profile.id, ForwardDirection.LOCAL, localPort = 0, remotePort = service.localPort,
+            )
+            val tunnel = tunnels.startTunnel(rule, profile, lookup, FakeInteraction()).getOrThrow()
+            // Never reads what the service sends without end.
+            Socket("127.0.0.1", tunnel.boundPort).use {
+                val remote = service.accept()
+                thread(isDaemon = true) {
+                    runCatching { while (true) remote.getOutputStream().write(ByteArray(64 * 1024)) }
+                }
+                Thread.sleep(1_000)
+                val result = manager.execCommand(profile, lookup, FakeInteraction(), "echo hi", timeoutMs = 5_000)
+                assertEquals("hi\n", result.stdout)
+                tunnels.stopTunnel(rule.id)
+                remote.close()
+            }
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun upload_replacesTheFileInOneStep_orNotAtAll() = runBlocking {
+        val dir = temp.newFolder("a [strange] *dir?")
+        val file = File(dir, "run.sh").apply { writeText("old") }
+        Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rwxr-x---"))
+        val link = File(dir, "link").toPath()
+        Files.createSymbolicLink(link, file.toPath())
+        val session = SftpRepository(manager).open(profile, lookup, FakeInteraction())
+
+        val broken = object : InputStream() {
+            var sent = 0
+            override fun read(): Int = if (sent++ < 100_000) 'x'.code else throw IOException("The file is gone")
+        }
+        val failure = runCatching { session.upload(broken, file.path) }.exceptionOrNull()
+        assertEquals("The file is gone", failure?.message)
+        assertEquals("old", file.readText())
+        assertEquals(setOf("run.sh", "link"), dir.list()?.toSet())
+
+        val content = ByteArray(300_000) { it.toByte() }
+        session.upload(ByteArrayInputStream(content), link.toString())
+
+        assertArrayEquals(content, file.readBytes())
+        assertTrue(Files.isSymbolicLink(link))
+        assertEquals("rwxr-x---", PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())))
+        assertEquals(setOf("run.sh", "link"), dir.list()?.toSet())
+        session.close()
+    }
+
+    private fun awaitTrue(condition: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition()) {
+            check(System.nanoTime() < end) { "Waited too long" }
+            Thread.sleep(10)
+        }
+    }
+
+    /** The way to the server. While [isSilent] everything sent gets lost, though connections look fine. */
+    private class Network(private val serverPort: Int) : Closeable {
+        private val listener = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        private val sockets = CopyOnWriteArrayList<Socket>()
+        val port: Int get() = listener.localPort
+
+        @Volatile
+        var isSilent = false
+
+        init {
+            thread(isDaemon = true) {
+                runCatching {
+                    while (true) {
+                        val client = listener.accept().also { sockets += it }
+                        val server = Socket("127.0.0.1", serverPort).also { sockets += it }
+                        thread(isDaemon = true) { relay(client, server) }
+                        thread(isDaemon = true) { relay(server, client) }
+                    }
+                }
+            }
+        }
+
+        private fun relay(from: Socket, to: Socket) {
+            runCatching {
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val count = from.getInputStream().read(buffer)
+                    if (count < 0) break
+                    if (!isSilent) to.getOutputStream().write(buffer, 0, count)
+                }
+            }
+            if (!isSilent) runCatching { to.close() }
+        }
+
+        override fun close() {
+            listener.close()
+            sockets.forEach { runCatching { it.close() } }
+        }
+    }
+
+    private companion object {
+        const val SSHD = "/usr/sbin/sshd"
+        const val SFTP_SERVER = "/usr/lib/openssh/sftp-server"
+        const val TIMEOUT_MS = 30_000L
+    }
+}

@@ -18,14 +18,15 @@ import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.terminal.TerminalWakeLock
 
 /**
- * Keeps terminal sessions and tunnels alive behind a notification while the app is in the background.
+ * Keeps terminal sessions, tunnels and file transfers alive behind a notification while the app is in the background.
  * What a start command does is up to [ConnectionServiceCommands].
  */
 class ConnectionService : Service() {
 
     private inner class PlatformActions(private val startId: Int) : ConnectionServiceCommands.Actions {
-        override fun liveSessionCount(): Int = AppRuntime.sessions.sessionCount
+        override fun liveSessionCount(): Int = AppRuntime.sessions.liveSessionCount
         override fun liveTunnelCount(): Int = AppRuntime.tunnels.activeCount
+        override fun liveTransferCount(): Int = AppRuntime.activeSftpTransferCount
         override fun exitAll() = AppExit.exitAll(this@ConnectionService)
         override fun toggleWakeLock() = TerminalWakeLock.toggle(this@ConnectionService)
         override fun releaseWakeLock() = TerminalWakeLock.release()
@@ -37,9 +38,9 @@ class ConnectionService : Service() {
             isStarted = !stopSelfResult(startId)
         }
 
-        override fun showForeground(sessions: Int, tunnels: Int) {
+        override fun showForeground(sessions: Int, tunnels: Int, transfers: Int) {
             isStarted = true
-            startAsForeground(createNotification(sessions, tunnels))
+            startAsForeground(createNotification(sessions, tunnels, transfers))
         }
     }
 
@@ -55,6 +56,7 @@ class ConnectionService : Service() {
             action = intent?.action,
             sessionsExtra = intent?.getIntExtra(EXTRA_SESSION_COUNT, 0) ?: 0,
             tunnelsExtra = intent?.getIntExtra(EXTRA_TUNNEL_COUNT, 0) ?: 0,
+            transfersExtra = intent?.getIntExtra(EXTRA_TRANSFER_COUNT, 0) ?: 0,
             actions = PlatformActions(startId),
         )
         // The connections live in this process and die with it.
@@ -80,13 +82,16 @@ class ConnectionService : Service() {
         }
     }
 
-    private fun createNotification(sessions: Int, tunnels: Int): Notification {
+    private fun createNotification(sessions: Int, tunnels: Int, transfers: Int): Notification {
         val isHeld = TerminalWakeLock.held.value
-        val summary = ConnectionServiceCommands.summary(sessions, tunnels)
-        val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
+        val summary = ConnectionServiceCommands.summary(sessions, tunnels, transfers)
         val open = Intent(this, MainActivity::class.java)
-            .putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        // Going anywhere else would close the file browser, and end the transfer with it.
+        if (transfers == 0) {
+            val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
+            open.putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_flux)
             .setContentTitle(getString(R.string.terminal_notification_title))
@@ -128,6 +133,7 @@ class ConnectionService : Service() {
         const val ACTION_TOGGLE_WAKELOCK = "com.ivarna.akassh.action.TOGGLE_WAKELOCK"
         const val EXTRA_SESSION_COUNT = "com.ivarna.akassh.extra.SESSION_COUNT"
         const val EXTRA_TUNNEL_COUNT = "com.ivarna.akassh.extra.TUNNEL_COUNT"
+        const val EXTRA_TRANSFER_COUNT = "com.ivarna.akassh.extra.TRANSFER_COUNT"
 
         private const val TAG = "ConnectionService"
         private const val CHANNEL_ID = "connections"
@@ -139,11 +145,14 @@ class ConnectionService : Service() {
         private var isStarted = false
 
         /** Starts, updates or stops the service for that many open connections. Calls must not overlap. */
-        fun sync(ctx: Context, sessions: Int, tunnels: Int) {
+        fun sync(ctx: Context, sessions: Int, tunnels: Int, transfers: Int = 0) {
             val update = intent(ctx)
                 .putExtra(EXTRA_SESSION_COUNT, sessions)
                 .putExtra(EXTRA_TUNNEL_COUNT, tunnels)
-            val isNeeded = sessions + tunnels > 0
+                .putExtra(EXTRA_TRANSFER_COUNT, transfers)
+            val isNeeded = sessions + tunnels + transfers > 0
+            // Not only once the service gets to it.
+            if (!isNeeded) TerminalWakeLock.release()
             try {
                 when {
                     // Also allowed in the background, which startForegroundService() isn't.
@@ -152,16 +161,12 @@ class ConnectionService : Service() {
                         isStarted = true
                         ctx.startForegroundService(update)
                     }
-                    else -> TerminalWakeLock.release()
                 }
             } catch (e: RuntimeException) {
                 // Refused in the background. The connections go on without protection until the next call.
                 Log.w(TAG, "Couldn't update the service", e)
                 isStarted = false
-                if (!isNeeded) {
-                    TerminalWakeLock.release()
-                    ctx.stopService(update)
-                }
+                if (!isNeeded) ctx.stopService(update)
             }
         }
 
@@ -185,6 +190,7 @@ internal object ConnectionServiceCommands {
         /** What is open right now, whatever the last update said. */
         fun liveSessionCount(): Int
         fun liveTunnelCount(): Int
+        fun liveTransferCount(): Int
         fun exitAll()
         fun toggleWakeLock()
         fun releaseWakeLock()
@@ -193,10 +199,16 @@ internal object ConnectionServiceCommands {
         fun stop()
 
         /** Enters the foreground, or updates the notification. */
-        fun showForeground(sessions: Int, tunnels: Int)
+        fun showForeground(sessions: Int, tunnels: Int, transfers: Int)
     }
 
-    fun onStartCommand(action: String?, sessionsExtra: Int, tunnelsExtra: Int, actions: Actions) {
+    fun onStartCommand(
+        action: String?,
+        sessionsExtra: Int,
+        tunnelsExtra: Int,
+        transfersExtra: Int = 0,
+        actions: Actions,
+    ) {
         when (action) {
             ConnectionService.ACTION_EXIT -> {
                 actions.exitAll()
@@ -208,16 +220,17 @@ internal object ConnectionServiceCommands {
                 // without the service, and the toggle is what starts it.
                 val sessions = actions.liveSessionCount()
                 val tunnels = actions.liveTunnelCount()
-                if (sessions + tunnels > 0) actions.toggleWakeLock()
-                show(sessions, tunnels, actions)
+                val transfers = actions.liveTransferCount()
+                if (sessions + tunnels + transfers > 0) actions.toggleWakeLock()
+                show(sessions, tunnels, transfers, actions)
             }
-            else -> show(sessionsExtra, tunnelsExtra, actions)
+            else -> show(sessionsExtra, tunnelsExtra, transfersExtra, actions)
         }
     }
 
-    private fun show(sessions: Int, tunnels: Int, actions: Actions) {
-        if (sessions + tunnels > 0) {
-            actions.showForeground(sessions, tunnels)
+    private fun show(sessions: Int, tunnels: Int, transfers: Int, actions: Actions) {
+        if (sessions + tunnels + transfers > 0) {
+            actions.showForeground(sessions, tunnels, transfers)
         } else {
             // The wakelock never outlives the connections.
             actions.releaseWakeLock()
@@ -225,10 +238,11 @@ internal object ConnectionServiceCommands {
         }
     }
 
-    /** "2 sessions · 1 tunnel", without what there is none of. */
-    fun summary(sessions: Int, tunnels: Int): String = listOfNotNull(
+    /** "2 sessions · 1 tunnel · 1 transfer", without what there is none of. */
+    fun summary(sessions: Int, tunnels: Int, transfers: Int = 0): String = listOfNotNull(
         count(sessions, "session"),
         count(tunnels, "tunnel"),
+        count(transfers, "transfer"),
     ).joinToString(" · ")
 
     private fun count(count: Int, noun: String): String? = when {

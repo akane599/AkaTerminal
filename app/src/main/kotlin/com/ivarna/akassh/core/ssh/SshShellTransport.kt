@@ -101,6 +101,9 @@ class SshShellTransport internal constructor(
     private val resizeLock = Any()
     private var appliedSize: TerminalSize? = null
 
+    /** The connection broke, also while the end of the shell still has to be reported. */
+    internal val isConnectionLost: Boolean get() = lease?.isConnected == false
+
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
         if (!isStarted.compareAndSet(false, true)) return
         wantedSize = TerminalSize(columns, rows)

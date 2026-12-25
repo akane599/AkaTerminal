@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AkaTerminal launcher background: the twilight sky, sumi at the top deepening to konjō at
+<!-- AkaSSH launcher background: the twilight sky, sumi at the top deepening to konjō at
      the horizon, with the akane sun's light around it. Drawn for this app; keep in sync with
      scripts/render_launcher_icon.py (which rasterises the legacy mipmaps and store icon). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"

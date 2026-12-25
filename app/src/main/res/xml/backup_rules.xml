@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  An allowlist: naming one include leaves everything else out, so the vault (vault.enc and any
+  temporary or backup copy beside it), known hosts, connection and lock preferences never leave
+  the device, and neither does a file added later. (Rules take exact paths, not wildcards, so an
+  exclude list would have to name every vault.enc* variant.) Keep in sync with
+  data_extraction_rules.xml; BackupRulesContractTest checks both.
+-->
 <full-backup-content>
-    <include domain="sharedpref" path="."/>
-    <!--
-      Device-local state that describes this device's rootfs, not user settings. Restored on a
-      device with no rootfs it would skip onboarding, suppress guest repairs and claim a GPU
-      driver that is not installed. Keep in sync with data_extraction_rules.xml.
-    -->
-    <exclude domain="sharedpref" path="fluxlinux_state.xml"/>
-    <exclude domain="sharedpref" path="flux_guest_repairs.xml"/>
-    <exclude domain="sharedpref" path="fluxlinux_gpu_driver.xml"/>
+    <include domain="sharedpref" path="akassh_terminal_prefs.xml"/>
 </full-backup-content>

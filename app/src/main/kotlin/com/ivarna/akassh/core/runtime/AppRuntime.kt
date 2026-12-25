@@ -22,11 +22,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 
 /** The app's connections and what keeps them going, created once and shared by all screens and the service. */
 object AppRuntime {
@@ -45,6 +48,8 @@ object AppRuntime {
         private set
     lateinit var powerMonitor: PowerAndNetworkMonitor
         private set
+    lateinit var vaultAutoLock: VaultAutoLock
+        private set
 
     private lateinit var appContext: Context
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,6 +57,11 @@ object AppRuntime {
     /** Parent of the automatic tunnel starts, each of which goes through several rules. */
     private val tunnelStarts = SupervisorJob(scope.coroutineContext.job)
     private var isInitialized = false
+
+    // A flow, so that the app lock can wait for the last one.
+    private val activeSftpTransfers = MutableStateFlow(0)
+
+    val activeSftpTransferCount: Int get() = activeSftpTransfers.value
 
     /** Called by the Application; later calls do nothing. */
     @MainThread
@@ -64,7 +74,7 @@ object AppRuntime {
         scope.launch { CryptoBootstrap.ensureInitialized() }
 
         vault = VaultHolder.get(appContext)
-        ssh = SshConnectionManager(vault)
+        ssh = SshConnectionManager(vault, onDeadSessionDetected = ::onDeadSession)
         interactionBridge = SshInteractionBridge()
         tunnels = TunnelManagerHolder.getOrCreate {
             TunnelManager(ssh, onActiveCountChanged = { syncService(appContext) })
@@ -85,9 +95,10 @@ object AppRuntime {
                 }
             },
             onCountChanged = ::syncService,
-            // Tunnels of the same host run over the same connection.
+            // What ended the session may have ended the tunnels to the same host too.
             onDisconnected = { tunnels.refreshLiveness() },
         )
+        vaultAutoLock = VaultAutoLock(scope + Dispatchers.Main, activeSftpTransfers, vault::lock)
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
         powerMonitor.start(appContext)
         scope.launch(Dispatchers.Main) {
@@ -111,10 +122,32 @@ object AppRuntime {
         scope.launch { tunnels.stopAll() }
     }
 
+    /**
+     * Keeps the process going until [endSftpTransfer], also without a session or tunnel. Every call needs
+     * exactly one of those.
+     */
+    fun beginSftpTransfer() {
+        activeSftpTransfers.update { it + 1 }
+        syncService(appContext)
+    }
+
+    fun endSftpTransfer() {
+        activeSftpTransfers.update { (it - 1).coerceAtLeast(0) }
+        syncService(appContext)
+    }
+
+    /** Called in the background, right after a connection was found dead and cut off. */
+    private fun onDeadSession() {
+        tunnels.refreshLiveness()
+        scope.launch(Dispatchers.Main) {
+            if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
+        }
+    }
+
     /** Locked, so that the last call is the one with the latest counts, from whatever thread. */
     @Synchronized
     private fun syncService(context: Context) =
-        ConnectionService.sync(context, sessions.sessionCount, tunnels.activeCount)
+        ConnectionService.sync(context, sessions.liveSessionCount, tunnels.activeCount, activeSftpTransferCount)
 
     private object PowerListener : PowerAndNetworkMonitor.Listener {
 

@@ -53,6 +53,14 @@ class TunnelManagerTest {
     }
 
     @Test
+    fun `tunnels stay off the connection the terminals use`() = runTest {
+        val manager = manager()
+        manager.start(rule("a"))
+        manager.start(rule("b"))
+        assertEquals(listOf(true, true), connector.options.map { it.isolated })
+    }
+
+    @Test
     fun `starting a running tunnel changes nothing`() = runTest {
         val manager = manager()
         val first = manager.start(rule("a")).getOrThrow()
@@ -284,6 +292,7 @@ class TunnelManagerTest {
 
     private class FakeConnector : SshConnector {
         val leases = mutableListOf<TestLease>()
+        val options = mutableListOf<SshConnectOptions>()
         var gate: CompletableDeferred<Unit>? = null
         var error: Exception? = null
 
@@ -293,6 +302,7 @@ class TunnelManagerTest {
             interaction: SshInteraction,
             options: SshConnectOptions,
         ): SshSessionLease {
+            this.options += options
             gate?.await()
             error?.let { throw it }
             return TestLease(FakeLease(profile)).also { leases += it }

@@ -78,7 +78,8 @@ private enum class KeepAliveSetting { FOREGROUND, BACKGROUND }
 
 /**
  * The app's settings. Battery behaviour comes first; [onBatteryPolicyChanged] is called after a
- * connection preference was stored, so that open connections can take it over.
+ * connection preference was stored, so that open connections can take it over, and [onAppLockChanged]
+ * after the app lock was turned on or off.
  */
 @Composable
 fun SettingsScreen(
@@ -86,6 +87,7 @@ fun SettingsScreen(
     onOpenTerminalSettings: () -> Unit,
     onOpenKnownHosts: () -> Unit,
     onBatteryPolicyChanged: () -> Unit,
+    onAppLockChanged: () -> Unit,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -164,6 +166,7 @@ fun SettingsScreen(
                     if (problem == null) {
                         appLock = wanted
                         BatteryPreferences.setBiometricLockEnabled(context, wanted)
+                        onAppLockChanged()
                     } else {
                         Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
                     }

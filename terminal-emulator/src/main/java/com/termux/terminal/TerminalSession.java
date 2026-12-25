@@ -1,94 +1,96 @@
 package com.termux.terminal;
 
-import android.annotation.SuppressLint;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
-import android.system.ErrnoException;
-import android.system.Os;
-import android.system.OsConstants;
 
-import java.io.File;
-import java.io.FileDescriptor;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A terminal session, consisting of a process coupled to a terminal interface.
+ * A terminal session: a {@link TerminalTransport} (an SSH channel, a Mosh connection) coupled to a
+ * terminal interface.
  * <p>
- * The subprocess will be executed by the constructor, and when the size is made known by a call to
- * {@link #updateSize(int, int)} terminal emulation will begin and threads will be spawned to handle the subprocess I/O.
- * All terminal emulation and callback methods will be performed on the main thread.
+ * Nothing is started by the constructor. When the size is made known by a call to
+ * {@link #updateSize(int, int)} terminal emulation begins and the transport is started with that
+ * size. All terminal emulation and callback methods are performed on the main thread.
  * <p>
- * The child process may be exited forcefully by using the {@link #finishIfRunning()} method.
+ * The session may be closed by using the {@link #finishIfRunning()} method.
  * <p>
  * NOTE: The terminal session may outlive the EmulatorView, so be careful with callbacks!
  */
 public final class TerminalSession extends TerminalOutput {
 
-    private static final int MSG_NEW_INPUT = 1;
-    private static final int MSG_PROCESS_EXITED = 4;
+    private static final String LOG_TAG = "TerminalSession";
+
+    static final int MSG_NEW_INPUT = 1;
+    static final int MSG_PROCESS_EXITED = 4;
+
+    private static final int QUEUE_SIZE = 16384;
+    private static final int CHUNK_SIZE = 4096;
+    /** With this much input waiting the connection is stalled, and more typing is dropped. */
+    private static final int INPUT_LIMIT = 2 * 1024 * 1024;
 
     public final String mHandle = UUID.randomUUID().toString();
 
     TerminalEmulator mEmulator;
 
     /**
-     * A queue written to from a separate thread when the process outputs, and read by main thread to process by
-     * terminal emulator.
+     * A queue written to from the transport's I/O thread when remote output arrives, and read by
+     * main thread to process by terminal emulator.
      */
-    final ByteQueue mProcessToTerminalIOQueue = new ByteQueue(4096);
+    final ByteQueue mProcessToTerminalIOQueue = new ByteQueue(QUEUE_SIZE);
     /**
-     * A queue written to from the main thread due to user interaction, and read by another thread which forwards by
-     * writing to the {@link #mTerminalFileDescriptor}.
+     * A queue written to from the main thread due to user interaction, and read by the writer
+     * thread which forwards to {@link TerminalTransport#write}. Writing to it never blocks.
      */
-    final ByteQueue mTerminalToProcessIOQueue = new ByteQueue(4096);
+    final InputQueue mTerminalToProcessIOQueue = new InputQueue(INPUT_LIMIT);
+    /** Held by the I/O thread delivering output (see {@link #queueOutput}). */
+    private final Object mOutputLock = new Object();
     /** Buffer to write translate code points into utf8 before writing to mTerminalToProcessIOQueue */
     private final byte[] mUtf8InputBuffer = new byte[5];
+    /** Main thread only. As large as the queue, so one message always empties it. */
+    private final byte[] mReceiveBuffer = new byte[QUEUE_SIZE];
 
     /** Callback which gets notified when a session finishes or changes title. */
     TerminalSessionClient mClient;
 
-    /** The pid of the shell process. 0 if not started and -1 if finished running. */
-    int mShellPid;
+    private final TerminalTransport mTransport;
+    private final Integer mTranscriptRows;
+    private final MainThread mMainThreadHandler;
 
-    /** The exit status of the shell process. Only valid if ${@link #mShellPid} is -1. */
-    int mShellExitStatus;
+    /** Whether the transport was started (it is not until the size is known). */
+    private volatile boolean mStarted;
 
-    /**
-     * The file descriptor referencing the master half of a pseudo-terminal pair, resulting from calling
-     * {@link JNI#createSubprocess(String, String, String[], String[], int[], int, int)}.
-     */
-    private int mTerminalFileDescriptor;
+    /** True until the end of the session was processed on the main thread, also before the start. */
+    private volatile boolean mRunning = true;
+
+    /** Set by whoever ends the session first; later ends are ignored. */
+    private final AtomicBoolean mEnded = new AtomicBoolean();
+
+    private final AtomicBoolean mTransportClosed = new AtomicBoolean();
+
+    /** Only valid once {@link #mRunning} is false. */
+    private volatile int mExitStatus;
 
     /** Set by the application for user identification of session, not by terminal. */
     public String mSessionName;
 
-    final Handler mMainThreadHandler = new MainThreadHandler();
-
-    /** Applies settled window sizes to the pty; null until the subprocess starts. */
+    /** Applies settled window sizes to the transport; null until it starts. */
     private PtySizeCoalescer mPtySize;
 
-    private final String mShellPath;
-    private final String mCwd;
-    private final String[] mArgs;
-    private final String[] mEnv;
-    private final Integer mTranscriptRows;
+    public TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client) {
+        this(transport, transcriptRows, client, null);
+    }
 
-
-    private static final String LOG_TAG = "TerminalSession";
-
-    public TerminalSession(String shellPath, String cwd, String[] args, String[] env, Integer transcriptRows, TerminalSessionClient client) {
-        this.mShellPath = shellPath;
-        this.mCwd = cwd;
-        this.mArgs = args;
-        this.mEnv = env;
+    /** For tests: {@code mainThread} stands in for the main looper (null uses the looper). */
+    TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client, MainThread mainThread) {
+        this.mTransport = transport;
         this.mTranscriptRows = transcriptRows;
         this.mClient = client;
+        this.mMainThreadHandler = mainThread != null ? mainThread : new MainThreadHandler();
     }
 
     /**
@@ -102,12 +104,12 @@ public final class TerminalSession extends TerminalOutput {
             mEmulator.updateTerminalSessionClient(client);
     }
 
-    /** Inform the attached pty of the new size and reflow or initialize the emulator. */
+    /** Inform the transport of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows) {
         if (mEmulator == null) {
             initializeEmulator(columns, rows);
         } else {
-            // The pty follows once the size settles (PtySizeCoalescer); the grid follows now.
+            // The remote pty follows once the size settles (PtySizeCoalescer); the grid follows now.
             if (mPtySize != null) mPtySize.request(columns, rows);
             mEmulator.resize(columns, rows);
         }
@@ -127,74 +129,79 @@ public final class TerminalSession extends TerminalOutput {
     public void initializeEmulator(int columns, int rows) {
         mEmulator = new TerminalEmulator(this, columns, rows, mTranscriptRows, mClient);
 
-        int[] processId = new int[1];
-        mTerminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns);
-        mShellPid = processId[0];
-        final int ptyFd = mTerminalFileDescriptor;
-        mPtySize = new PtySizeCoalescer(new PtySizeCoalescer.Scheduler() {
-            @Override
-            public void postDelayed(Runnable task, long delayMs) {
-                mMainThreadHandler.postDelayed(task, delayMs);
-            }
+        // Closed before it was ever shown: there is nothing to connect.
+        if (mStarted || mEnded.get()) return;
+        mStarted = true;
 
-            @Override
-            public void cancel(Runnable task) {
-                mMainThreadHandler.removeCallbacks(task);
-            }
-        }, (cols, newRows) -> {
-            // Never ioctl an fd number that cleanupResources already closed (it may be reused).
-            if (isRunning()) JNI.setPtyWindowSize(ptyFd, newRows, cols);
+        mPtySize = new PtySizeCoalescer(mMainThreadHandler, (cols, newRows) -> {
+            if (isRunning()) mTransport.resize(cols, newRows);
         }, PtySizeCoalescer.DELAY_MS, columns, rows);
 
-        final FileDescriptor terminalFileDescriptorWrapped = wrapFileDescriptor(mTerminalFileDescriptor, mClient);
+        new Thread(this::forwardInput, "TermSessionOutputWriter[" + mHandle + "]").start();
 
-        new Thread("TermSessionInputReader[pid=" + mShellPid + "]") {
+        mTransport.start(columns, rows, new TerminalTransport.Listener() {
             @Override
-            public void run() {
-                try (InputStream termIn = new FileInputStream(terminalFileDescriptorWrapped)) {
-                    final byte[] buffer = new byte[4096];
-                    while (true) {
-                        int read = termIn.read(buffer);
-                        if (read == -1) return;
-                        if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) return;
-                        mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
-                    }
-                } catch (Exception e) {
-                    // Ignore, just shutting down.
-                }
+            public void onOutput(byte[] data, int offset, int length) {
+                queueOutput(data, offset, length);
             }
-        }.start();
 
-        new Thread("TermSessionOutputWriter[pid=" + mShellPid + "]") {
             @Override
-            public void run() {
-                final byte[] buffer = new byte[4096];
-                try (FileOutputStream termOut = new FileOutputStream(terminalFileDescriptorWrapped)) {
-                    while (true) {
-                        int bytesToWrite = mTerminalToProcessIOQueue.read(buffer, true);
-                        if (bytesToWrite == -1) return;
-                        termOut.write(buffer, 0, bytesToWrite);
-                    }
-                } catch (IOException e) {
-                    // Ignore.
-                }
+            public void onClosed(int exitCode, String reason) {
+                end(exitCode, reason);
             }
-        }.start();
-
-        new Thread("TermSessionWaiter[pid=" + mShellPid + "]") {
-            @Override
-            public void run() {
-                int processExitCode = JNI.waitFor(mShellPid);
-                mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, processExitCode));
-            }
-        }.start();
-
+        });
     }
 
-    /** Write data to the shell process. */
+    /**
+     * Queues remote output for the main thread. In chunks, each announced on its own: one buffer
+     * larger than the queue would otherwise block here with the main thread never told to drain it.
+     */
+    private void queueOutput(byte[] data, int offset, int length) {
+        // One producer at a time: ByteQueue wakes a single waiter, and output must not interleave.
+        synchronized (mOutputLock) {
+            while (length > 0 && !mEnded.get()) {
+                int chunk = Math.min(length, CHUNK_SIZE);
+                if (!mProcessToTerminalIOQueue.write(data, offset, chunk)) return;
+                mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
+                offset += chunk;
+                length -= chunk;
+            }
+        }
+    }
+
+    /** The writer thread: forwards user input until the session ends or the connection is lost. */
+    private void forwardInput() {
+        final byte[] buffer = new byte[CHUNK_SIZE];
+        try {
+            while (true) {
+                int bytesToWrite = mTerminalToProcessIOQueue.read(buffer);
+                if (bytesToWrite == -1) return;
+                mTransport.write(buffer, 0, bytesToWrite);
+            }
+        } catch (IOException e) {
+            // Nobody reads the queue any more: close it, or typing would go on filling it.
+            mTerminalToProcessIOQueue.close();
+            end(-1, e.getMessage());
+        }
+    }
+
+    /** Ends the session once, from any thread; the main thread does the rest. */
+    private void end(int exitCode, String reason) {
+        if (mEnded.compareAndSet(false, true)) {
+            mMainThreadHandler.send(MSG_PROCESS_EXITED, exitCode, reason);
+        }
+    }
+
+    /**
+     * Write data to the transport. Never blocks, from any thread: if the connection has stalled for so
+     * long that the queue is full, the data is dropped as a whole.
+     */
     @Override
     public void write(byte[] data, int offset, int count) {
-        if (mShellPid > 0) mTerminalToProcessIOQueue.write(data, offset, count);
+        if (!mStarted || !mRunning || count <= 0) return;
+        if (!mTerminalToProcessIOQueue.offer(data, offset, count) && !mEnded.get()) {
+            mClient.logWarn(LOG_TAG, "The connection is stalled: dropped " + count + " bytes of input");
+        }
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
@@ -250,37 +257,36 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     /**
-     * Finish this terminal session by sending SIGKILL to the shell.
-     * No-op until the shell has started: an unstarted session has pid 0, and
-     * kill(0, …) would signal the app's own process group.
+     * Finish this terminal session by closing its transport. Also ends a session that was never
+     * started, and one whose transport doesn't report its own end.
      */
     public void finishIfRunning() {
-        final int pid;
-        synchronized (this) {
-            pid = mShellPid;
-        }
-        if (pid > 0) {
-            try {
-                Os.kill(pid, OsConstants.SIGKILL);
-            } catch (ErrnoException e) {
-                mClient.logWarn(LOG_TAG, "Failed sending SIGKILL: " + e.getMessage());
-            }
-        }
+        if (!mRunning) return;
+        // First, so that a write cut short by the close doesn't make this look like an error.
+        end(0, null);
+        closeQueues();
+        closeTransport();
     }
 
-    /** Cleanup resources when the process exits. */
+    private void closeQueues() {
+        mTerminalToProcessIOQueue.close();
+        mProcessToTerminalIOQueue.close();
+    }
+
+    private void closeTransport() {
+        if (mTransportClosed.compareAndSet(false, true)) mTransport.close();
+    }
+
+    /** Cleanup resources when the session ends. */
     void cleanupResources(int exitStatus) {
-        synchronized (this) {
-            mShellPid = -1;
-            mShellExitStatus = exitStatus;
-        }
+        mExitStatus = exitStatus;
+        mRunning = false;
 
         if (mPtySize != null) mPtySize.cancel();
 
-        // Stop the reader and writer threads, and close the I/O streams
-        mTerminalToProcessIOQueue.close();
-        mProcessToTerminalIOQueue.close();
-        JNI.close(mTerminalFileDescriptor);
+        // Stops the writer thread and releases an I/O thread blocked on output.
+        closeQueues();
+        closeTransport();
     }
 
     @Override
@@ -288,13 +294,13 @@ public final class TerminalSession extends TerminalOutput {
         mClient.onTitleChanged(this);
     }
 
-    public synchronized boolean isRunning() {
-        return mShellPid != -1;
+    public boolean isRunning() {
+        return mRunning;
     }
 
     /** Only valid if not {@link #isRunning()}. */
-    public synchronized int getExitStatus() {
-        return mShellExitStatus;
+    public int getExitStatus() {
+        return mExitStatus;
     }
 
     @Override
@@ -317,85 +323,77 @@ public final class TerminalSession extends TerminalOutput {
         mClient.onColorsChanged(this);
     }
 
+    /** Always 0: the shell is a process on the remote host. */
     public int getPid() {
-        return mShellPid;
+        return 0;
     }
 
-    /** Returns the shell's working directory or null if it was unavailable. */
+    /** Always null: the remote shell's working directory is not known here. */
     public String getCwd() {
-        if (mShellPid < 1) {
-            return null;
-        }
-        try {
-            final String cwdSymlink = String.format("/proc/%s/cwd/", mShellPid);
-            String outputPath = new File(cwdSymlink).getCanonicalPath();
-            String outputPathWithTrailingSlash = outputPath;
-            if (!outputPath.endsWith("/")) {
-                outputPathWithTrailingSlash += '/';
-            }
-            if (!cwdSymlink.equals(outputPathWithTrailingSlash)) {
-                return outputPath;
-            }
-        } catch (IOException | SecurityException e) {
-            mClient.logStackTraceWithMessage(LOG_TAG, "Error getting current directory", e);
-        }
         return null;
     }
 
-    private static FileDescriptor wrapFileDescriptor(int fileDescriptor, TerminalSessionClient client) {
-        FileDescriptor result = new FileDescriptor();
-        try {
-            Field descriptorField;
-            try {
-                descriptorField = FileDescriptor.class.getDeclaredField("descriptor");
-            } catch (NoSuchFieldException e) {
-                // For desktop java:
-                descriptorField = FileDescriptor.class.getDeclaredField("fd");
+    /** Runs on the main thread for every message sent through {@link #mMainThreadHandler}. */
+    void handleMessage(int what, int exitCode, String reason) {
+        boolean received = drainOutput();
+        if (what == MSG_PROCESS_EXITED) {
+            // Output queued by another thread whose own message is still behind this one.
+            while (received) received = drainOutput();
+            cleanupResources(exitCode);
+            if (mEmulator != null) {
+                byte[] message = exitMessage(exitCode, reason).getBytes(StandardCharsets.UTF_8);
+                mEmulator.append(message, message.length);
+                notifyScreenUpdate();
             }
-            descriptorField.setAccessible(true);
-            descriptorField.set(result, fileDescriptor);
-        } catch (NoSuchFieldException | IllegalAccessException | IllegalArgumentException e) {
-            client.logStackTraceWithMessage(LOG_TAG, "Error accessing FileDescriptor#descriptor private field", e);
-            System.exit(1);
+            mClient.onSessionFinished(this);
         }
-        return result;
     }
 
-    @SuppressLint("HandlerLeak")
-    class MainThreadHandler extends Handler {
+    private boolean drainOutput() {
+        int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
+        if (bytesRead <= 0) return false;
+        mEmulator.append(mReceiveBuffer, bytesRead);
+        notifyScreenUpdate();
+        return true;
+    }
 
-        final byte[] mReceiveBuffer = new byte[4 * 1024];
+    private static String exitMessage(int exitCode, String reason) {
+        String description = exitCode < 0 ? "Disconnected" : "Session ended";
+        if (exitCode > 0) description += " (code " + exitCode + ")";
+        if (reason != null && !reason.isEmpty()) description += ": " + reason;
+        return "\r\n[" + description + "]";
+    }
+
+    /** The main thread, behind a seam so that JVM tests can run its messages by hand. */
+    interface MainThread extends PtySizeCoalescer.Scheduler {
+        /** Has {@link #handleMessage} called on the main thread, in the order of the sends. */
+        void send(int what, int exitCode, String reason);
+    }
+
+    private final class MainThreadHandler implements MainThread, Handler.Callback {
+
+        private final Handler mHandler = new Handler(Looper.getMainLooper(), this);
 
         @Override
-        public void handleMessage(Message msg) {
-            int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
-            if (bytesRead > 0) {
-                mEmulator.append(mReceiveBuffer, bytesRead);
-                notifyScreenUpdate();
-            }
-
-            if (msg.what == MSG_PROCESS_EXITED) {
-                int exitCode = (Integer) msg.obj;
-                cleanupResources(exitCode);
-
-                String exitDescription = "\r\n[Process completed";
-                if (exitCode > 0) {
-                    // Non-zero process exit.
-                    exitDescription += " (code " + exitCode + ")";
-                } else if (exitCode < 0) {
-                    // Negated signal.
-                    exitDescription += " (signal " + (-exitCode) + ")";
-                }
-                exitDescription += " - press Enter]";
-
-                byte[] bytesToWrite = exitDescription.getBytes(StandardCharsets.UTF_8);
-                mEmulator.append(bytesToWrite, bytesToWrite.length);
-                notifyScreenUpdate();
-
-                mClient.onSessionFinished(TerminalSession.this);
-            }
+        public void send(int what, int exitCode, String reason) {
+            mHandler.sendMessage(mHandler.obtainMessage(what, exitCode, 0, reason));
         }
 
+        @Override
+        public void postDelayed(Runnable task, long delayMs) {
+            mHandler.postDelayed(task, delayMs);
+        }
+
+        @Override
+        public void cancel(Runnable task) {
+            mHandler.removeCallbacks(task);
+        }
+
+        @Override
+        public boolean handleMessage(Message msg) {
+            TerminalSession.this.handleMessage(msg.what, msg.arg1, (String) msg.obj);
+            return true;
+        }
     }
 
 }

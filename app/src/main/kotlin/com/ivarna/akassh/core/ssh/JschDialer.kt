@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -56,6 +57,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
                         connect(session, sockets, prompts, options)
                         JschLink(
                             session = session,
+                            sockets = sockets,
                             // The tunnel's loopback end says nothing about a jumped host. Its name is
                             // the only address known here; the jump host is what resolved it.
                             remoteAddress = if (via == null) sockets.remoteAddress ?: host else connectName(profile),
@@ -98,8 +100,13 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
 
     private suspend fun addKey(jsch: JSch, profile: HostProfile, lookup: HostLookup, interaction: SshInteraction) {
         val keyId = profile.keyId ?: throw JSchException("No SSH key is selected for ${profile.displayTitle}")
-        val key = lookup.findKey(keyId)
-            ?: throw JSchException("The SSH key of ${profile.displayTitle} no longer exists")
+        val key = lookup.findKey(keyId) ?: throw JSchException(
+            if (lookup.isUnlocked) {
+                "The SSH key of ${profile.displayTitle} no longer exists"
+            } else {
+                "Unlock the vault to use this SSH key"
+            },
+        )
         val privateKey = key.privateKeyPem.encodeToByteArray()
         val publicKey = key.publicKeyOpenSsh.takeIf { it.isNotBlank() }?.encodeToByteArray()
         var passphrase: ByteArray? = null
@@ -196,9 +203,15 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
 private fun keepAliveMillis(seconds: Int): Int =
     (seconds.coerceAtLeast(0) * 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-private class JschLink(override val session: Session, override val remoteAddress: String) : SshLink {
+private class JschLink(
+    override val session: Session,
+    private val sockets: TrackingSocketFactory,
+    override val remoteAddress: String,
+) : SshLink {
 
     override val isConnected: Boolean get() = session.isConnected
+    override val lastReadAtNanos: Long get() = sockets.lastReadAtNanos
+    override val isAwaitingData: Boolean get() = sockets.isAwaitingData
 
     @Synchronized
     override fun setKeepAliveSeconds(seconds: Int): Boolean {
@@ -215,11 +228,18 @@ private class JschLink(override val session: Session, override val remoteAddress
     override fun probe() = session.sendKeepAliveMsg()
 
     override fun disconnect() = session.disconnect()
+
+    override fun abort() {
+        // First, as it ends any I/O on the socket: JSch says goodbye to every channel, and would wait
+        // behind a write that is stuck.
+        sockets.abort()
+        session.disconnect()
+    }
 }
 
 /**
  * Opens the connection's TCP socket, with the kernel's keepalive on: it is all that watches the
- * connection while SSH keepalives are off in the background.
+ * connection while SSH keepalives are off in the background. Also watches what arrives on it.
  */
 internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : SocketFactory {
 
@@ -229,6 +249,16 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
     /** The address that answered, once connected. */
     @Volatile
     var remoteAddress: String? = null
+        private set
+
+    /** See [SshLink.lastReadAtNanos]. */
+    @Volatile
+    var lastReadAtNanos: Long = System.nanoTime()
+        private set
+
+    /** See [SshLink.isAwaitingData]. */
+    @Volatile
+    var isAwaitingData = false
         private set
 
     override fun createSocket(host: String, port: Int): Socket {
@@ -250,7 +280,7 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
         throw failure ?: IOException("$host has no address")
     }
 
-    override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+    override fun getInputStream(socket: Socket): InputStream = WatchedInput(socket.getInputStream())
 
     override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
 
@@ -266,6 +296,22 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
         if (isAborted) throw IOException("The connection attempt was cancelled")
         current = socket
         return socket
+    }
+
+    private inner class WatchedInput(stream: InputStream) : FilterInputStream(stream) {
+
+        override fun read(): Int = watch { super.read() }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = watch { super.read(b, off, len) }
+
+        private inline fun watch(read: () -> Int): Int {
+            isAwaitingData = true
+            try {
+                return read().also { if (it >= 0) lastReadAtNanos = System.nanoTime() }
+            } finally {
+                isAwaitingData = false
+            }
+        }
     }
 }
 

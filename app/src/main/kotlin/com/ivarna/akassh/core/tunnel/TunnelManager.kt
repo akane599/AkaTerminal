@@ -43,7 +43,8 @@ data class ActiveTunnel(
 )
 
 /**
- * Runs port forwards, each with its own lease on the host's shared SSH connection.
+ * Runs port forwards, each over an SSH connection of its own: a client that stops reading can't freeze
+ * a terminal, and stopping a tunnel also ends the connections that were made through it.
  *
  * [onActiveCountChanged] gets the number of [TunnelStatus.ACTIVE] tunnels whenever it changes, on any
  * thread but in order.
@@ -186,7 +187,7 @@ class TunnelManager internal constructor(
         interaction: SshInteraction,
         options: SshConnectOptions,
     ): Int {
-        val lease = connector.acquire(host, lookup, interaction, options)
+        val lease = connector.acquire(host, lookup, interaction, options.copy(isolated = true))
         tunnel.lease = lease
         return withContext(ioDispatcher) {
             val forward = forwarder.open(lease, tunnel.state.rule, options)

@@ -20,8 +20,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FluxLinux"
+rootProject.name = "AkaSSH"
 include(":app")
-include(":termux-x11")
 include(":terminal-emulator")
-include(":stub")

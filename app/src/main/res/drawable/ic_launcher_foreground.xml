@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AkaTerminal launcher foreground: a shell prompt (›) and, where the cursor would be, the
+<!-- AkaSSH launcher foreground: a shell prompt (›) and, where the cursor would be, the
      akane sun on the horizon. Drawn for this app; geometry shared with
      scripts/render_launcher_icon.py. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"

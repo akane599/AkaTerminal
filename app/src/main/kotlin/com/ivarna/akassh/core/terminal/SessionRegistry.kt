@@ -25,8 +25,10 @@ import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +37,8 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
-import java.util.concurrent.Executors
+
+private const val TAG = "SessionRegistry"
 
 enum class SessionConnectionState {
     CONNECTING,
@@ -100,6 +103,10 @@ data class ManagedSession(
     internal val startAutoTunnels: Boolean = false,
     /** Automatic reconnects since the tab was last connected. */
     internal val autoReconnects: Int = 0,
+    /** The user is back and waiting, but the terminal has yet to process the end of the session. */
+    internal val reconnectWhenFinished: Boolean = false,
+    /** Pastes of one tab must not mix, nor wait for those of another. */
+    internal val pasteDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
 ) {
     internal val isDisconnected: Boolean get() = connectionState == SessionConnectionState.DISCONNECTED
 
@@ -126,8 +133,9 @@ sealed interface OpenSessionResult {
  *
  * @param createSsh the callback gets the transport's states, on any thread
  * @param startTunnels starts the rules of a host in the background; called on any thread
- * @param onCountChanged called on the main thread when tabs open, reconnect or close
+ * @param onCountChanged called on any thread when tabs open, reconnect, end or close
  * @param onDisconnected called on any thread when a session ends by itself
+ * @param copyText puts text on the clipboard
  */
 @MainThread
 class SessionRegistry internal constructor(
@@ -138,6 +146,7 @@ class SessionRegistry internal constructor(
     private val startTunnels: (HostProfile, List<PortForwardRule>) -> Unit,
     private val onCountChanged: (Context) -> Unit,
     private val onDisconnected: () -> Unit = {},
+    private val copyText: (Context, String) -> Unit = ::copyToClipboard,
 ) {
     // Transports report from their own threads, so every change is one atomic update that finds its tab
     // by session. That also keeps late news of a replaced connection away from its successor.
@@ -151,14 +160,15 @@ class SessionRegistry internal constructor(
 
     val activeSession: ManagedSession? get() = sessions.value.getOrNull(activeIndex.value)
 
+    /** All tabs, also those that ended and only show what was there. */
     val sessionCount: Int get() = sessions.value.size
 
-    private var attachedView: TerminalView? = null
-    private var appContext: Context? = null
-    private var moshPowerState = MoshPowerState.FOREGROUND
+    /** The tabs with a connection to keep alive. */
+    val liveSessionCount: Int get() = sessions.value.count { !it.isDisconnected }
 
-    /** A paste can block while the connection is slow, and pastes must not mix. */
-    private val pasteExecutor = Executors.newSingleThreadExecutor()
+    private var attachedView: TerminalView? = null
+    @Volatile private var appContext: Context? = null
+    private var moshPowerState = MoshPowerState.FOREGROUND
 
     private val client = Client()
 
@@ -241,16 +251,22 @@ class SessionRegistry internal constructor(
      */
     fun onForegroundReturn(ctx: Context) {
         if (!BatteryPreferences.isAutoReconnectForeground(ctx) || !isVaultUnlocked()) return
-        sessions.value.filter(::isAutoReconnectable).forEach {
-            reconnect(ctx, it, autoReconnects = it.autoReconnects + 1)
+        for (managed in sessions.value) {
+            if (managed.session.isRunning) {
+                // Until the terminal has processed the end too, a clean exit isn't known to be one.
+                if (managed.isDisconnected || managed.sshTransport?.isConnectionLost == true) {
+                    change(managed.session) { it.copy(reconnectWhenFinished = true) }
+                }
+            } else if (isAutoReconnectable(managed)) {
+                reconnect(ctx, managed, autoReconnects = managed.autoReconnects + 1)
+            }
         }
     }
 
+    /** For a session that the terminal knows has ended. */
     private fun isAutoReconnectable(managed: ManagedSession): Boolean =
         managed.protocol == ConnectionProtocol.SSH &&
             managed.isDisconnected &&
-            // Until the terminal has processed the end too, a clean exit isn't known to be one.
-            !managed.session.isRunning &&
             // Only real drops (negative exit status) reconnect automatically: a shell that ended
             // with status 1 or 130 (e.g. Ctrl-C then exit) was closed by the user.
             managed.session.exitStatus < 0 &&
@@ -309,7 +325,7 @@ class SessionRegistry internal constructor(
         val before = change(session) { if (it.isDisconnected) it else it.with(status) } ?: return
         when {
             before.isDisconnected -> Unit
-            status.state == SessionConnectionState.DISCONNECTED -> onDisconnected()
+            status.state == SessionConnectionState.DISCONNECTED -> onEnded()
             before.connectionState == SessionConnectionState.CONNECTING &&
                 status.state != SessionConnectionState.CONNECTING -> onFirstConnected(before)
         }
@@ -327,8 +343,7 @@ class SessionRegistry internal constructor(
                 Log.w(TAG, "Couldn't save the time of the connection", e)
             }
         }
-        // Only now, as they share the session's connection: earlier, a password prompt that is
-        // dismissed would come right back for the tunnel.
+        // Only now: earlier, a password prompt that is dismissed would come right back for the tunnel.
         if (managed.protocol != ConnectionProtocol.SSH || !managed.startAutoTunnels) return
         val rules = (vault.state.value as? VaultState.Unlocked)?.data?.tunnels.orEmpty()
             .filter { it.hostId == profile.id && it.autoStartWithSession }
@@ -347,7 +362,18 @@ class SessionRegistry internal constructor(
             )
         } ?: return
         before.statusJob?.cancel()
-        if (!before.isDisconnected) onDisconnected()
+        if (!before.isDisconnected) onEnded()
+        if (before.reconnectWhenFinished && isVaultUnlocked()) {
+            val ended = sessions.value.firstOrNull { it.session === session } ?: return
+            val ctx = appContext ?: return
+            if (isAutoReconnectable(ended)) reconnect(ctx, ended, autoReconnects = ended.autoReconnects + 1)
+        }
+    }
+
+    /** A session is over, though its tab stays: nothing has to be kept alive for it any more. */
+    private fun onEnded() {
+        appContext?.let(onCountChanged)
+        onDisconnected()
     }
 
     private fun endReason(managed: ManagedSession, isClean: Boolean): String =
@@ -401,21 +427,14 @@ class SessionRegistry internal constructor(
         override fun onSessionFinished(finishedSession: TerminalSession) = onFinished(finishedSession)
 
         override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
-            val ctx = appContext ?: return
-            try {
-                clipboard(ctx)?.setPrimaryClip(ClipData.newPlainText("terminal", text)) ?: return
-                // Android 13 and later confirm it themselves.
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                    Toast.makeText(ctx, R.string.terminal_copied, Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: RuntimeException) {
-                // E.g. larger than a Binder transaction.
-                Log.w(TAG, "Couldn't copy to the clipboard", e)
-            }
+            // Servers can ask for it as well (OSC 52): not from a tab that nobody is looking at.
+            if (session !== activeSession?.session) return
+            appContext?.let { copyText(it, text) }
         }
 
         override fun onPasteTextFromClipboard(session: TerminalSession) {
             val ctx = appContext ?: return
+            val managed = sessions.value.firstOrNull { it.session === session } ?: return
             val text = try {
                 clipboard(ctx)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
             } catch (e: RuntimeException) {
@@ -423,7 +442,7 @@ class SessionRegistry internal constructor(
                 null
             }
             if (text.isNullOrEmpty()) return
-            pasteExecutor.execute {
+            scope.launch(managed.pasteDispatcher) {
                 try {
                     session.emulator?.paste(text)
                 } catch (e: RuntimeException) {
@@ -431,8 +450,6 @@ class SessionRegistry internal constructor(
                 }
             }
         }
-
-        private fun clipboard(ctx: Context): ClipboardManager? = ctx.getSystemService(ClipboardManager::class.java)
 
         override fun onTitleChanged(changedSession: TerminalSession) = Unit
         override fun onBell(session: TerminalSession) = Unit
@@ -462,8 +479,6 @@ class SessionRegistry internal constructor(
         const val TRANSCRIPT_ROWS = 4000
         internal const val MAX_AUTO_RECONNECTS = 3
         private const val NO_SESSION = -1
-        private const val TAG = "SessionRegistry"
-
         /**
          * The active tab after tab [closed] was removed, leaving [sizeAfter]: the active tab stays active,
          * and if it was the closed one, the tab that took its place does, or the new last one.
@@ -474,5 +489,20 @@ class SessionRegistry internal constructor(
             active > closed -> active - 1
             else -> active
         }
+    }
+}
+
+private fun clipboard(ctx: Context): ClipboardManager? = ctx.getSystemService(ClipboardManager::class.java)
+
+private fun copyToClipboard(ctx: Context, text: String) {
+    try {
+        clipboard(ctx)?.setPrimaryClip(ClipData.newPlainText("terminal", text)) ?: return
+        // Android 13 and later confirm it themselves.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            Toast.makeText(ctx, R.string.terminal_copied, Toast.LENGTH_SHORT).show()
+        }
+    } catch (e: RuntimeException) {
+        // E.g. larger than a Binder transaction.
+        Log.w(TAG, "Couldn't copy to the clipboard", e)
     }
 }

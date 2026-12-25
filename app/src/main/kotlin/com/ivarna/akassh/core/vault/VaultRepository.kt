@@ -153,6 +153,8 @@ class VaultRepository(
         )
     }
 
+    override val isUnlocked: Boolean get() = state.value is VaultState.Unlocked
+
     /** Null when there is no such host, or the vault is locked. */
     override fun findHost(hostId: String): HostProfile? = dataOrNull()?.hosts?.firstOrNull { it.id == hostId }
 

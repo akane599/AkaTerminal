@@ -5,7 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -37,6 +37,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -87,7 +91,6 @@ private enum class PrimaryTab(val screen: AppScreen, val label: String, val icon
 class MainActivity : FragmentActivity() {
 
     private val externalNavigation = MutableStateFlow<AppScreen?>(null)
-    private var backgroundedAtElapsedMs: Long = 0L
     private var biometricPromptInFlight = false
     private val unlockErrorFlow = MutableStateFlow<String?>(null)
 
@@ -98,6 +101,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppRuntime.initialize(this)
+        updateSecureFlag()
         lifecycleScope.launch {
             AppExit.finishRequests.collect { finishAndRemoveTask() }
         }
@@ -112,6 +116,7 @@ class MainActivity : FragmentActivity() {
                     externalNavigation = externalNavigation,
                     unlockErrorFlow = unlockErrorFlow,
                     onRequestUnlock = { triggerUnlock(auto = false) },
+                    onAppLockChanged = ::updateSecureFlag,
                 )
             }
         }
@@ -120,30 +125,25 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         val vault = AppRuntime.vault
+        // Re-locks only after a grace period so Android file pickers (SAF) don't wipe the active screen.
+        AppRuntime.vaultAutoLock.onForeground()
         if (!BatteryPreferences.isBiometricLockEnabled(this)) {
             if (vault.state.value !is VaultState.Unlocked) {
                 lifecycleScope.launch { vault.unlock() }
             }
             return
         }
-        // Re-lock only after a grace period so Android file pickers (SAF) don't wipe the active screen.
-        val awayMs = if (backgroundedAtElapsedMs > 0L) {
-            SystemClock.elapsedRealtime() - backgroundedAtElapsedMs
-        } else {
-            0L
-        }
-        backgroundedAtElapsedMs = 0L
-        if (awayMs >= VAULT_RELOCK_GRACE_MS && vault.state.value is VaultState.Unlocked) {
-            vault.lock()
-        }
-        if (vault.state.value !is VaultState.Unlocked) {
-            triggerUnlock(auto = true)
-        }
+        triggerUnlock(auto = true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateSecureFlag()
     }
 
     override fun onStop() {
         if (BatteryPreferences.isBiometricLockEnabled(this) && !isChangingConfigurations) {
-            backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+            AppRuntime.vaultAutoLock.onBackground()
         }
         super.onStop()
     }
@@ -152,6 +152,12 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         routeLaunchIntent(intent)
+    }
+
+    /** With the app lock on, keeps the terminal out of the recent apps, and with that out of screenshots. */
+    private fun updateSecureFlag() {
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        if (BatteryPreferences.isBiometricLockEnabled(this)) window.addFlags(flag) else window.clearFlags(flag)
     }
 
     private fun routeLaunchIntent(intent: Intent?) {
@@ -166,7 +172,8 @@ class MainActivity : FragmentActivity() {
 
     private fun triggerUnlock(auto: Boolean) {
         val vault = AppRuntime.vault
-        if (vault.state.value is VaultState.Unlocked) return
+        val autoLock = AppRuntime.vaultAutoLock
+        if (vault.state.value is VaultState.Unlocked && !autoLock.isUnlockDue.value) return
         if (!BatteryPreferences.isBiometricLockEnabled(this)) {
             unlockErrorFlow.value = null
             lifecycleScope.launch { vault.unlock() }
@@ -181,6 +188,7 @@ class MainActivity : FragmentActivity() {
             onSuccess = {
                 biometricPromptInFlight = false
                 unlockErrorFlow.value = null
+                autoLock.onAuthenticated()
                 lifecycleScope.launch { vault.unlock() }
             },
             onError = { message ->
@@ -195,11 +203,6 @@ class MainActivity : FragmentActivity() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
-
-    companion object {
-        /** Picking a key, config, font or SFTP file backgrounds the activity briefly. */
-        private const val VAULT_RELOCK_GRACE_MS = 30_000L
-    }
 }
 
 @Composable
@@ -208,6 +211,7 @@ private fun AkaSshRoot(
     externalNavigation: MutableStateFlow<AppScreen?>,
     unlockErrorFlow: MutableStateFlow<String?>,
     onRequestUnlock: () -> Unit,
+    onAppLockChanged: () -> Unit,
 ) {
     val vault = AppRuntime.vault
     val sessions = AppRuntime.sessions
@@ -216,6 +220,7 @@ private fun AkaSshRoot(
     val interactionBridge = AppRuntime.interactionBridge
 
     val vaultState by vault.state.collectAsState()
+    val isUnlockDue by AppRuntime.vaultAutoLock.isUnlockDue.collectAsState()
     val unlockError by unlockErrorFlow.collectAsState()
     val pendingPrompt by interactionBridge.pendingPrompt.collectAsState()
     val openSessions by sessions.sessions.collectAsState()
@@ -255,7 +260,14 @@ private fun AkaSshRoot(
         currentScreen = AppScreen.SFTP
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val isCovered = isUnlockDue && vaultState is VaultState.Unlocked
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            // The cover below stops touches, but not a keyboard or a screen reader.
+            .onPreviewKeyEvent { isCovered && it.key != Key.Back }
+            .then(if (isCovered) Modifier.clearAndSetSemantics { } else Modifier),
+    ) {
         when (val state = vaultState) {
             is VaultState.Locked -> {
                 VaultLockScreen(
@@ -266,10 +278,8 @@ private fun AkaSshRoot(
 
             is VaultState.Error -> {
                 VaultLockScreen(
-                    errorMessage = state.message,
-                    onUnlockRequested = {
-                        scope.launch { vault.unlock() }
-                    },
+                    errorMessage = unlockError ?: state.message,
+                    onUnlockRequested = onRequestUnlock,
                 )
             }
 
@@ -316,6 +326,14 @@ private fun AkaSshRoot(
                                 onSaveHost = { host ->
                                     scope.launch {
                                         runCatching { vault.upsertHost(host) }
+                                            .onFailure { toast(it.message ?: "Couldn't save host") }
+                                    }
+                                },
+                                onSaveAndConnect = { host ->
+                                    scope.launch {
+                                        // Saved first: the session looks the host up in the vault.
+                                        runCatching { vault.upsertHost(host) }
+                                            .onSuccess { openSessionAndGo(host) }
                                             .onFailure { toast(it.message ?: "Couldn't save host") }
                                     }
                                 },
@@ -390,6 +408,7 @@ private fun AkaSshRoot(
                                 onOpenTerminalSettings = { currentScreen = AppScreen.SETTINGS_TERMINAL },
                                 onOpenKnownHosts = { currentScreen = AppScreen.SETTINGS_KNOWN_HOSTS },
                                 onBatteryPolicyChanged = { AppRuntime.powerMonitor.reapplyPreferences() },
+                                onAppLockChanged = onAppLockChanged,
                                 onBack = null,
                                 modifier = tabModifier,
                             )
@@ -421,6 +440,7 @@ private fun AkaSshRoot(
                                     interaction = interactionBridge,
                                     connectOptions = AppRuntime::connectOptions,
                                     onBack = { currentScreen = sftpReturnScreen },
+                                    isCovered = isCovered,
                                 )
                             }
                         }
@@ -453,7 +473,15 @@ private fun AkaSshRoot(
             }
         }
 
-        // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen.
+    }
+
+    if (isCovered) {
+        // On top, not instead: the screen below runs the transfer that keeps the vault open.
+        BackHandler { activity.moveTaskToBack(true) }
+        VaultLockScreen(errorMessage = unlockError, onUnlockRequested = onRequestUnlock)
+    } else if (vaultState is VaultState.Unlocked) {
+        // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen. Not while
+        // locked: whoever holds the phone could trust a host key.
         SshPromptHost(prompt = pendingPrompt)
     }
 }

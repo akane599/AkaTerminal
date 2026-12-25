@@ -7,7 +7,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,6 +116,41 @@ class SshConnectionPoolTest {
     }
 
     @Test
+    fun isolatedLease_hasAConnectionOfItsOwn() = runTest {
+        val lookup = FakeLookup(a)
+        val shell = acquire(a, lookup)
+        val tunnel = acquire(a, lookup, isolated = true)
+        val otherTunnel = acquire(a, lookup, isolated = true)
+        assertEquals(3, dialer.links.size)
+
+        tunnel.close()
+        assertEquals(listOf(true, false, true), dialer.links.map { it.isConnected })
+        assertTrue(shell.isConnected && otherTunnel.isConnected)
+
+        // Nobody else gets to share it, and the shared one is still found.
+        assertTrue(acquire(a, lookup).isConnected)
+        assertEquals(3, dialer.links.size)
+
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        assertEquals(0, dialer.links.last().keepAlive)
+        manager.closeAll()
+        assertTrue(dialer.links.none { it.isConnected })
+    }
+
+    @Test
+    fun isolatedLease_doesntShareItsJumpHostsEither() = runTest {
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, host("j"))
+        val shell = acquire(target, lookup)
+
+        acquire(target, lookup, isolated = true).close()
+
+        assertEquals(listOf("j", "a", "j", "a"), dialer.dialed)
+        assertEquals(listOf("a", "j"), dialer.disconnected)
+        assertTrue(shell.isConnected)
+    }
+
+    @Test
     fun jumpChain_connectsInOrderAndClosesInReverse() = runTest {
         val target = host("a", jump = "b")
         val lookup = FakeLookup(target, host("b", jump = "c"), host("c"))
@@ -207,6 +245,60 @@ class SshConnectionPoolTest {
     }
 
     @Test
+    fun unansweredProbe_cutsTheConnectionOff() = runTest {
+        var detected = 0
+        val manager = managerOn(testScheduler) { detected++ }
+        val lookup = FakeLookup(a, host("b"))
+        val dead = manager.acquire(a, lookup, interaction)
+        val alive = manager.acquire(host("b"), lookup, interaction)
+        val (deadLink, aliveLink) = dialer.links
+        deadLink.answersProbes = false
+        manager.returnToForeground()
+
+        advanceTimeBy(9_999)
+        assertTrue(dead.isConnected)
+        assertEquals(1, deadLink.probes)
+        advanceTimeBy(2)
+
+        assertFalse(dead.isConnected)
+        assertEquals("without a goodbye, which could block", 1, deadLink.aborts)
+        assertTrue(alive.isConnected)
+        assertEquals(0, aliveLink.aborts)
+        assertEquals(1, detected)
+        assertTrue(manager.acquire(a, lookup, interaction).isConnected)
+        assertEquals(3, dialer.links.size)
+    }
+
+    @Test
+    fun unansweredProbe_isNoProofWhileTheReaderIsBusy_orInTheBackground() = runTest {
+        val manager = managerOn(testScheduler)
+        val lookup = FakeLookup(a)
+        val lease = manager.acquire(a, lookup, interaction)
+        val link = dialer.links.single()
+        link.answersProbes = false
+
+        link.isAwaitingData = false
+        manager.returnToForeground()
+        advanceTimeBy(20_000)
+        assertTrue(lease.isConnected)
+
+        link.isAwaitingData = true
+        manager.returnToForeground()
+        advanceTimeBy(5_000)
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        advanceTimeBy(20_000)
+        assertTrue(lease.isConnected)
+    }
+
+    private fun managerOn(scheduler: TestCoroutineScheduler, onDead: () -> Unit = {}) =
+        SshConnectionManager(dialer, StandardTestDispatcher(scheduler), onDead)
+
+    private fun SshConnectionManager.returnToForeground() {
+        updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 0)
+    }
+
+    @Test
     fun boundedOutput_dropsTheExcess() {
         val output = BoundedOutput(4)
         output.write("abc".toByteArray())
@@ -216,8 +308,8 @@ class SshConnectionPoolTest {
         assertEquals("abcd", output.text())
     }
 
-    private suspend fun acquire(profile: HostProfile, lookup: HostLookup) =
-        manager.acquire(profile, lookup, interaction, SshConnectOptions())
+    private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
+        manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 
     private class FakeDialer : SshDialer {
         val dialed = mutableListOf<String>()
@@ -246,6 +338,11 @@ class SshConnectionPoolTest {
         private val onDisconnect: () -> Unit,
     ) : SshLink {
         var probes = 0
+        var aborts = 0
+        var answersProbes = true
+
+        override var lastReadAtNanos = System.nanoTime()
+        override var isAwaitingData = true
 
         override val session: Session get() = error("No real session")
         override val remoteAddress = "192.0.2.1"
@@ -259,10 +356,16 @@ class SshConnectionPoolTest {
 
         override fun probe() {
             probes++
+            if (answersProbes) lastReadAtNanos = System.nanoTime()
         }
 
         override fun disconnect() {
             if (isConnected) onDisconnect()
+            isConnected = false
+        }
+
+        override fun abort() {
+            aborts++
             isConnected = false
         }
     }
