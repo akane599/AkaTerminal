@@ -1,0 +1,330 @@
+package com.ivarna.akassh.core.tunnel
+
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.Timeout
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.ConnectException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+class Socks5ServerTest {
+
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(30)
+
+    private val resources = mutableListOf<Closeable>()
+    private val requested: MutableList<Pair<String, Int>> = Collections.synchronizedList(mutableListOf())
+    private val streams: MutableList<LoopbackStream> = Collections.synchronizedList(mutableListOf())
+
+    @After
+    fun tearDown() = resources.asReversed().forEach { it.close() }
+
+    @Test
+    fun `an IPv4 request reaches the target`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+
+        client.greet()
+        client.request(1, byteArrayOf(192.toByte(), 0, 2, 7), 443)
+
+        assertArrayEquals(SUCCESS, client.read(10))
+        assertEquals(listOf("192.0.2.7" to 443), requested)
+        client.assertEchoes("hello".encodeToByteArray())
+    }
+
+    @Test
+    fun `a domain name is passed on unresolved`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+
+        client.greet()
+        client.requestName("only.known.to.the.server.invalid", 8443)
+
+        assertArrayEquals(SUCCESS, client.read(10))
+        assertEquals(listOf("only.known.to.the.server.invalid" to 8443), requested)
+        client.assertEchoes("hello".encodeToByteArray())
+    }
+
+    @Test
+    fun `an IPv6 request reaches the target`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+        val address = InetAddress.getByName("2001:db8::7")
+
+        client.greet()
+        client.request(4, address.address, 65535)
+
+        assertArrayEquals(SUCCESS, client.read(10))
+        assertEquals(address, InetAddress.getByName(requested.single().first))
+        assertEquals(65535, requested.single().second)
+        client.assertEchoes("hello".encodeToByteArray())
+    }
+
+    @Test
+    fun `large transfers arrive complete in both directions`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+        client.greet()
+        client.requestName("echo", 7)
+        client.read(10)
+
+        client.assertEchoes(ByteArray(1_000_000) { (it * 31).toByte() })
+    }
+
+    @Test
+    fun `data sent right behind the request is not lost`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+
+        val request = byteArrayOf(5, 1, 0, 3, 4) + "echo".encodeToByteArray() + byteArrayOf(0, 7)
+        client.send(byteArrayOf(5, 1, 0) + request + "early".encodeToByteArray())
+
+        assertArrayEquals(byteArrayOf(5, 0), client.read(2))
+        assertArrayEquals(SUCCESS, client.read(10))
+        assertEquals("early", client.read(5).decodeToString())
+    }
+
+    @Test
+    fun `the target can still answer after the client finished sending`() {
+        val echo = echoServer()
+        val client = connectTo(server(toLoopback(echo)))
+        client.greet()
+        client.requestName("echo", 7)
+        client.read(10)
+
+        client.send("bye".encodeToByteArray())
+        client.shutdownOutput()
+
+        assertEquals("bye", client.getInputStream().readBytes().decodeToString())
+        assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `a client that wants to authenticate is turned away`() {
+        val client = connectTo(server(unused()))
+
+        client.send(byteArrayOf(5, 2, 1, 2))
+
+        assertArrayEquals(byteArrayOf(5, 0xff.toByte()), client.read(2))
+        assertEquals(-1, client.getInputStream().read())
+    }
+
+    @Test
+    fun `no authentication is chosen among other methods`() {
+        val client = connectTo(server(unused()))
+
+        client.send(byteArrayOf(5, 3, 2, 1, 0))
+
+        assertArrayEquals(byteArrayOf(5, 0), client.read(2))
+    }
+
+    @Test
+    fun `a SOCKS4 client is dropped without an answer`() {
+        val client = connectTo(server(unused()))
+
+        client.send(byteArrayOf(4))
+
+        assertEquals(-1, client.getInputStream().read())
+    }
+
+    @Test
+    fun `commands other than CONNECT are refused`() {
+        val server = server(unused())
+        for (command in 2..3) {
+            val client = connectTo(server)
+            client.greet()
+            client.request(1, ByteArray(4), 80, command)
+
+            assertArrayEquals(failure(7), client.read(10))
+            assertEquals(-1, client.getInputStream().read())
+        }
+    }
+
+    @Test
+    fun `an unknown address type is refused`() {
+        val client = connectTo(server(unused()))
+        client.greet()
+
+        client.send(byteArrayOf(5, 1, 0, 9))
+
+        assertArrayEquals(failure(8), client.read(10))
+    }
+
+    @Test
+    fun `a refused connection is reported`() {
+        val closedPort = ServerSocket(0, 1, LOOPBACK).use { it.localPort }
+        val client = connectTo(server { _, _ -> LoopbackStream(Socket(LOOPBACK, closedPort)) })
+        client.greet()
+        client.requestName("localhost", closedPort)
+
+        assertArrayEquals(failure(5), client.read(10))
+        assertEquals(-1, client.getInputStream().read())
+    }
+
+    @Test
+    fun `failures to connect are told apart, and the server lives on`() {
+        val errors = ArrayDeque(
+            listOf(NoRouteToHostException(), ConnectException(), IllegalStateException("a bug")),
+        )
+        val server = server { _, _ -> throw errors.removeFirst() }
+
+        for (code in listOf(4, 5, 1)) {
+            val client = connectTo(server)
+            client.greet()
+            client.requestName("somewhere", 80)
+            assertArrayEquals(failure(code), client.read(10))
+        }
+    }
+
+    @Test
+    fun `closing drops the clients and frees the port`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+        val port = server.boundPort
+        assertNotEquals(0, port)
+        val client = connectTo(server)
+        client.greet()
+        client.requestName("echo", 7)
+        client.read(10)
+        val halfway = connectTo(server).apply { greet() }
+
+        server.close()
+        server.close()
+
+        assertTrue(client.isEnded())
+        assertTrue(halfway.isEnded())
+        assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
+        ServerSocket(port, 1, LOOPBACK).close()
+    }
+
+    @Test
+    fun `a connection that comes up after closing is closed`() {
+        val isConnecting = CountDownLatch(1)
+        val mayConnect = CountDownLatch(1)
+        val echo = echoServer()
+        val connect = toLoopback(echo)
+        val server = server { host, port ->
+            isConnecting.countDown()
+            mayConnect.await()
+            connect.openDirectTcpIp(host, port)
+        }
+        val client = connectTo(server)
+        client.greet()
+        client.requestName("echo", 7)
+        isConnecting.await()
+
+        server.close()
+        mayConnect.countDown()
+
+        assertTrue(client.isEnded())
+        while (streams.isEmpty()) Thread.sleep(5)
+        assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun server(opener: DirectTcpOpener) = Socks5Server("127.0.0.1", 0, opener).also { resources += it }
+
+    private fun unused() = DirectTcpOpener { _, _ -> error("Nothing should be opened") }
+
+    private fun toLoopback(port: Int) = DirectTcpOpener { host, targetPort ->
+        requested += host to targetPort
+        LoopbackStream(Socket(LOOPBACK, port)).also { streams += it }
+    }
+
+    private fun echoServer(): Int {
+        val server = ServerSocket(0, 50, LOOPBACK).also { resources += it }
+        thread(isDaemon = true) {
+            while (true) {
+                val socket = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                thread(isDaemon = true) {
+                    runCatching { socket.use { it.getInputStream().copyTo(it.getOutputStream()) } }
+                }
+            }
+        }
+        return server.localPort
+    }
+
+    private fun connectTo(server: Socks5Server): Socket = Socket().also {
+        resources += it
+        it.connect(InetSocketAddress(LOOPBACK, server.boundPort))
+    }
+
+    private fun Socket.send(bytes: ByteArray) = getOutputStream().run {
+        write(bytes)
+        flush()
+    }
+
+    private fun Socket.read(count: Int): ByteArray =
+        ByteArray(count).also { DataInputStream(getInputStream()).readFully(it) }
+
+    private fun Socket.isEnded(): Boolean = try {
+        getInputStream().read() == -1
+    } catch (_: IOException) {
+        true
+    }
+
+    private fun Socket.greet() {
+        send(byteArrayOf(5, 1, 0))
+        assertArrayEquals(byteArrayOf(5, 0), read(2))
+    }
+
+    private fun Socket.request(type: Int, address: ByteArray, port: Int, command: Int = 1) = send(
+        byteArrayOf(5, command.toByte(), 0, type.toByte()) + address +
+            byteArrayOf((port shr 8).toByte(), port.toByte()),
+    )
+
+    private fun Socket.requestName(name: String, port: Int) =
+        request(3, byteArrayOf(name.length.toByte()) + name.encodeToByteArray(), port)
+
+    private fun Socket.assertEchoes(bytes: ByteArray) {
+        thread(isDaemon = true) { send(bytes) }
+        assertArrayEquals(bytes, read(bytes.size))
+    }
+
+    private class LoopbackStream(private val socket: Socket) : DirectTcpStream {
+        val closed = CountDownLatch(1)
+
+        override val inputStream: InputStream = socket.getInputStream()
+        override val outputStream: OutputStream = object : OutputStream() {
+            private val to = socket.getOutputStream()
+
+            override fun write(b: Int) = to.write(b)
+
+            override fun write(b: ByteArray, off: Int, len: Int) = to.write(b, off, len)
+
+            override fun close() = socket.shutdownOutput()
+        }
+
+        override fun close() {
+            socket.close()
+            closed.countDown()
+        }
+    }
+
+    private companion object {
+        val LOOPBACK: InetAddress = InetAddress.getByName("127.0.0.1")
+        val SUCCESS = failure(0)
+
+        fun failure(code: Int) = byteArrayOf(5, code.toByte(), 0, 1, 0, 0, 0, 0, 0, 0)
+    }
+}

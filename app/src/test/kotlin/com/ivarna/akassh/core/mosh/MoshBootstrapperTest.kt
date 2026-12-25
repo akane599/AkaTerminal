@@ -1,0 +1,173 @@
+package com.ivarna.akassh.core.mosh
+
+import com.ivarna.akassh.core.ssh.HostKeyPrompt
+import com.ivarna.akassh.core.ssh.KeyboardInteractiveField
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.SshKeyRecord
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MoshBootstrapperTest {
+
+    private val key = "AAECAwQFBgcICQoLDA0ODw"
+    private val profile = HostProfile(id = "a", name = "a", hostname = "a.example.com", username = "akane")
+
+    @Test
+    fun connectLine_isParsed() {
+        assertEquals(MoshSessionParams(60001, key), MoshBootstrapper.parseMoshConnect("MOSH CONNECT 60001 $key"))
+        assertEquals(MoshSessionParams(1, key), MoshBootstrapper.parseMoshConnect("\r\nMOSH CONNECT 1 $key\r\n"))
+        assertEquals(MoshSessionParams(65535, key), MoshBootstrapper.parseMoshConnect("MOSH CONNECT 65535 $key \n"))
+    }
+
+    @Test
+    fun connectLine_isFoundBetweenOtherOutput() {
+        val output = """
+            |Welcome to Ubuntu 26.04 LTS
+            |  * To use it, wait for MOSH CONNECT 1234 $key
+            |MOSH CONNECT soon
+            |MOSH CONNECT 99999 $key
+            |
+            |MOSH CONNECT 60002 $key
+            |
+            |mosh-server (mosh 1.4.0) [build mosh 1.4.0]
+        """.trimMargin()
+        assertEquals(MoshSessionParams(60002, key), MoshBootstrapper.parseMoshConnect(output))
+    }
+
+    @Test
+    fun connectLine_isRejectedWithABadPortOrKey() {
+        val bad = listOf(
+            "",
+            "MOSH CONNECT",
+            "MOSH CONNECT 0 $key",
+            "MOSH CONNECT 65536 $key",
+            "MOSH CONNECT -1 $key",
+            "MOSH CONNECT 999999999999 $key",
+            "MOSH CONNECT 60001",
+            "MOSH CONNECT 60001 ${key.dropLast(1)}",
+            "MOSH CONNECT 60001 ${key}A",
+            "MOSH CONNECT 60001 ${key.dropLast(1)}!",
+            "MOSH CONNECT 60001 $key extra",
+        )
+        for (line in bad) assertNull(line, MoshBootstrapper.parseMoshConnect(line))
+    }
+
+    @Test
+    fun key_staysOutOfToString() {
+        assertFalse(MoshSessionParams(1, key).toString().contains(key))
+        assertFalse(MoshBootstrapResult("192.0.2.1", 1, key).toString().contains(key))
+    }
+
+    @Test
+    fun command_isBuiltFromTheProfile() {
+        val base = "new -s -c 256 -l LANG=en_US.UTF-8"
+        fun command(server: String, ports: String = "") =
+            MoshBootstrapper.buildServerCommand(profile.copy(moshServerCommand = server, moshPortRange = ports))
+
+        assertEquals("mosh-server $base", MoshBootstrapper.buildServerCommand(profile))
+        assertEquals("mosh-server $base", command("  "))
+        assertEquals("~/bin/mosh-server $base -p 60001", command("~/bin/mosh-server", " 60001 "))
+        assertEquals(
+            "LC_ALL=C.UTF-8 /opt/mosh/bin/mosh-server $base -p 60000:61000",
+            command("LC_ALL=C.UTF-8 /opt/mosh/bin/mosh-server", "60000:61000"),
+        )
+    }
+
+    @Test
+    fun command_refusesShellSyntax() {
+        val commands = listOf(
+            "mosh-server; rm -rf ~", "mosh-server && id", "mosh-server | sh", "mosh-server\nid", "\$(id)", "`id`",
+            "mosh-server > /tmp/x", "mosh-server \$HOME", "'mosh-server'", "\"mosh-server\"", "mosh-server #",
+            "mosh-server \\", "{id,}", "mosh*",
+        )
+        for (command in commands) {
+            assertThrows(command, MoshBootstrapException::class.java) {
+                MoshBootstrapper.buildServerCommand(profile.copy(moshServerCommand = command))
+            }
+        }
+        val ranges = listOf(
+            "60001; id", "60001 60002", "60001:", ":60001", "61000:60000", "0", "0:10", "65536", "1:99999", "-1",
+            "a", "60001\nid", "1:2:3",
+        )
+        for (range in ranges) {
+            assertThrows(range, MoshBootstrapException::class.java) {
+                MoshBootstrapper.buildServerCommand(profile.copy(moshPortRange = range))
+            }
+        }
+    }
+
+    @Test
+    fun bootstrap_usesTheAddressOfTheSshConnection() {
+        val connector = FakeConnector(SshExecResult(0, "MOSH CONNECT 60001 $key\n", "", "192.0.2.7"))
+        assertEquals(MoshBootstrapResult("192.0.2.7", 60001, key), bootstrap(connector))
+        assertEquals(listOf(MoshBootstrapper.buildServerCommand(profile)), connector.commands)
+    }
+
+    @Test
+    fun bootstrap_explainsWhatWentWrong() {
+        fun failure(exitCode: Int, stdout: String, stderr: String): String =
+            assertThrows(MoshBootstrapException::class.java) {
+                bootstrap(FakeConnector(SshExecResult(exitCode, stdout, stderr, "192.0.2.7")))
+            }.message.orEmpty()
+
+        assertTrue(failure(127, "", "").contains("isn't installed on a.example.com"))
+        assertTrue(failure(1, "", "zsh: command not found: mosh-server\n").contains("isn't installed"))
+        assertTrue(failure(1, "", "mosh-server needs a UTF-8 native locale to run.\n").contains("LC_ALL=C.UTF-8"))
+        assertTrue(failure(1, "", "warning\nbind: Address already in use\n\n").endsWith(": bind: Address already in use"))
+        assertTrue(failure(3, "hello", "").endsWith("exit status 3"))
+    }
+
+    private fun bootstrap(connector: SshConnector) = runBlocking {
+        MoshBootstrapper.bootstrap(connector, profile, NoHosts, NoInteraction, SshConnectOptions())
+    }
+
+    private class FakeConnector(private val result: SshExecResult) : SshConnector {
+        val commands = mutableListOf<String>()
+
+        override suspend fun acquire(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+        ): SshSessionLease = error("Not needed")
+
+        override suspend fun execCommand(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            command: String,
+            timeoutMs: Long,
+            options: SshConnectOptions,
+        ): SshExecResult {
+            commands += command
+            return result
+        }
+    }
+
+    private object NoHosts : HostLookup {
+        override fun findHost(hostId: String): HostProfile? = null
+        override fun findKey(keyId: String): SshKeyRecord? = null
+    }
+
+    private object NoInteraction : SshInteraction {
+        override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = error("Unexpected prompt")
+        override suspend fun promptPassword(hostLabel: String, username: String): String? = error("Unexpected prompt")
+        override suspend fun promptPassphrase(keyName: String): String? = error("Unexpected prompt")
+        override suspend fun promptKeyboardInteractive(
+            name: String,
+            instruction: String,
+            fields: List<KeyboardInteractiveField>,
+        ): List<String>? = error("Unexpected prompt")
+    }
+}

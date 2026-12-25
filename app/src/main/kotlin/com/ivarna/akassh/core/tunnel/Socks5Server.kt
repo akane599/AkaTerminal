@@ -1,0 +1,253 @@
+package com.ivarna.akassh.core.tunnel
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.NoRouteToHostException
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+
+/** A TCP connection made from the far end of the tunnel. */
+interface DirectTcpStream : Closeable {
+    /** Ends when the target closes its side, or on [close]. */
+    val inputStream: InputStream
+
+    /** Closing it only ends this direction; the target can still answer. */
+    val outputStream: OutputStream
+}
+
+fun interface DirectTcpOpener {
+    /**
+     * Blocks until connected. [host] is a name or an address, and names are for the far end to resolve.
+     *
+     * @throws IOException if the target can't be reached
+     */
+    fun openDirectTcpIp(host: String, port: Int): DirectTcpStream
+}
+
+/**
+ * A SOCKS5 proxy (RFC 1928; CONNECT only, no authentication) whose connections are made by [opener].
+ *
+ * It listens as soon as it is created. [close] does network I/O and doesn't belong on the main thread.
+ *
+ * @param localPort 0 picks a free port, see [boundPort]
+ * @throws IOException if the address can't be bound
+ */
+class Socks5Server(
+    bindAddress: String,
+    localPort: Int,
+    private val opener: DirectTcpOpener,
+) : Closeable {
+
+    private val serverSocket = ServerSocket(localPort, BACKLOG, InetAddress.getByName(bindAddress))
+
+    val boundPort: Int = serverSocket.localPort
+
+    // Every client blocks two threads for as long as it is connected. A limited view of the IO
+    // dispatcher brings its own threads, so a busy browser can't starve the rest of the app.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2 * MAX_CLIENTS + 1))
+
+    /** Guards itself and [isClosed]. */
+    private val clients = HashSet<Client>()
+    private var isClosed = false
+
+    init {
+        scope.launch { acceptClients() }
+    }
+
+    /** Stops listening and drops every connection. */
+    override fun close() {
+        val open = synchronized(clients) {
+            isClosed = true
+            clients.toList().also { clients.clear() }
+        }
+        runCatching { serverSocket.close() }
+        open.forEach { it.close() }
+        scope.cancel()
+    }
+
+    private suspend fun acceptClients() {
+        while (true) {
+            val socket = try {
+                serverSocket.accept()
+            } catch (_: IOException) {
+                if (serverSocket.isClosed) return
+                // Out of file descriptors, for one, which passes.
+                delay(ACCEPT_RETRY_MS)
+                continue
+            }
+            val client = Client(socket)
+            val isAccepted = synchronized(clients) { !isClosed && clients.size < MAX_CLIENTS && clients.add(client) }
+            if (!isAccepted) {
+                client.close()
+                continue
+            }
+            scope.launch {
+                try {
+                    serve(client)
+                } catch (_: Exception) {
+                    // The client left, or broke the protocol. Only its own connection ends.
+                } finally {
+                    client.close()
+                    synchronized(clients) { clients.remove(client) }
+                }
+            }
+        }
+    }
+
+    private suspend fun serve(client: Client) {
+        val socket = client.socket
+        socket.tcpNoDelay = true
+        socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        // Not buffered: a client may send its first data right behind the request.
+        val input = DataInputStream(socket.getInputStream())
+        val output = socket.getOutputStream()
+
+        if (!negotiate(input, output)) return
+        val target = readRequest(input, output) ?: return
+        val stream = try {
+            opener.openDirectTcpIp(target.host, target.port)
+        } catch (e: Exception) {
+            output.reply(replyFor(e))
+            return
+        }
+        // [close] may have run while connecting.
+        if (!client.attach(stream)) return
+        output.reply(REPLY_SUCCEEDED)
+        socket.soTimeout = 0
+
+        coroutineScope {
+            launch { pump(client, input, stream.outputStream) { stream.outputStream.close() } }
+            pump(client, stream.inputStream, output) { socket.shutdownOutput() }
+        }
+    }
+
+    private fun negotiate(input: DataInputStream, output: OutputStream): Boolean {
+        if (input.readUnsignedByte() != VERSION) return false
+        val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
+        val isAccepted = NO_AUTHENTICATION in methods
+        output.write(byteArrayOf(VERSION.toByte(), if (isAccepted) NO_AUTHENTICATION else NO_ACCEPTABLE_METHOD))
+        output.flush()
+        return isAccepted
+    }
+
+    /** Null if the request was refused, which the client has been told then. */
+    private fun readRequest(input: DataInputStream, output: OutputStream): Target? {
+        if (input.readUnsignedByte() != VERSION) return null
+        val command = input.readUnsignedByte()
+        input.readUnsignedByte() // Reserved.
+        val host = when (input.readUnsignedByte()) {
+            ADDRESS_IPV4 -> input.readAddress(4)
+            ADDRESS_DOMAIN -> ByteArray(input.readUnsignedByte()).also(input::readFully).decodeToString()
+            ADDRESS_IPV6 -> input.readAddress(16)
+            else -> {
+                output.reply(REPLY_ADDRESS_TYPE_NOT_SUPPORTED)
+                return null
+            }
+        }
+        val port = input.readUnsignedShort()
+        if (command != COMMAND_CONNECT) {
+            output.reply(REPLY_COMMAND_NOT_SUPPORTED)
+            return null
+        }
+        if (host.isEmpty()) {
+            output.reply(REPLY_GENERAL_FAILURE)
+            return null
+        }
+        return Target(host, port)
+    }
+
+    /** Copies until [from] ends, then passes the end on with [finish]. A failure ends both directions. */
+    private fun pump(client: Client, from: InputStream, to: OutputStream, finish: () -> Unit) {
+        try {
+            val buffer = ByteArray(BUFFER_BYTES)
+            while (true) {
+                val count = from.read(buffer)
+                if (count < 0) break
+                to.write(buffer, 0, count)
+                to.flush()
+            }
+            finish()
+        } catch (_: Exception) {
+            client.close()
+        }
+    }
+
+    private class Target(val host: String, val port: Int)
+
+    private class Client(val socket: Socket) : Closeable {
+        private var stream: DirectTcpStream? = null
+        private var isClosed = false
+
+        /** Ties [opened] to this client. False, with [opened] closed, if the client is closed already. */
+        fun attach(opened: DirectTcpStream): Boolean {
+            synchronized(this) {
+                if (!isClosed) {
+                    stream = opened
+                    return true
+                }
+            }
+            opened.close()
+            return false
+        }
+
+        override fun close() {
+            val opened = synchronized(this) {
+                isClosed = true
+                stream.also { stream = null }
+            }
+            runCatching { socket.close() }
+            runCatching { opened?.close() }
+        }
+    }
+
+    private companion object {
+        const val BACKLOG = 50
+        const val MAX_CLIENTS = 128
+        const val BUFFER_BYTES = 8 * 1024
+        const val HANDSHAKE_TIMEOUT_MS = 15_000
+        const val ACCEPT_RETRY_MS = 200L
+
+        const val VERSION = 5
+        const val NO_AUTHENTICATION: Byte = 0
+        const val NO_ACCEPTABLE_METHOD: Byte = -1 // 0xFF
+        const val COMMAND_CONNECT = 1
+        const val ADDRESS_IPV4 = 1
+        const val ADDRESS_DOMAIN = 3
+        const val ADDRESS_IPV6 = 4
+
+        const val REPLY_SUCCEEDED = 0
+        const val REPLY_GENERAL_FAILURE = 1
+        const val REPLY_HOST_UNREACHABLE = 4
+        const val REPLY_CONNECTION_REFUSED = 5
+        const val REPLY_COMMAND_NOT_SUPPORTED = 7
+        const val REPLY_ADDRESS_TYPE_NOT_SUPPORTED = 8
+
+        fun replyFor(error: Exception): Int = when (error) {
+            is NoRouteToHostException, is UnknownHostException, is SocketTimeoutException -> REPLY_HOST_UNREACHABLE
+            is IOException -> REPLY_CONNECTION_REFUSED
+            else -> REPLY_GENERAL_FAILURE
+        }
+
+        /** With 0.0.0.0:0 as the bound address: the one at the far end isn't known. */
+        fun OutputStream.reply(code: Int) {
+            write(byteArrayOf(VERSION.toByte(), code.toByte(), 0, ADDRESS_IPV4.toByte(), 0, 0, 0, 0, 0, 0))
+            flush()
+        }
+
+        fun DataInputStream.readAddress(length: Int): String =
+            InetAddress.getByAddress(ByteArray(length).also(::readFully)).hostAddress.orEmpty()
+    }
+}

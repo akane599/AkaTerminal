@@ -1,0 +1,782 @@
+package com.ivarna.akassh.core.mosh
+
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.termux.terminal.TerminalTransport
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.security.SecureRandom
+import kotlin.math.abs
+import kotlin.math.ceil
+
+/** How much a Mosh session may transmit. */
+enum class MoshPowerState {
+    /** The user is looking: answers at once, and a heartbeat every 3 seconds. */
+    FOREGROUND,
+
+    /**
+     * No timers and no packets, so the radio stays asleep. Nothing is acknowledged either: after 40
+     * seconds without a word from us, mosh-server falls silent too. What arrives until then is still shown.
+     */
+    BACKGROUND_ECO,
+
+    /** Like [BACKGROUND_ECO], but with one packet a minute to keep NAT mappings open. */
+    BACKGROUND_NAT_60S,
+
+    /** Everything runs as in the foreground. */
+    BACKGROUND_ALWAYS,
+}
+
+enum class MoshConnectionState {
+    /** Nothing was heard from the server yet. */
+    CONNECTING,
+    CONNECTED,
+
+    /** Back from the background or on a new network, and waiting for the server's first answer. */
+    SYNCING,
+
+    /** Final. */
+    DISCONNECTED,
+}
+
+/**
+ * @property lastHeardElapsedMs how long the server has been silent while it was expected to answer:
+ *   time spent in a quiet background state doesn't count. Updated once a second from
+ *   [SILENCE_NOTICE_MS] on, and 0 before that.
+ * @property errorReason why the session ended, or the last failure to send while it goes on.
+ */
+data class MoshStatus(
+    val state: MoshConnectionState = MoshConnectionState.CONNECTING,
+    val lastHeardElapsedMs: Long = 0,
+    val rttMs: Int? = null,
+    val errorReason: String? = null,
+) {
+    /** Whether the user should be told: the server is silent, or the session is over. */
+    val needsAttention: Boolean
+        get() = state == MoshConnectionState.DISCONNECTED || lastHeardElapsedMs >= SILENCE_NOTICE_MS
+
+    companion object {
+        const val SILENCE_NOTICE_MS = 5_000L
+    }
+}
+
+internal data class MoshTimings(
+    val heartbeatMs: Long = 3_000,
+    val natKeepAliveMs: Long = 60_000,
+    val connectTimeoutMs: Long = 15_000,
+    /** How long the server may keep sending diffs from a state we no longer have. */
+    val staleBaseMs: Long = 2_000,
+)
+
+/**
+ * A Mosh client: runs Mosh's State Synchronization Protocol over UDP as the backend of a terminal session.
+ *
+ * Both sides number the states of what they send and transmit diffs between them. Our state is the list
+ * of all keystrokes and resizes. A packet always carries everything after the last state the server
+ * acknowledged, so a lost one needs no special care.
+ *
+ * The server's state is its screen, and its diffs are escape sequences, which go straight to the
+ * terminal. The terminal can't go back to an older screen as the original client can, so a diff is only
+ * used if it starts from the screen that is shown, or repaints everything (see [isApplicable]).
+ *
+ * The transport can't be restarted: reconnecting takes a new one.
+ */
+class MoshSspTransport internal constructor(
+    private val resolveServer: suspend () -> MoshBootstrapResult,
+    startupCommand: String,
+    initialPowerState: MoshPowerState,
+    private val timings: MoshTimings,
+) : TerminalTransport {
+
+    /** Starts mosh-server on [profile]'s host over SSH, then connects to it. */
+    constructor(
+        connector: SshConnector,
+        profile: HostProfile,
+        lookup: HostLookup,
+        interaction: SshInteraction,
+        options: SshConnectOptions = SshConnectOptions(),
+        initialPowerState: MoshPowerState = MoshPowerState.FOREGROUND,
+    ) : this(
+        resolveServer = { MoshBootstrapper.bootstrap(connector, profile, lookup, interaction, options) },
+        startupCommand = profile.startupCommand,
+        initialPowerState = initialPowerState,
+        timings = MoshTimings(),
+    )
+
+    /** Connects to a mosh-server that already runs. */
+    constructor(
+        serverIp: String,
+        udpPort: Int,
+        keyBase64: String,
+        initialPowerState: MoshPowerState = MoshPowerState.FOREGROUND,
+    ) : this(
+        resolveServer = { MoshBootstrapResult(serverIp, udpPort, keyBase64) },
+        startupCommand = "",
+        initialPowerState = initialPowerState,
+        timings = MoshTimings(),
+    )
+
+    /** A state of ours: the first [end] actions, counted from the start of the session. */
+    private class SentState(val num: Long, val end: Long)
+
+    private class End(val code: Int, val reason: String)
+
+    private class Server(val address: InetSocketAddress, val crypto: MoshCrypto)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val resolved = CompletableDeferred<MoshBootstrapResult>()
+
+    private val status = MutableStateFlow(MoshStatus())
+    val statusFlow: StateFlow<MoshStatus> = status.asStateFlow()
+
+    /** Guards everything down to the next blank-line comment. Never held during I/O or callbacks. */
+    private val lock = Any()
+    private var isStarted = false
+    private var isClosing = false
+    private var bootstrap: Job? = null
+    private var power = initialPowerState
+    private var size = UserAction.Resize(80, 24)
+
+    /** What the server hasn't acknowledged: the actions from `sentStates.first().end` on. */
+    private val actions = ArrayDeque<UserAction>()
+
+    /** The state the server acknowledged, then the ones sent since. Never empty. */
+    private val sentStates = ArrayDeque(listOf(SentState(0, 0)))
+    private var lastSentAt = 0L
+    private var isSyncRequested = false
+    private var backgroundRetries = 0
+
+    private var remoteNum = 0L
+    private var ackAt: Long? = null
+    private var unacknowledgedDiffs = 0
+    private var staleBaseSince: Long? = null
+    private var isRepaintRequested = false
+    private var isGoodbyeAcknowledged = false
+    private var end: End? = null
+
+    private var hasHeard = false
+    private var lastHeardAt = 0L
+
+    /** Since when the server is expected to answer: at least [lastHeardAt], or the return to the foreground. */
+    private var expectingSince = 0L
+    private var statusPublishedAt = 0L
+    private var expectedSeq = 0L
+    private var peerTimestamp = MoshPacket.NO_TIMESTAMP
+    private var peerTimestampAt = 0L
+    private var smoothedRtt: Double? = null
+    private var rttVariation = 0.0
+    private var isRebindNeeded = false
+
+    // Only used by the sender coroutine; [socket] is read by the receivers.
+    private val fragmenter = Fragmenter()
+    private val random = SecureRandom()
+    private var nextSeq = 0L
+    private var boundAt = 0L
+    @Volatile private var socket: DatagramSocket? = null
+
+    /** Held while a datagram is processed, output included. Never taken while holding [lock]. */
+    private val receiveLock = Any()
+    private val assembly = FragmentAssembly()
+    private var isEndReported = false
+
+    init {
+        if (startupCommand.isNotBlank()) enqueueKeys("$startupCommand\n".encodeToByteArray())
+    }
+
+    override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
+        synchronized(lock) {
+            if (isStarted) return
+            isStarted = true
+            size = UserAction.Resize(columns, rows)
+            // Ahead of early input, so that nothing runs at the wrong size.
+            actions.addFirst(size)
+        }
+        scope.launch { run(listener) }
+    }
+
+    override fun write(data: ByteArray, offset: Int, length: Int) {
+        synchronized(lock) {
+            if (isClosing || end != null) throw IOException("The connection is closed")
+            enqueueKeys(data.copyOfRange(offset, offset + length))
+        }
+        wake.trySend(Unit)
+    }
+
+    override fun resize(columns: Int, rows: Int) {
+        synchronized(lock) {
+            val wanted = UserAction.Resize(columns, rows)
+            if (!isStarted || wanted == size) return
+            size = wanted
+            actions.addLast(wanted)
+        }
+        wake.trySend(Unit)
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            if (isClosing) return
+            isClosing = true
+            bootstrap?.cancel()
+        }
+        resolved.cancel()
+        wake.trySend(Unit)
+    }
+
+    /** Returning to [MoshPowerState.FOREGROUND] synchronizes at once. Any thread. */
+    fun setPowerState(state: MoshPowerState) {
+        synchronized(lock) {
+            val previous = power
+            if (state == previous) return
+            power = state
+            backgroundRetries = 0
+            if (state.isQuiet) {
+                isSyncRequested = false
+                // A last word while the radio is still on: without it the server would repeat itself for 10 s.
+                if (!previous.isQuiet && ackAt != null) ackAt = now()
+            } else if (previous.isQuiet || state == MoshPowerState.FOREGROUND) {
+                requestSync()
+            }
+        }
+        wake.trySend(Unit)
+    }
+
+    /**
+     * Call when the default network changes. The session moves to a fresh local port, which is all it
+     * takes for the server to follow: at once, or with the next packet if the power state is a quiet one.
+     */
+    fun onNetworkChanged() {
+        synchronized(lock) {
+            isRebindNeeded = true
+            if (!power.isQuiet) requestSync()
+        }
+        wake.trySend(Unit)
+    }
+
+    /** Asks the server for its latest screen now. Does nothing in a quiet power state. */
+    fun syncNow() {
+        synchronized(lock) {
+            if (power.isQuiet) return
+            requestSync()
+        }
+        wake.trySend(Unit)
+    }
+
+    private val MoshPowerState.isQuiet: Boolean
+        get() = this == MoshPowerState.BACKGROUND_ECO || this == MoshPowerState.BACKGROUND_NAT_60S
+
+    // region Holding [lock]
+
+    private fun requestSync() {
+        if (!isStarted) return
+        val now = now()
+        isSyncRequested = true
+        // A mapping that was silent for this long may be gone from the NATs on the way.
+        if (now - lastHeardAt > PORT_HOP_MS) isRebindNeeded = true
+        expectingSince = now
+        staleBaseSince = null
+        // The server acknowledges only actions quickly, and setting the size again changes nothing.
+        if (actions.isEmpty()) actions.addLast(size)
+        if (hasHeard && end == null) publishStatus(now, MoshConnectionState.SYNCING)
+    }
+
+    private fun enqueueKeys(keys: ByteArray) {
+        var from = 0
+        while (from < keys.size) {
+            val to = minOf(from + MAX_KEYSTROKE_BYTES, keys.size)
+            val chunk = keys.copyOfRange(from, to)
+            val previous = actions.lastOrNull()
+            val isUnsent = ackedEnd() + actions.size > sentStates.last().end
+            if (isUnsent && previous is UserAction.Keystroke && previous.keys.size + chunk.size <= MAX_KEYSTROKE_BYTES) {
+                actions[actions.lastIndex] = UserAction.Keystroke(previous.keys + chunk)
+            } else {
+                actions.addLast(UserAction.Keystroke(chunk))
+            }
+            from = to
+        }
+    }
+
+    private fun ackedEnd(): Long = sentStates.first().end
+
+    /**
+     * How far the next state may go. A diff has to arrive whole, so a large paste goes out in
+     * portions, each after the previous one is acknowledged.
+     */
+    private fun windowEnd(): Long {
+        var bytes = 0
+        var count = 0
+        for (action in actions) {
+            bytes += (action as? UserAction.Keystroke)?.keys?.size ?: RESIZE_BYTES
+            if (bytes > MAX_DIFF_BYTES && count > 0) break
+            count++
+        }
+        return maxOf(ackedEnd() + count, sentStates.last().end)
+    }
+
+    /** When to send next; null if nothing is due until something happens. */
+    private fun nextSendAt(now: Long): Long? {
+        if (isSyncRequested) return now
+        val sentEnd = sentStates.last().end
+        val candidates = mutableListOf<Long>()
+        ackAt?.let { candidates += it }
+        if (windowEnd() > sentEnd) {
+            candidates += lastSentAt + sendInterval()
+        } else if (sentEnd > ackedEnd()) {
+            val retryAt = lastSentAt + retryTimeout() + ACK_DELAY_MS
+            val mayRetry = if (power.isQuiet) {
+                backgroundRetries < MAX_BACKGROUND_RETRIES
+            } else {
+                retryAt - expectingSince < ACTIVE_RETRY_MS
+            }
+            if (mayRetry) candidates += retryAt
+        }
+        when (power) {
+            MoshPowerState.FOREGROUND, MoshPowerState.BACKGROUND_ALWAYS -> candidates += lastSentAt + timings.heartbeatMs
+            MoshPowerState.BACKGROUND_NAT_60S -> candidates += lastSentAt + timings.natKeepAliveMs
+            MoshPowerState.BACKGROUND_ECO -> Unit
+        }
+        return candidates.minOrNull()
+    }
+
+    /** When the status needs an update, or the connection attempt is to be given up. */
+    private fun nextHousekeepingAt(): Long? {
+        if (power.isQuiet) return null
+        if (!hasHeard) return expectingSince + timings.connectTimeoutMs
+        if (power != MoshPowerState.FOREGROUND) return null
+        return maxOf(expectingSince + MoshStatus.SILENCE_NOTICE_MS, statusPublishedAt + STATUS_INTERVAL_MS)
+    }
+
+    private fun sendInterval(): Long =
+        ceil((smoothedRtt ?: INITIAL_RTT_MS) / 2).toLong().coerceIn(MIN_SEND_INTERVAL_MS, MAX_SEND_INTERVAL_MS)
+
+    private fun retryTimeout(): Long {
+        val rtt = smoothedRtt ?: return MAX_RETRY_TIMEOUT_MS
+        return ceil(rtt + 4 * rttVariation).toLong().coerceIn(MIN_RETRY_TIMEOUT_MS, MAX_RETRY_TIMEOUT_MS)
+    }
+
+    /** Moves on to a new state, even if it only repeats actions: the server answers new states only. */
+    private fun nextInstruction(now: Long): TransportInstruction {
+        val end = windowEnd()
+        val previous = sentStates.last()
+        if (end > previous.end) backgroundRetries = 0 else backgroundRetries++
+        val state = SentState(previous.num + 1, end)
+        sentStates.addLast(state)
+        // Not the oldest, which diffs start from, nor a recent one, whose acknowledgement may be on its way.
+        if (sentStates.size > MAX_SENT_STATES) sentStates.removeAt(sentStates.size / 2)
+        isSyncRequested = false
+        return instruction(now, state.num, end)
+    }
+
+    private fun instruction(now: Long, newNum: Long, end: Long): TransportInstruction {
+        lastSentAt = now
+        ackAt = null
+        unacknowledgedDiffs = 0
+        val acked = sentStates.first()
+        val pending = actions.take((end - acked.end).toInt())
+        return TransportInstruction(
+            oldNum = acked.num,
+            newNum = newNum,
+            ackNum = remoteNum,
+            throwawayNum = acked.num,
+            diff = if (pending.isEmpty()) null else MoshProtobuf.encodeUserMessage(pending),
+            // Hides the length of what was typed, which encryption doesn't.
+            chaff = ByteArray(random.nextInt(MAX_CHAFF_BYTES + 1)).also(random::nextBytes),
+        )
+    }
+
+    private fun onHeard(packet: MoshPacket, now: Long) {
+        // An old or replayed packet says nothing about the connection as it is now.
+        if (packet.seq < expectedSeq) return
+        expectedSeq = packet.seq + 1
+        if (packet.timestamp != MoshPacket.NO_TIMESTAMP) {
+            peerTimestamp = packet.timestamp
+            peerTimestampAt = now
+        }
+        if (packet.timestampReply != MoshPacket.NO_TIMESTAMP) {
+            val rtt = ((timestamp16(now) - packet.timestampReply) and 0xFFFF).toDouble()
+            if (rtt < MAX_PLAUSIBLE_RTT_MS) addRtt(rtt)
+        }
+        hasHeard = true
+        lastHeardAt = now
+        expectingSince = now
+        if (end == null) publishStatus(now, MoshConnectionState.CONNECTED)
+    }
+
+    private fun addRtt(rtt: Double) {
+        val smoothed = smoothedRtt
+        if (smoothed == null) {
+            smoothedRtt = rtt
+            rttVariation = rtt / 2
+        } else {
+            rttVariation = 0.75 * rttVariation + 0.25 * abs(smoothed - rtt)
+            smoothedRtt = 0.875 * smoothed + 0.125 * rtt
+        }
+    }
+
+    private fun onAcknowledged(num: Long) {
+        if (num == FINAL_STATE) {
+            if (isClosing) isGoodbyeAcknowledged = true
+            return
+        }
+        val index = sentStates.indexOfFirst { it.num == num }
+        if (index <= 0) return
+        repeat((sentStates[index].end - ackedEnd()).toInt()) { actions.removeFirst() }
+        repeat(index) { sentStates.removeFirst() }
+        backgroundRetries = 0
+    }
+
+    private fun scheduleAck(now: Long) {
+        if (power.isQuiet) return
+        // The server remembers 32 states, so don't let it get that far ahead.
+        val at = if (unacknowledgedDiffs >= MAX_UNACKNOWLEDGED_DIFFS) now else now + ACK_DELAY_MS
+        ackAt = minOf(ackAt ?: at, at)
+    }
+
+    /**
+     * [remoteNum] is newer than the state the server's diff starts from. Normally our next
+     * acknowledgement fixes that. But if the server has already forgotten the state that is shown, it
+     * can't: then only a repaint helps, which a change of size brings about. [onRepainted] undoes it.
+     */
+    private fun onStaleBase(now: Long) {
+        scheduleAck(now)
+        if (power.isQuiet || isRepaintRequested) return
+        val since = staleBaseSince ?: now.also { staleBaseSince = it }
+        if (now - since < maxOf(timings.staleBaseMs, 2 * retryTimeout())) return
+        isRepaintRequested = true
+        // Narrower rather than wider: that fits the terminal.
+        actions.addLast(size.copy(width = if (size.width > 1) size.width - 1 else 2))
+    }
+
+    private fun onRepainted() {
+        if (!isRepaintRequested) return
+        isRepaintRequested = false
+        actions.addLast(size)
+    }
+
+    private fun publishStatus(now: Long, state: MoshConnectionState, error: String? = null) {
+        statusPublishedAt = now
+        val silence = now - expectingSince
+        status.value = MoshStatus(
+            state = state,
+            lastHeardElapsedMs = if (silence >= MoshStatus.SILENCE_NOTICE_MS) silence else 0,
+            rttMs = smoothedRtt?.toInt(),
+            errorReason = error,
+        )
+    }
+
+    // endregion
+
+    /** The whole life of the session. */
+    private suspend fun run(listener: TerminalTransport.Listener) {
+        var server: Server? = null
+        val result = try {
+            server = connect(listener)
+            exchange(server, listener)
+        } catch (e: Exception) {
+            End(CONNECTION_ERROR, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+        }
+        val (isClosedByUser, ended) = synchronized(lock) {
+            val ended = if (isClosing) End(0, "Closed") else result
+            end = ended
+            isClosing to ended
+        }
+        // On its own, as it waits for output in progress, which the goodbye shouldn't.
+        scope.launch { reportEnd(ended, listener) }
+        try {
+            if (isClosedByUser && server != null) sayGoodbye(server, listener)
+        } finally {
+            socket?.close()
+        }
+    }
+
+    private suspend fun connect(listener: TerminalTransport.Listener): Server {
+        synchronized(lock) {
+            if (isClosing) throw IOException("The connection is closed")
+            bootstrap = scope.launch {
+                try {
+                    resolved.complete(resolveServer())
+                } catch (e: Exception) {
+                    resolved.completeExceptionally(e)
+                }
+            }
+        }
+        val target = resolved.await()
+        val server = Server(
+            InetSocketAddress(InetAddress.getByName(target.serverIp), target.udpPort),
+            MoshCrypto(MoshCrypto.parseBase64Key(target.keyBase64)),
+        )
+        // mosh-server expects application cursor keys, and translates them for programs that don't.
+        output(APPLICATION_CURSOR_KEYS, listener)
+        synchronized(lock) {
+            val now = now()
+            lastHeardAt = now
+            expectingSince = now
+            lastSentAt = now - MAX_SEND_INTERVAL_MS
+        }
+        return server
+    }
+
+    /** Sends whatever is due until the session ends. */
+    private suspend fun exchange(server: Server, listener: TerminalTransport.Listener): End {
+        while (true) {
+            var instruction: TransportInstruction? = null
+            var waitMs: Long? = null
+            synchronized(lock) {
+                val now = now()
+                if (isClosing) return End(0, "Closed")
+                end?.let { ended ->
+                    // The server waits for the acknowledgement of its last state before it exits.
+                    if (remoteNum != FINAL_STATE) return ended
+                    instruction = nextInstruction(now)
+                    return@synchronized
+                }
+                val housekeepingAt = nextHousekeepingAt()
+                if (housekeepingAt != null && housekeepingAt <= now) {
+                    if (!hasHeard) return End(CONNECTION_ERROR, describeNoAnswer(server))
+                    publishStatus(now, status.value.state, status.value.errorReason)
+                }
+                val sendAt = nextSendAt(now)
+                if (sendAt != null && sendAt <= now) {
+                    instruction = nextInstruction(now)
+                } else {
+                    waitMs = listOfNotNull(sendAt, nextHousekeepingAt()).minOrNull()?.let { maxOf(it - now, 1) }
+                }
+            }
+            val next = instruction
+            val timeout = waitMs
+            when {
+                next != null -> {
+                    transmit(server, next, listener)
+                    synchronized(lock) { if (next.ackNum == FINAL_STATE) end?.let { return it } }
+                }
+                timeout == null -> wake.receive()
+                else -> withTimeoutOrNull(timeout) { wake.receive() }
+            }
+        }
+    }
+
+    /** Tells the server to end the session: without it, it would wait for us forever. */
+    private suspend fun sayGoodbye(server: Server, listener: TerminalTransport.Listener) {
+        repeat(GOODBYE_TRIES) {
+            var retryMs = 0L
+            val goodbye = synchronized(lock) {
+                if (isGoodbyeAcknowledged || remoteNum == FINAL_STATE && it > 0) return
+                retryMs = retryTimeout() + ACK_DELAY_MS
+                instruction(now(), FINAL_STATE, windowEnd())
+            }
+            transmit(server, goodbye, listener)
+            withTimeoutOrNull(retryMs) {
+                while (synchronized(lock) { !isGoodbyeAcknowledged && remoteNum != FINAL_STATE }) wake.receive()
+            }
+        }
+    }
+
+    private fun transmit(server: Server, instruction: TransportInstruction, listener: TerminalTransport.Listener) {
+        try {
+            val target = currentSocket(server, listener)
+            for (fragment in fragmenter.fragment(instruction)) {
+                val datagram = server.crypto.encrypt(packet(fragment.encode()))
+                target.send(DatagramPacket(datagram, datagram.size, server.address))
+            }
+        } catch (e: IOException) {
+            // No network, most likely. The timers go on, and the next packet carries the same actions.
+            synchronized(lock) {
+                isRebindNeeded = true
+                if (end == null) publishStatus(now(), status.value.state, e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun packet(payload: ByteArray): MoshPacket = synchronized(lock) {
+        val now = now()
+        val heldMs = now - peerTimestampAt
+        val reply = if (peerTimestamp != MoshPacket.NO_TIMESTAMP && heldMs < MAX_TIMESTAMP_AGE_MS) {
+            (peerTimestamp + heldMs.toInt()) and 0xFFFF
+        } else {
+            MoshPacket.NO_TIMESTAMP
+        }
+        peerTimestamp = MoshPacket.NO_TIMESTAMP
+        MoshPacket(nextSeq++, Direction.TO_SERVER, timestamp16(now), reply, payload)
+    }
+
+    /** The socket to send from: a new one, on another port, if the old one may no longer work. */
+    private fun currentSocket(server: Server, listener: TerminalTransport.Listener): DatagramSocket {
+        val current = socket
+        synchronized(lock) {
+            val now = now()
+            val isSilent = !power.isQuiet && now - expectingSince > PORT_HOP_MS && now - boundAt > PORT_HOP_MS
+            if (current != null && !isRebindNeeded && !isSilent) return current
+            isRebindNeeded = false
+            boundAt = now
+        }
+        // Not connected to the server's address: that would turn stray ICMP errors into exceptions.
+        val fresh = DatagramSocket()
+        socket = fresh
+        current?.close()
+        scope.launch { receive(fresh, server, listener) }
+        return fresh
+    }
+
+    private fun receive(from: DatagramSocket, server: Server, listener: TerminalTransport.Listener) {
+        val datagram = DatagramPacket(ByteArray(RECEIVE_BUFFER_BYTES), RECEIVE_BUFFER_BYTES)
+        while (true) {
+            try {
+                datagram.length = RECEIVE_BUFFER_BYTES
+                from.receive(datagram)
+            } catch (_: IOException) {
+                // Closed, or broken: then the next packet to send opens another one.
+                synchronized(lock) { if (socket === from) isRebindNeeded = true }
+                return
+            }
+            synchronized(receiveLock) { onDatagram(datagram, server, listener) }
+        }
+    }
+
+    /** Holding [receiveLock]. */
+    private fun onDatagram(datagram: DatagramPacket, server: Server, listener: TerminalTransport.Listener) {
+        val packet = try {
+            server.crypto.decrypt(datagram.data, datagram.length)
+        } catch (_: MoshCryptoException) {
+            return
+        }
+        // Our own packet, sent back to us.
+        if (packet.direction != Direction.TO_CLIENT) return
+        synchronized(lock) { onHeard(packet, now()) }
+        assembly.add(packet.payload)?.let { onInstruction(it, listener) }
+        wake.trySend(Unit)
+    }
+
+    private fun onInstruction(instruction: TransportInstruction, listener: TerminalTransport.Listener) {
+        if (instruction.protocolVersion != TransportInstruction.MOSH_PROTOCOL_VERSION) {
+            synchronized(lock) {
+                end = end ?: End(CONNECTION_ERROR, "The server speaks another version of the Mosh protocol")
+            }
+            return
+        }
+        val diff = instruction.diff ?: EMPTY
+        val screen = try {
+            MoshProtobuf.decodeHostMessage(diff)
+        } catch (_: MoshProtocolException) {
+            return
+        }
+        val isFinal = instruction.newNum == FINAL_STATE
+        val isApplicable = synchronized(lock) {
+            val now = now()
+            onAcknowledged(instruction.ackNum)
+            if (java.lang.Long.compareUnsigned(instruction.newNum, remoteNum) <= 0) {
+                // The server repeats itself: it doesn't know that we have this.
+                if (diff.isNotEmpty() && remoteNum != FINAL_STATE) scheduleAck(now)
+                return
+            }
+            isApplicable(instruction, screen).also {
+                if (!it && !isFinal) {
+                    // A base newer than ours means that a packet was lost. The server notices by itself.
+                    if (java.lang.Long.compareUnsigned(instruction.oldNum, remoteNum) < 0) onStaleBase(now)
+                    return
+                }
+            }
+        }
+
+        if (isApplicable) {
+            if (instruction.oldNum == 0L && diff.isNotEmpty()) output(BLANK_SCREEN, listener)
+            for (action in screen) if (action is HostAction.HostBytes) output(action.bytes, listener)
+        }
+
+        synchronized(lock) {
+            remoteNum = instruction.newNum
+            staleBaseSince = null
+            if (isFinal) {
+                end = end ?: End(0, "The remote session ended")
+                return
+            }
+            if (diff.isNotEmpty()) {
+                unacknowledgedDiffs++
+                scheduleAck(now())
+            }
+            if (screen.any { it is HostAction.Resize }) onRepainted()
+        }
+    }
+
+    /**
+     * Whether the diff leads from the shown screen to its new state. It does if it starts there, and
+     * also if it starts from the blank screen of state 0, which can be restored, or changes the size,
+     * for which the server clears the screen and draws all of it.
+     */
+    private fun isApplicable(instruction: TransportInstruction, screen: List<HostAction>): Boolean =
+        instruction.oldNum == remoteNum || instruction.oldNum == 0L || screen.any { it is HostAction.Resize }
+
+    /** Blocks while the terminal is behind, and with it the receiving: what gets lost is sent again. */
+    private fun output(bytes: ByteArray, listener: TerminalTransport.Listener) = synchronized(receiveLock) {
+        if (!isEndReported && bytes.isNotEmpty()) listener.onOutput(bytes, 0, bytes.size)
+    }
+
+    private fun reportEnd(ended: End, listener: TerminalTransport.Listener) {
+        synchronized(receiveLock) { isEndReported = true }
+        synchronized(lock) { publishStatus(now(), MoshConnectionState.DISCONNECTED, ended.reason) }
+        listener.onClosed(ended.code, ended.reason)
+    }
+
+    private fun describeNoAnswer(server: Server) =
+        "No answer from mosh-server on UDP port ${server.address.port}. Check that the host's firewall allows it."
+
+    private companion object {
+        /** The state number that ends a session; the largest one, as they are unsigned. */
+        const val FINAL_STATE = -1L
+        const val CONNECTION_ERROR = -1
+
+        // Mosh's own timing.
+        const val MIN_SEND_INTERVAL_MS = 20L
+        const val MAX_SEND_INTERVAL_MS = 250L
+        const val ACK_DELAY_MS = 100L
+        const val MIN_RETRY_TIMEOUT_MS = 50L
+        const val MAX_RETRY_TIMEOUT_MS = 1_000L
+        const val ACTIVE_RETRY_MS = 10_000L
+        const val PORT_HOP_MS = 10_000L
+        const val MAX_TIMESTAMP_AGE_MS = 1_000L
+        const val MAX_PLAUSIBLE_RTT_MS = 5_000
+        const val INITIAL_RTT_MS = 1_000.0
+        const val MAX_SENT_STATES = 32
+        const val MAX_CHAFF_BYTES = 16
+        const val RECEIVE_BUFFER_BYTES = 2048
+
+        const val MAX_UNACKNOWLEDGED_DIFFS = 8
+        const val MAX_BACKGROUND_RETRIES = 3
+        const val GOODBYE_TRIES = 5
+        const val STATUS_INTERVAL_MS = 1_000L
+        const val MAX_KEYSTROKE_BYTES = 1024
+        const val MAX_DIFF_BYTES = 16 * 1024
+        const val RESIZE_BYTES = 8
+
+        val EMPTY = ByteArray(0)
+        val APPLICATION_CURSOR_KEYS = "\u001b[?1h".encodeToByteArray()
+
+        /** A blank screen in the modes that state 0 stands for. */
+        val BLANK_SCREEN = (
+            "\u001b[?5l\u001b[?25h\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1004l" +
+                "\u001b[?1005l\u001b[?1006l\u001b[?1007l\u001b[?1015l\u001b[?2004l" +
+                "\u001b[r\u001b[0m\u001b[H\u001b[2J"
+            ).encodeToByteArray()
+
+        /** Doesn't advance while the device sleeps, which suits: nobody waits for an answer then. */
+        fun now(): Long = System.nanoTime() / 1_000_000
+
+        fun timestamp16(now: Long): Int = (now and 0xFFFF).toInt().let { if (it == MoshPacket.NO_TIMESTAMP) 0 else it }
+    }
+}

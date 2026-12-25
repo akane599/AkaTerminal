@@ -1,0 +1,473 @@
+package com.ivarna.akassh.core.sftp
+
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.FakeLease
+import com.ivarna.akassh.core.ssh.FakeLookup
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SftpRepositoryTest {
+
+    private val lease = FakeLease(host("web"))
+    private val remote = FakeSftp()
+
+    // Opening and closing
+
+    @Test
+    fun `closing the session closes the channel and releases the connection once`() = runTest {
+        val session = open()
+        assertTrue(session.isConnected)
+
+        session.close()
+        session.close()
+
+        assertEquals(1, remote.closeCount)
+        assertEquals(1, lease.closeCount)
+        assertFalse(session.isConnected)
+        assertFails { session.pwd() }
+    }
+
+    @Test
+    fun `a channel that doesn't open releases the connection`() = runTest {
+        val repository = SftpRepository(FakeConnector(lease), UnconfinedTestDispatcher(testScheduler)) { _, _ ->
+            throw IOException("SFTP is disabled")
+        }
+
+        assertFails { repository.open(host("web"), FakeLookup(), FakeInteraction()) }
+
+        assertEquals(1, lease.closeCount)
+    }
+
+    // Listing
+
+    @Test
+    fun `directories come first, then files by name, hidden ones left out`() = runTest {
+        remote.dir("/home/akane/zoo")
+        remote.dir("/home/akane/Apps")
+        remote.file("/home/akane/b.txt")
+        remote.file("/home/akane/A.txt")
+        remote.file("/home/akane/.bashrc")
+
+        val entries = open().list("/home/akane/")
+
+        assertEquals(listOf("Apps", "zoo", "A.txt", "b.txt"), entries.map { it.name })
+        assertEquals("/home/akane/Apps", entries.first().path)
+    }
+
+    @Test
+    fun `hidden files are shown on request, but never the directory itself`() = runTest {
+        remote.dir("/home/akane/.ssh")
+        remote.file("/home/akane/.bashrc")
+        remote.file("/home/akane/a")
+
+        assertEquals(listOf(".ssh", ".bashrc", "a"), open().list(".", showHidden = true).map { it.name })
+    }
+
+    @Test
+    fun `size and date sort the largest and newest first`() = runTest {
+        remote.dir("/home/akane/old", modified = 1)
+        remote.dir("/home/akane/recent", modified = 9)
+        remote.file("/home/akane/small", size = 1, modified = 3)
+        remote.file("/home/akane/large", size = 100, modified = 2)
+        remote.file("/home/akane/also small", size = 1, modified = 4)
+        val session = open()
+
+        assertEquals(
+            listOf("old", "recent", "large", "also small", "small"),
+            session.list(".", sortBy = SftpSort.SIZE).map { it.name },
+        )
+        assertEquals(
+            listOf("recent", "old", "also small", "small", "large"),
+            session.list(".", sortBy = SftpSort.MODIFIED).map { it.name },
+        )
+    }
+
+    @Test
+    fun `symlinks show what they point to`() = runTest {
+        remote.dir("/data")
+        remote.file("/data/big", size = 500)
+        remote.link("/home/akane/z-dir", "/data")
+        remote.link("/home/akane/file", "/data/big")
+        remote.link("/home/akane/broken", "/nowhere")
+        remote.file("/home/akane/a")
+
+        val entries = open().list("/home/akane")
+
+        assertEquals(listOf("z-dir", "a", "broken", "file"), entries.map { it.name })
+        val byName = entries.associateBy { it.name }
+        assertTrue(byName.getValue("z-dir").run { isDirectory && isSymlink })
+        assertTrue(byName.getValue("file").run { !isDirectory && isSymlink && sizeBytes == 500L })
+        assertTrue(byName.getValue("broken").run { !isDirectory && isSymlink })
+        assertFalse(byName.getValue("a").isSymlink)
+    }
+
+    @Test
+    fun `names that lead out of the directory are ignored`() = runTest {
+        remote.file("/home/akane/a")
+        remote.extraItems += "../../etc/passwd"
+
+        assertEquals(listOf("a"), open().list(".").map { it.name })
+    }
+
+    // Transfers
+
+    @Test
+    fun `a download arrives complete and reports its progress`() = runTest {
+        val content = content(200_000)
+        remote.file("/home/akane/my file", content)
+        val output = ByteArrayOutputStream()
+        val progress = mutableListOf<TransferProgress>()
+
+        open().download("my file", output) { progress += it }
+
+        assertArrayEquals(content, output.toByteArray())
+        assertEquals(listOf(0L, 65_536L, 131_072L, 196_608L, 200_000L), progress.map { it.bytesTransferred })
+        assertTrue(progress.all { it.totalBytes == 200_000L })
+        assertEquals(0, remote.openStreams)
+    }
+
+    @Test
+    fun `an upload arrives complete and reports its progress`() = runTest {
+        val content = content(100_000)
+        val progress = mutableListOf<TransferProgress>()
+
+        open().upload(ByteArrayInputStream(content), "/home/akane/new", content.size.toLong()) { progress += it }
+
+        assertArrayEquals(content, remote.files.getValue("/home/akane/new").content)
+        assertEquals(listOf(0L, 65_536L, 100_000L), progress.map { it.bytesTransferred })
+        assertEquals(0, remote.openStreams)
+    }
+
+    @Test
+    fun `a cancelled download stops after the current chunk`() = runTest {
+        remote.file("/home/akane/large", content(1_000_000))
+        val session = open()
+        val output = ByteArrayOutputStream()
+
+        val transfer = launch(UnconfinedTestDispatcher(testScheduler)) {
+            session.download("large", output) { if (it.bytesTransferred > 0) cancel() }
+        }
+        transfer.join()
+
+        assertTrue(transfer.isCancelled)
+        assertEquals(65_536, output.size())
+        assertEquals(0, remote.openStreams)
+        assertEquals("/home/akane", session.pwd())
+    }
+
+    @Test
+    fun `a cancelled upload stops after the current chunk`() = runTest {
+        val session = open()
+
+        val transfer = launch(UnconfinedTestDispatcher(testScheduler)) {
+            session.upload(ByteArrayInputStream(content(1_000_000)), "new") { if (it.bytesTransferred > 0) cancel() }
+        }
+        transfer.join()
+
+        assertTrue(transfer.isCancelled)
+        assertEquals(65_536, remote.files.getValue("/home/akane/new").content.size)
+        assertEquals(0, remote.openStreams)
+    }
+
+    @Test
+    fun `an upload the server rejects at the end has failed`() = runTest {
+        remote.closeError = IOException("Disk full")
+
+        assertFails { open().upload(ByteArrayInputStream(content(10)), "new") }
+    }
+
+    @Test
+    fun `a directory can't be downloaded`() = runTest {
+        assertFails { open().download("/home/akane", ByteArrayOutputStream()) }
+    }
+
+    // Changes
+
+    @Test
+    fun `mkdir and rename work relative to the home directory`() = runTest {
+        val session = open()
+
+        session.mkdir("a dir/")
+        session.rename("a dir", "/home/b")
+
+        assertTrue(remote.files.getValue("/home/b").isDirectory)
+        assertFalse("/home/akane/a dir" in remote.files)
+    }
+
+    @Test
+    fun `rename doesn't replace anything`() = runTest {
+        remote.file("/home/akane/a", content(1))
+        remote.file("/home/akane/b", content(2))
+
+        assertFails { open().rename("a", "b") }
+
+        assertEquals(2, remote.files.getValue("/home/akane/b").content.size)
+    }
+
+    @Test
+    fun `a recursive delete removes symlinks but not what they point to`() = runTest {
+        remote.dir("/data")
+        remote.file("/data/precious")
+        remote.dir("/home/akane/project")
+        remote.dir("/home/akane/project/src")
+        remote.file("/home/akane/project/src/main.kt")
+        remote.file("/home/akane/project/.hidden")
+        remote.link("/home/akane/project/data", "/data")
+        remote.link("/home/akane/project/broken", "/nowhere")
+
+        open().delete("/home/akane/project", recursive = true)
+
+        assertEquals(setOf("/", "/home", "/home/akane", "/data", "/data/precious"), remote.files.keys)
+    }
+
+    @Test
+    fun `deleting a symlink to a directory only removes the link`() = runTest {
+        remote.dir("/data")
+        remote.file("/data/precious")
+        remote.link("/home/akane/data", "/data")
+
+        // The slash would make the server follow it.
+        open().delete("/home/akane/data/", recursive = true)
+
+        assertFalse("/home/akane/data" in remote.files)
+        assertTrue("/data/precious" in remote.files)
+    }
+
+    @Test
+    fun `a directory that turns into a symlink during the delete is not followed`() = runTest {
+        remote.dir("/data")
+        remote.file("/data/precious")
+        remote.dir("/home/akane/project")
+        remote.dir("/home/akane/project/sub")
+        remote.onListed = { path ->
+            if (path == "/home/akane/project") {
+                remote.files.remove("/home/akane/project/sub")
+                remote.link("/home/akane/project/sub", "/data")
+            }
+        }
+
+        open().delete("project", recursive = true)
+
+        assertTrue("/data/precious" in remote.files)
+        assertFalse("/home/akane/project" in remote.files)
+    }
+
+    @Test
+    fun `only empty directories are deleted without recursion`() = runTest {
+        remote.dir("/home/akane/empty")
+        remote.dir("/home/akane/full")
+        remote.file("/home/akane/full/a")
+        val session = open()
+
+        session.delete("empty")
+        assertFails { session.delete("full") }
+
+        assertFalse("/home/akane/empty" in remote.files)
+        assertTrue("/home/akane/full/a" in remote.files)
+    }
+
+    @Test
+    fun `the home directory and those above it are not deleted`() = runTest {
+        remote.file("/home/akane/a")
+        val session = open()
+
+        for (path in listOf("", " ", ".", "/", "/home", "/home/akane/", "..", "x/..")) {
+            assertFails { session.delete(path, recursive = true) }
+        }
+
+        assertTrue("/home/akane/a" in remote.files)
+    }
+
+    // Preview
+
+    @Test
+    fun `a preview stops at half a megabyte`() = runTest {
+        remote.file("/home/akane/log", ByteArray(5_000_000) { 'x'.code.toByte() })
+
+        val text = open().readTextPreview("log")
+
+        assertEquals(512 * 1024, text.length)
+        assertTrue("read ${remote.bytesRead}", remote.bytesRead <= 512 * 1024)
+        assertEquals(0, remote.openStreams)
+    }
+
+    @Test
+    fun `a preview doesn't end in half a character`() = runTest {
+        remote.file("/home/akane/text", "aé日😀".encodeToByteArray()) // 1 + 2 + 3 + 4 bytes
+        val session = open()
+
+        val expected = listOf("", "a", "a", "aé", "aé", "aé", "aé日", "aé日", "aé日", "aé日", "aé日😀", "aé日😀")
+        assertEquals(expected, expected.indices.map { session.readTextPreview("text", maxBytes = it) })
+    }
+
+    private suspend fun TestScope.open(): SftpSession =
+        SftpRepository(FakeConnector(lease), UnconfinedTestDispatcher(testScheduler)) { _, _ -> remote }
+            .open(host("web"), FakeLookup(), FakeInteraction())
+
+    private suspend fun assertFails(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (_: IOException) {
+            return
+        }
+        fail("Expected an IOException")
+    }
+
+    private fun content(size: Int) = ByteArray(size) { (it * 31).toByte() }
+
+    private class FakeConnector(private val lease: SshSessionLease) : SshConnector {
+        override suspend fun acquire(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+        ): SshSessionLease = lease
+
+        override suspend fun execCommand(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            command: String,
+            timeoutMs: Long,
+            options: SshConnectOptions,
+        ): SshExecResult = error("Not used by SFTP")
+    }
+
+    private class Node(
+        val isDirectory: Boolean = false,
+        val linkTarget: String? = null,
+        var content: ByteArray = ByteArray(0),
+        val size: Long? = null,
+        val modified: Long = 0,
+    ) {
+        fun attributes() = SftpAttributes(
+            isDirectory = isDirectory,
+            isSymlink = linkTarget != null,
+            sizeBytes = size ?: content.size.toLong(),
+            modifiedEpochSec = modified,
+            permissionsString = "",
+        )
+    }
+
+    /** A file tree by absolute path. Like a server, it follows links except in [lstat], [rm] and [rename]. */
+    private class FakeSftp : SftpChannelApi {
+        val files = sortedMapOf(
+            "/" to Node(isDirectory = true),
+            "/home" to Node(isDirectory = true),
+            "/home/akane" to Node(isDirectory = true),
+        )
+        val extraItems = mutableListOf<String>()
+        var onListed: (String) -> Unit = {}
+        var closeError: IOException? = null
+        var closeCount = 0
+        var openStreams = 0
+        var bytesRead = 0L
+
+        fun dir(path: String, modified: Long = 0) {
+            files[path] = Node(isDirectory = true, modified = modified)
+        }
+
+        fun file(path: String, content: ByteArray = ByteArray(0), size: Long? = null, modified: Long = 0) {
+            files[path] = Node(content = content, size = size, modified = modified)
+        }
+
+        fun link(path: String, target: String) {
+            files[path] = Node(linkTarget = target)
+        }
+
+        override fun pwd() = "/home/akane"
+
+        override fun list(path: String): List<SftpItem> {
+            val dir = follow(path)
+            if (!node(dir).isDirectory) throw IOException("$path is not a directory")
+            val children = files.filterKeys { it != "/" && it.substringBeforeLast('/').ifEmpty { "/" } == dir }
+            val items = listOf(".", "..").map { SftpItem(it, Node(isDirectory = true).attributes()) } +
+                children.map { (child, node) -> SftpItem(child.substringAfterLast('/'), node.attributes()) } +
+                extraItems.map { SftpItem(it, Node().attributes()) }
+            onListed(path)
+            return items
+        }
+
+        override fun stat(path: String) = node(follow(path)).attributes()
+
+        override fun lstat(path: String) = node(path).attributes()
+
+        override fun openRead(path: String): InputStream {
+            val from = ByteArrayInputStream(node(follow(path)).content)
+            openStreams++
+            return object : InputStream() {
+                override fun read(): Int = error("Too slow")
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int =
+                    from.read(b, off, len).also { if (it > 0) bytesRead += it }
+
+                override fun close() {
+                    openStreams--
+                }
+            }
+        }
+
+        override fun openWrite(path: String): OutputStream {
+            val node = Node().also { files[path] = it }
+            openStreams++
+            return object : ByteArrayOutputStream() {
+                override fun close() {
+                    openStreams--
+                    closeError?.let { throw it }
+                    node.content = toByteArray()
+                }
+            }
+        }
+
+        override fun mkdir(path: String) = dir(path)
+
+        override fun rename(oldPath: String, newPath: String) {
+            files[newPath] = node(oldPath)
+            files.remove(oldPath)
+        }
+
+        override fun rm(path: String) {
+            if (node(path).isDirectory) throw IOException("$path is a directory")
+            files.remove(path)
+        }
+
+        override fun rmdir(path: String) {
+            if (!node(path).isDirectory) throw IOException("$path is not a directory")
+            if (files.keys.any { it.startsWith("$path/") }) throw IOException("$path is not empty")
+            files.remove(path)
+        }
+
+        override fun close() {
+            closeCount++
+        }
+
+        private fun node(path: String): Node = files[path] ?: throw FileNotFoundException(path)
+
+        private fun follow(path: String): String = files[path]?.linkTarget ?: path
+    }
+}
