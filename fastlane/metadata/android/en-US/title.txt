@@ -1,1 +1,1 @@
-AkaTerminal
+AkaSSH

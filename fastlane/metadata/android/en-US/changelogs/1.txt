@@ -1,10 +1,7 @@
-Initial Release v1.0
-
-• One-tap Debian installation (PRoot & Chroot)
-• GPU acceleration with Turnip and VirGL
-• Pre-configured XFCE4 desktop with themes
-• Development stacks: Web, App, Data Science, Game Dev
-• Hardware acceleration setup wizard
-• Beautiful Material 3 UI with glassmorphism
-• Support for rooted and non-rooted devices
-• Termux X11 integration for GUI
+AkaSSH v0.1.0 (Initial Release)
+- SSH and roaming Mosh (AES-128-OCB3) terminal client with tabs, extra keys, and custom fonts
+- Multi-hop ProxyJump and OpenSSH config import
+- SFTP file browser using Storage Access Framework
+- Local (-L), remote (-R), and SOCKS5 (-D) TCP port forwarding
+- AndroidKeyStore AES-256-GCM local vault, Ed25519/RSA/ECDSA keys, TOFU known_hosts, and optional biometric lock
+- Background Mosh Eco modes, Hold wakelock, and Exit controls
