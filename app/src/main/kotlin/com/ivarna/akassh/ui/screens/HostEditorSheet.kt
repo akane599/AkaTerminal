@@ -109,7 +109,8 @@ fun HostEditorDialog(
     // Not saveable: that would hand the password to the system in plain text.
     var password by remember { mutableStateOf(initial?.password.orEmpty()) }
     var jumpHostId by rememberSaveable { mutableStateOf(initial?.jumpHostId) }
-    var startupCommand by rememberSaveable { mutableStateOf(initial?.startupCommand.orEmpty()) }
+    // Not saveable: startupCommand can hold secrets too (see HostProfile.toString).
+    var startupCommand by remember { mutableStateOf(initial?.startupCommand.orEmpty()) }
     var moshCommand by rememberSaveable { mutableStateOf(initial?.moshServerCommand ?: DEFAULT_MOSH_SERVER) }
     var moshPorts by rememberSaveable { mutableStateOf(initial?.moshPortRange.orEmpty()) }
     var keepAlive by rememberSaveable { mutableStateOf(initial?.keepAliveSeconds?.toString().orEmpty()) }
