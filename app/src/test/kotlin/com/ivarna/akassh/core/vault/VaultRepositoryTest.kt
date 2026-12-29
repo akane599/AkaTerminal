@@ -362,6 +362,24 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun vaultFromANewerApp_withBreakingSchema_reportsNewerVersion() = runTest {
+        file.parentFile?.mkdirs()
+        val v2UnknownEnum = """{"version":2,"hosts":[{"id":"1","name":"h","hostname":"h","username":"u","authMethod":"FIDO2"}]}"""
+        file.writeBytes(cipher.encrypt(v2UnknownEnum.encodeToByteArray()))
+        assertEquals(
+            VaultState.Error("The vault was written by a newer version of the app"),
+            repository().unlock(),
+        )
+
+        val v2ChangedShape = """{"version":2,"hosts":"incompatible-v2-shape"}"""
+        file.writeBytes(cipher.encrypt(v2ChangedShape.encodeToByteArray()))
+        assertEquals(
+            VaultState.Error("The vault was written by a newer version of the app"),
+            repository().unlock(),
+        )
+    }
+
+    @Test
     fun unlockedState_doesntPrintSecrets() = runTest {
         val repository = unlocked()
         repository.upsertHost(host("a").copy(password = "hunter2"))

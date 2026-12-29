@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -46,6 +47,8 @@ class VaultRepository(
     private val json: Json = defaultJson,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : KnownHostsStore, HostLookup {
+
+    private val versionJson = Json(json) { ignoreUnknownKeys = true }
 
     private val mutableState = MutableStateFlow<VaultState>(VaultState.Locked)
     val state: StateFlow<VaultState> = mutableState.asStateFlow()
@@ -192,11 +195,12 @@ class VaultRepository(
         tempFile().delete()
         if (!vaultFile.exists()) return VaultState.Unlocked(VaultData())
         return try {
-            val data = json.decodeFromString<VaultData>(cipher.decrypt(vaultFile.readBytes()).decodeToString())
-            if (data.version > VaultData.CURRENT_VERSION) {
+            val plaintext = cipher.decrypt(vaultFile.readBytes()).decodeToString()
+            val header = versionJson.decodeFromString<VaultVersionHeader>(plaintext)
+            if (header.version > VaultData.CURRENT_VERSION) {
                 VaultState.Error("The vault was written by a newer version of the app")
             } else {
-                VaultState.Unlocked(data)
+                VaultState.Unlocked(json.decodeFromString<VaultData>(plaintext))
             }
         } catch (e: IOException) {
             VaultState.Error("Couldn't read the vault file: ${e.message}")
@@ -257,6 +261,9 @@ class VaultRepository(
         }
     }
 }
+
+@Serializable
+private data class VaultVersionHeader(val version: Int = VaultData.CURRENT_VERSION)
 
 /** The app's one vault, `filesDir/vault/vault.enc`, encrypted under the Android Keystore. */
 object VaultHolder {
