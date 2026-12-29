@@ -357,4 +357,30 @@ public class TerminalEmulatorSecurityTest {
         assertEquals(2, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 4)));
         assertEquals(4, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 5)));
     }
+
+    @Test
+    public void bug009_getWordAtLocation_handlesWideCombiningAndOutOfBounds() {
+        // Wrapped CJK row (20 cols = 10 chars) followed by " foo https://a.bc".
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 4, 100, new RecordingClient());
+        feed(emu, "中文中文中文中文中文 foo https://a.bc\r\n");
+        TerminalBuffer screen = emu.getScreen();
+        assertEquals("foo", screen.getWordAtLocation(2, 1));
+        assertEquals("https://a.bc", screen.getWordAtLocation(8, 1));
+        assertEquals("", screen.getWordAtLocation(-1, 0));
+        assertEquals("", screen.getWordAtLocation(20, 0));
+        assertEquals("", screen.getWordAtLocation(0, -1));
+        assertEquals("", screen.getWordAtLocation(0, 4));
+
+        // Combining characters on row 0 before URL.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(emu2, "a\u0301\u0302\u0303\u0304 https://b.example\r\n");
+        assertEquals("a\u0301\u0302\u0303\u0304", emu2.getScreen().getWordAtLocation(0, 0));
+        assertEquals("https://b.example", emu2.getScreen().getWordAtLocation(2, 0));
+
+        // Wide characters on same row before two URLs.
+        TerminalEmulator emu3 = new TerminalEmulator(new RecordingOutput(), 60, 4, 100, new RecordingClient());
+        feed(emu3, "中文中文 https://a.example https://b.example\r\n");
+        assertEquals("https://a.example", emu3.getScreen().getWordAtLocation(12, 0));
+        assertEquals("https://b.example", emu3.getScreen().getWordAtLocation(30, 0));
+    }
 }
