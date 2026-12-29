@@ -1,5 +1,7 @@
 package com.termux.terminal;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -174,5 +176,26 @@ public class TerminalEmulatorSecurityTest {
         feed(emu, "\u001b]4294967348;c;cHduZWQ=\u0007");
         assertTrue(out.clipboardCopies.isEmpty());
         assertTrue(client.errors.isEmpty());
+    }
+
+    @Test
+    public void sec010_dcsPlusQMalformedHex_isIgnoredWithoutThrowing() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        // 8-byte non-hex payload must not throw NumberFormatException.
+        feed(emu, "\u001bP+qZZ\u001b\\");
+        feed(emu, "\u001bP+q-1\u001b\\");
+        feed(emu, "\u001bP+q\u0660\u0661\u001b\\");
+        assertTrue("Malformed hex queries should be logged as errors", client.errors.size() >= 3);
+        assertEquals("", out.joinedWrites());
+
+        // Valid parts around a malformed part still receive responses.
+        feed(emu, "\u001bP+q6b75;ZZ;436f\u001b\\");
+        String replies = out.joinedWrites();
+        assertTrue("Valid ku reply expected, got: " + replies, replies.contains("\u001bP1+r6b75=1B5B41\u001b\\"));
+        assertTrue("Valid Co reply expected, got: " + replies, replies.contains("\u001bP1+r436f=323536\u001b\\"));
+        assertFalse("Malformed ZZ should not emit a reply", replies.contains("ZZ"));
     }
 }
