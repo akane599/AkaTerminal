@@ -180,6 +180,34 @@ class SftpScreenSecurityTest {
         }
     }
 
+    // SEC-013
+
+    @Test
+    fun `sanitizeSftpUploadName strips backslash traversal and rejects NUL bytes`() {
+        assertEquals("target.txt", sanitizeSftpUploadName("..\\..\\target.txt", null))
+        assertEquals("target.txt", sanitizeSftpUploadName("dir\\sub/..\\target.txt", null))
+        assertEquals("target.txt", sanitizeSftpUploadName("dir/sub\\../target.txt", null))
+        assertEquals("pwn.txt", sanitizeSftpUploadName(null, "primary:..\\..\\pwn.txt"))
+        assertEquals("upload", sanitizeSftpUploadName("foo\\..", null))
+        assertEquals("upload", sanitizeSftpUploadName("foo\\.", null))
+        assertEquals("upload", sanitizeSftpUploadName("foo\\", null))
+        assertEquals("upload", sanitizeSftpUploadName("foo\u0000.txt", null))
+        assertEquals("upload", sanitizeSftpUploadName("evil\u0000/safe.txt", null))
+        assertEquals("normal-file_1.txt", sanitizeSftpUploadName("normal-file_1.txt", null))
+    }
+
+    @Test
+    fun `sftpNameProblem rejects backslashes and NUL bytes`() {
+        assertNotNull(sftpNameProblem("..\\pwn.txt"))
+        assertNotNull(sftpNameProblem("a\\b"))
+        assertNotNull(sftpNameProblem("foo\u0000.txt"))
+        assertNotNull(sftpNameProblem("a/b"))
+        assertNotNull(sftpNameProblem("."))
+        assertNotNull(sftpNameProblem(".."))
+        assertNotNull(sftpNameProblem("   "))
+        assertNull(sftpNameProblem("report-2026.txt"))
+    }
+
     private suspend fun openFakeSession(
         dispatcher: CoroutineDispatcher,
         channel: SftpChannelApi,

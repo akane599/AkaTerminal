@@ -640,9 +640,16 @@ internal class SftpBrowser(
             }
         }
         // The name comes from another app: it must not lead out of the folder.
-        val safeName = (name ?: uri.lastPathSegment).orEmpty().substringAfterLast('/')
-        return SftpUploadSource(uri, safeName.takeIf { sftpNameProblem(it) == null } ?: "upload", size)
+        val safeName = sanitizeSftpUploadName(name, uri.lastPathSegment)
+        return SftpUploadSource(uri, safeName, size)
     }
+}
+
+internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String {
+    val raw = (displayName ?: lastPathSegment).orEmpty()
+    if ('\u0000' in raw) return "upload"
+    val safeName = raw.substringAfterLast('/').substringAfterLast('\\')
+    return safeName.takeIf { sftpNameProblem(it) == null } ?: "upload"
 }
 
 /** Two files of the same name, picked from different folders, would overwrite each other. */
@@ -661,9 +668,10 @@ private fun withUniqueNames(files: List<SftpUploadSource>): List<SftpUploadSourc
 private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
 
 /** Why [name] can't be the name of a file, or null if it can. */
-private fun sftpNameProblem(name: String): String? = when {
+internal fun sftpNameProblem(name: String): String? = when {
     name.isBlank() -> "Enter a name"
-    '/' in name -> "A name can't contain /"
+    '/' in name || '\\' in name -> "A name can't contain / or \\"
+    '\u0000' in name -> "A name can't contain NUL"
     name == "." || name == ".." -> "This name is reserved"
     else -> null
 }
