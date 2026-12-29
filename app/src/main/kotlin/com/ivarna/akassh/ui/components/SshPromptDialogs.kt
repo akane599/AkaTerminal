@@ -172,7 +172,10 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
         dismiss = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
-        // Written by the server, so it stays below a title that is the app's own.
+        formatKeyboardInteractiveTarget(prompt.hostLabel, prompt.username)?.let { target ->
+            BodyText(target)
+        }
+        // Written by the server, so it stays below the app's own title and target identity.
         if (prompt.name.isNotBlank()) {
             Text(
                 prompt.name.trim(),
@@ -199,6 +202,17 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
 @Composable
 private fun BodyText(text: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+internal fun formatKeyboardInteractiveTarget(hostLabel: String, username: String): String? {
+    val host = hostLabel.trim()
+    val user = username.trim()
+    return when {
+        user.isNotEmpty() && host.isNotEmpty() -> "For $user@$host"
+        host.isNotEmpty() -> "For $host"
+        user.isNotEmpty() -> "For $user"
+        else -> null
+    }
 }
 
 @Composable

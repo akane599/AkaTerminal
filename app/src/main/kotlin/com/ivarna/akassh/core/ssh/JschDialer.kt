@@ -316,7 +316,7 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
 }
 
 /** Passes JSch's login prompts on to the user. Called on the connecting thread, which waits. */
-private class AuthPrompts(
+internal class AuthPrompts(
     private val profile: HostProfile,
     private val interaction: SshInteraction,
 ) : UserInfo, UIKeyboardInteractive {
@@ -345,8 +345,15 @@ private class AuthPrompts(
         // A message without questions, which still has to be answered.
         if (prompt.isEmpty()) return emptyArray()
         val fields = prompt.mapIndexed { index, text -> KeyboardInteractiveField(text, echo[index]) }
-        return ask { interaction.promptKeyboardInteractive(name.orEmpty(), instruction.orEmpty(), fields) }
-            ?.toTypedArray()
+        return ask {
+            interaction.promptKeyboardInteractive(
+                hostLabel = profile.displayTitle,
+                username = profile.username,
+                name = name.orEmpty(),
+                instruction = instruction.orEmpty(),
+                fields = fields,
+            )
+        }?.toTypedArray()
     }
 
     private fun <T : Any> ask(question: suspend () -> T?): T? {

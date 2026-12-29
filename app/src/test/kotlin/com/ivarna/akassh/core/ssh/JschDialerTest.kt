@@ -71,4 +71,46 @@ class JschDialerTest {
             peer.close()
         }
     }
+
+    @Test
+    fun `keyboard interactive prompt carries app-trusted host label and username`() {
+        var capturedHost = ""
+        var capturedUser = ""
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? = listOf("ok")
+
+            override suspend fun promptKeyboardInteractive(
+                hostLabel: String,
+                username: String,
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                capturedHost = hostLabel
+                capturedUser = username
+                return listOf("ok")
+            }
+        }
+        val profile = host("bastion", name = "Bastion Jump").copy(username = "jumpuser")
+        val prompts = AuthPrompts(profile, interaction)
+
+        val result = prompts.promptKeyboardInteractive(
+            destination = "root@prod",
+            name = "Prod Server",
+            instruction = "Password for root",
+            prompt = arrayOf("Password:"),
+            echo = booleanArrayOf(false),
+        )
+
+        assertEquals(listOf("ok"), result?.toList())
+        assertEquals("Bastion Jump", capturedHost)
+        assertEquals("jumpuser", capturedUser)
+    }
 }

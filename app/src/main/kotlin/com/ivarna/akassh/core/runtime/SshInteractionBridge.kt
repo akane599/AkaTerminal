@@ -33,6 +33,8 @@ sealed interface PendingSshPrompt {
         val instruction: String,
         val fields: List<KeyboardInteractiveField>,
         val respond: (List<String>?) -> Unit,
+        val hostLabel: String = "",
+        val username: String = "",
     ) : PendingSshPrompt
 }
 
@@ -63,8 +65,24 @@ class SshInteractionBridge : SshInteraction {
         name: String,
         instruction: String,
         fields: List<KeyboardInteractiveField>,
-    ): List<String>? =
-        ask { respond -> PendingSshPrompt.KeyboardInteractive(name, instruction, fields, respond) }
+    ): List<String>? = promptKeyboardInteractive("", "", name, instruction, fields)
+
+    override suspend fun promptKeyboardInteractive(
+        hostLabel: String,
+        username: String,
+        name: String,
+        instruction: String,
+        fields: List<KeyboardInteractiveField>,
+    ): List<String>? = ask { respond ->
+        PendingSshPrompt.KeyboardInteractive(
+            name = name,
+            instruction = instruction,
+            fields = fields,
+            respond = respond,
+            hostLabel = hostLabel,
+            username = username,
+        )
+    }
 
     private suspend fun <T> ask(prompt: (respond: (T) -> Unit) -> PendingSshPrompt): T = mutex.withLock {
         val answer = CompletableDeferred<T>()
