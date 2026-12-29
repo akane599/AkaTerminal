@@ -1,0 +1,92 @@
+# Upstream Provenance & Local Patches (`:terminal-emulator`)
+
+This Android library module vendors the Java terminal emulation engine from
+Termux (`terminal-emulator`) and pairs it with the matching published
+`terminal-view` artifact pinned in [`gradle/libs.versions.toml`](../gradle/libs.versions.toml).
+
+## Upstream Base
+
+| Field | Value |
+| --- | --- |
+| Upstream repository | https://github.com/termux/termux-app |
+| Upstream subdirectory | `terminal-emulator/` |
+| Synced release tag | `v0.118.3` |
+| Exact commit SHA | `5b657c6adf4304e5198951ce815fe0205dcac29c` |
+| Matching `terminal-view` coordinate | `com.github.termux.termux-app:terminal-view:v0.118.3` |
+| License | GPL-3.0-only (GNU General Public License v3.0) |
+
+## Removed Upstream Files (Pure-Java Transport Architecture)
+
+AkaSSH connects to remote SSH and Mosh endpoints rather than spawning a local
+Android PTY subprocess. The following upstream native/JNI files are intentionally
+omitted so `:terminal-emulator` remains a pure-Java library with no native code:
+
+- `src/main/java/com/termux/terminal/JNI.java`
+- `src/main/jni/termux.c`
+- `src/main/jni/Android.mk`
+- `src/main/jni/Application.mk`
+
+## Added AkaSSH Files
+
+- `src/main/java/com/termux/terminal/TerminalTransport.java` — transport interface implemented by SSH (`SshShellTransport`) and Mosh (`MoshSspTransport`).
+- `src/main/java/com/termux/terminal/InputQueue.java` — non-blocking bounded input queue for UI-thread typing/paste writes.
+- `src/main/java/com/termux/terminal/PtySizeCoalescer.java` — debounces rapid keyboard/layout resize bursts before forwarding PTY resizes to the remote transport.
+- `src/test/java/com/termux/terminal/TerminalSessionTransportTest.java` — transport, queue, resize coalescing, and disconnect-sanitization tests.
+- `src/test/java/com/termux/terminal/TerminalEmulatorSecurityTest.java` — security, bounds, parser, and regression tests (`TEST-002`, `SEC-*`, `BUG-*`, `CONC-*`).
+- `src/test/java/com/termux/terminal/TerminalEmulatorUpstreamSyncTest.java` — tests covering `v0.118.0 -> v0.118.3` upstream sync behaviors and API compatibility.
+
+## Upstream Files Kept Verbatim (Unmodified vs `v0.118.3`)
+
+- `ByteQueue.java`
+- `Logger.java`
+- `TerminalOutput.java`
+- `TerminalSessionClient.java`
+- `TextStyle.java`
+
+## Local AkaSSH & Security/Correctness Patches Maintained on Top of `v0.118.3`
+
+### AkaSSH Architecture & UX Patches
+
+- **`TerminalSession.java`**:
+  - Replaced local `JNI`/PTY subprocess management with `TerminalTransport`, `InputQueue` (2 MiB soft cap), `PtySizeCoalescer`, and a package-private `MainThread` test seam.
+  - Exposes upstream `v0.118.3` 4-argument `updateSize(cols, rows, cellWidthPixels, cellHeightPixels)` and `initializeEmulator(cols, rows, cellWidthPixels, cellHeightPixels)` (required by `terminal-view:v0.118.3`) while keeping 2-argument overloads for `:app` callers and unit tests.
+  - `getPid()` returns `0` and `getCwd()` returns `null` (remote session).
+- **`TerminalEmulator.java`**:
+  - Keeps backward-compatible 5-argument constructor and 2-argument `resize(cols, rows)` overloads delegating to the `v0.118.3` cell-pixel-size signatures.
+  - Uses `java.util.Base64` (standard on `minSdk = 26`) instead of `android.util.Base64` in OSC 52 decoding so JVM unit tests execute without Android stubs, and fixes the missing closing single quote in the OSC 52 error log message (matched by `:app`'s `OPS-001` log redactor).
+  - Bracketed paste (`paste(String)`) emits the `\033[200~...\033[201~` payload in a single `mSession.write(...)` call so typing cannot interleave and end markers cannot be dropped separately.
+  - Note: AkaSSH's earlier local `CSI <` / `CSI =` consumer (`ESC_CSI_UNSUPPORTED_PREFIX`) was superseded by upstream `v0.118.3`'s ECMA-48 `ESC_CSI_UNSUPPORTED_PARAMETER_BYTE` / `ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE` state machine.
+- **`TerminalBuffer.java`**:
+  - `getWordAtLocation(int x, int y)` walks wrapped lines across the scrollback transcript (down to `-getActiveTranscriptRows()`) in linear time so tapping wrapped links in scrollback resolves the full URL without quadratic main-thread work.
+- **`TerminalColorScheme.java`**:
+  - Sets default foreground (`0xffeef0f5`, Shironeri), background (`0xff000000`, pure black), and cursor (`0xffd2383f`, Akane-iro) to match AkaSSH's theme tokens (`TerminalDefaultColorsTest` enforces parity).
+- **`TerminalColors.java`**:
+  - `getPerceivedBrightnessOfColor(int)` extracts RGB channels via bit-shifts rather than `android.graphics.Color`, producing identical results on Android while remaining accurate in JVM unit tests.
+- **`WcWidth.java`**:
+  - Synced to Unicode 15.0.0 tables and `zeroWidthCharsCount(...)` from `v0.118.3`, with an extra `i + 1 < chars.length` guard in `zeroWidthCharsCount` against trailing lone high surrogates.
+
+### Security & Correctness Audit Patches
+
+| Audit ID | File(s) | Summary |
+| --- | --- | --- |
+| `SEC-003` | `TerminalSession.java` | Sanitizes disconnect/exit reasons in `exitMessage(...)` (strips ESC, C0/C1 controls, DEL; normalizes whitespace; caps length at 512 chars) before appending to the emulator. |
+| `SEC-009` | `TerminalEmulator.java` | Caps CSI and OSC (`value`, OSC 4 `colorIndex`) numeric parameters at `MAX_ESCAPE_PARAM = 9999` (matching `v0.118.3` CSI cap and extending to OSC), clamps `CSI S` (SU) to scroll-region height and `CSI b` (REP) to `mRows * mColumns`, and clamps `setCursorRow`/`setCursorCol`/`setCursorRowCol`. |
+| `SEC-010` | `TerminalEmulator.java` | Validates DCS `+q` (XTGETTCAP) hex pairs strictly via `asciiHexDigit` (rejecting non-hex, signs, and non-ASCII digits without throwing or emitting bogus replies). |
+| `SEC-011` | `TerminalEmulator.java`, `TerminalColors.java` | Bounds-checks OSC 104 indices (`0 <= i < 256`) with `NumberFormatException` handling and guards `TerminalColors.reset(int)` / `tryParseColor(int, String)`. |
+| `SEC-012` | `TerminalEmulator.java`, `TerminalBuffer.java` | Guards `DECIC`/`DECDC` (`mCursorCol` within margins and `mCursorCol + columnsToMove` in `DECDC` `blockClear`, improving on `v0.118.3`'s removal of `blockClear`), guards `IL`/`DL` row margins, clamps `DECCARA`/`DECRARA` coordinates in `TerminalBuffer.setOrClearEffect`, guards `DECSLRM` left margin `>= 0`, prevents backspace underflow when `mLeftMargin > 0 && mCursorCol == 0`, and checks `mCursorCol == mColumns - 1` for wide chars under `DECLRMM`. |
+| `BUG-002` | `TerminalRow.java` | Combines upstream `v0.118.3` (#3839) `MAX_COMBINING_CHARACTERS_PER_COLUMN = 15` (`WcWidth.zeroWidthCharsCount`) with `MAX_CHARS_PER_CELL = 32` UTF-16 cap, widened `int mSpaceUsed` (preventing `short` overflow), and doubling array growth (`Math.max(text.length * 2, ...)`). |
+| `BUG-003` | `TerminalRow.java` | Snapshots `mStyle` alongside `mText` in `copyInterval` when copying within the same row (`this == line`). |
+| `BUG-009` | `TerminalBuffer.java` | Computes exact UTF-16 char offset in `getWordAtLocation` for wide and combining characters and checks `(x, y)` bounds. |
+| `BUG-010` | `KeyHandler.java` | Fixes swapped `kN` (Page Down) and `kP` (Page Up) termcap mappings. |
+| `BUG-011` | `TerminalBuffer.java` | Requires `newTotalRows == mTotalRows` in `resize` fast path so alternate-screen vertical shrinks do not wrap rows. |
+| `BUG-012` | `TerminalEmulator.java` | Uses `Locale.US` for SGR mouse event formatting (and hex/error formatting) to avoid non-ASCII digits under Arabic/Persian locales. |
+| `BUG-013` | `TerminalEmulator.java` | Clears `mEffect`, `mUnderlineColor`, `mLastEmittedCodePoint`, and `mArgsSubParamsBitSet` in `reset()`. |
+| `CONC-001` | `TerminalEmulator.java` | Marks `mCurrentDecSetFlags` `volatile` for safe cross-thread `paste()` reads of bracketed-paste mode. |
+| `TEST-002` | `TerminalEmulatorSecurityTest.java` | Adds paste sanitization, OSC 52, malformed escape/UTF-8, and resize regression tests. |
+
+## Re-Syncing with Future Upstream Releases
+
+1. Inspect `git diff v0.118.3 <new-tag> -- terminal-emulator/src/main/java/ terminal-view/src/main/java/` in `termux/termux-app`.
+2. Check for any signature changes between `terminal-view` and `TerminalSession`/`TerminalEmulator`/`TerminalSessionClient`.
+3. Re-apply upstream changes onto `:terminal-emulator` while preserving every patch listed above (never dropping `SEC-*`/`BUG-*`/`CONC-*` guards).
+4. Bump `termuxApp` in `gradle/libs.versions.toml`, update this file's tag and commit SHA, and verify with `:terminal-emulator:testDebugUnitTest :app:testDebugUnitTest :terminal-emulator:lintDebug :app:lintDebug :app:assembleRelease`.

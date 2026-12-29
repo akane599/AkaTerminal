@@ -321,6 +321,19 @@ public class TerminalSessionTransportTest {
     }
 
     @Test
+    public void updateSizeWithCellPixels_initializesAndResizesCellDimensions() throws Exception {
+        session.updateSize(COLUMNS, ROWS, 11, 22);
+        transport.receive("\u001b[16t");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[6;22;11t", transport.awaitInput(10));
+
+        session.updateSize(COLUMNS, ROWS, 12, 24);
+        transport.receive("\u001b[16t");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[6;24;12t", transport.awaitInput(10));
+    }
+
+    @Test
     public void bracketedPaste_isOneWrite() throws Exception {
         session.updateSize(COLUMNS, ROWS);
         transport.receive("\u001b[?2004h");
