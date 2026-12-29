@@ -10,11 +10,13 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
 
 class MoshSspTransportTest {
 
     private val server = FakeMoshServer()
     private val listener = RecordingListener()
+    private val clock = AtomicLong(10_000L)
     private var transport: MoshSspTransport? = null
 
     @After
@@ -23,11 +25,22 @@ class MoshSspTransportTest {
         server.close()
     }
 
+    private fun advance(ms: Long) {
+        clock.addAndGet(ms)
+        transport?.wakeForClock()
+    }
+
     private fun started(
         startupCommand: String = "",
         timings: MoshTimings = MoshTimings(),
         beforeStart: (MoshSspTransport) -> Unit = {},
-    ) = server.transport(startupCommand = startupCommand, timings = timings).also {
+    ) = MoshSspTransport(
+        resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+        startupCommand = startupCommand,
+        initialPowerState = MoshPowerState.FOREGROUND,
+        timings = timings,
+        clockMs = clock::get,
+    ).also {
         transport = it
         beforeStart(it)
         it.start(100, 30, listener)
@@ -66,23 +79,30 @@ class MoshSspTransportTest {
     fun unacknowledgedInput_isRepeatedFromTheAcknowledgedState() {
         val transport = started()
         server.send(0, 1, screen("a"), ack = 1)
+        await { listener.output.endsWith("a") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 1L }
         val acked = server.received.last { it.instruction.oldNum <= 1L }.instruction.oldNum
 
         transport.type("x")
+        advance(SEND_INTERVAL_MS)
         await { typed(server.received.last()) == "x" }
         transport.type("y")
+        advance(SEND_INTERVAL_MS)
         await { typed(server.received.last()) == "xy" }
         val last = server.received.last().instruction
         assertEquals(acked, last.oldNum)
         assertEquals(acked, last.throwawayNum)
 
-        // Nobody answers, so the same input comes again.
+        // Nobody answers, so the same input comes again after the retry timeout.
         val before = server.received.size
+        advance(RETRY_ADVANCE_MS)
         await { server.received.size > before }
         assertEquals("xy", typed(server.received.last()))
 
         server.send(1, 2, screen("b"))
+        await { listener.output.endsWith("ab") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().actions.isEmpty() }
     }
 
@@ -97,6 +117,7 @@ class MoshSspTransportTest {
         var seen = 0
         var remote = 0L
         while (stream.length < text.length) {
+            advance(SEND_INTERVAL_MS)
             await { server.received.size > seen }
             val received = server.received[seen++]
             assertTrue((received.instruction.diff?.size ?: 0) < 20_000)
@@ -118,6 +139,8 @@ class MoshSspTransportTest {
         // A repeated one.
         server.send(0, 1, screen("[again]"))
         server.send(1, 2, HostAction.EchoAck(1), screen("two"), screen("three"))
+        await { listener.output.endsWith("onetwothree") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 2L }
         assertTrue(listener.output.endsWith("onetwothree"))
     }
@@ -127,6 +150,8 @@ class MoshSspTransportTest {
         started()
         server.send(0, 1, screen("one"))
         server.send(0, 3, screen("all"))
+        await { listener.output.endsWith("all") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 3L }
         val clear = "\u001b[H\u001b[2J"
         assertTrue(listener.output.endsWith("${clear}all"))
@@ -138,19 +163,25 @@ class MoshSspTransportTest {
         started(timings = MoshTimings(staleBaseMs = 200))
         server.send(0, 1, screen("one"))
         server.send(1, 2, screen("two"))
+        await { listener.output.endsWith("onetwo") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 2L }
 
         // The server doesn't remember state 2 and keeps sending diffs from state 1.
-        var next = 3L
+        server.send(1, 3, screen("[from 1]"))
+        Thread.sleep(SETTLE_MS)
+        advance(2_100L)
+        server.send(1, 4, screen("[from 1 again]"))
         await {
-            server.send(1, next++, screen("[from 1]"))
-            Thread.sleep(50)
+            advance(SEND_INTERVAL_MS)
             UserAction.Resize(99, 30) in server.received.last().actions
         }
-        server.send(1, next, HostAction.Resize(99, 30), screen("repaint"))
+        server.send(1, 5, HostAction.Resize(99, 30), screen("repaint"))
         await { listener.output.endsWith("tworepaint") }
-        await { server.received.last().instruction.ackNum == next }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 5L }
         // The size goes back to what the terminal has.
+        advance(SEND_INTERVAL_MS)
         await { server.received.last().actions.lastOrNull() == UserAction.Resize(100, 30) }
     }
 
@@ -166,6 +197,30 @@ class MoshSspTransportTest {
         server.send(TransportInstruction(oldNum = 0, newNum = 1, ackNum = 1, throwawayNum = 0, diff = ByteArray(3) { -1 }))
         server.send(0, 1, screen("fine"))
         await { listener.output.endsWith("fine") }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun replayedPacketWithOlderSequence_isIgnoredByOnHeard() {
+        val transport = started()
+        server.send(0, 1, screen("one"))
+        await { transport.statusFlow.value.state == MoshConnectionState.CONNECTED }
+
+        // Advance past SILENCE_NOTICE_MS so silence is reported.
+        advance(6_000L)
+        await { transport.statusFlow.value.needsAttention }
+        assertEquals(6_000L, transport.statusFlow.value.lastHeardElapsedMs)
+
+        // Replay an authentic packet carrying an older sequence number (seq 0 < expectedSeq 1).
+        val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+        server.sendRaw(crypto.encrypt(MoshPacket(0L, Direction.TO_CLIENT, 123, MoshPacket.NO_TIMESTAMP, ByteArray(4))))
+        Thread.sleep(SETTLE_MS)
+        advance(1_000L)
+        await { transport.statusFlow.value.lastHeardElapsedMs == 7_000L }
+        assertTrue(transport.statusFlow.value.needsAttention)
+
+        // A fresh packet with the next sequence clears the silence notice.
+        server.send(1, 2)
+        await { !transport.statusFlow.value.needsAttention }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -190,9 +245,12 @@ class MoshSspTransportTest {
         listener.awaitClosed()
         await { server.received.last().instruction.newNum == -1L }
         server.send(0, 1, ack = -1)
-        Thread.sleep(300)
+        Thread.sleep(SETTLE_MS)
         val count = server.received.size
-        Thread.sleep(1_500)
+        repeat(5) {
+            advance(2_000L)
+            Thread.sleep(10L)
+        }
         assertEquals(count, server.received.size)
         assertEquals(listOf<Pair<Int, String?>>(0 to "Closed"), listener.closed)
         assertThrows(IOException::class.java) { transport.type("x") }
@@ -258,7 +316,8 @@ class MoshSspTransportTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun silentServer_endsTheConnectionAttempt() {
-        started(timings = MoshTimings(connectTimeoutMs = 300))
+        started(timings = MoshTimings(connectTimeoutMs = 15_000))
+        advance(15_000L)
         listener.awaitClosed()
         assertEquals(-1, listener.closed.single().first)
         assertTrue(listener.closed.single().second.orEmpty().contains("UDP port ${server.port}"))
@@ -270,8 +329,15 @@ class MoshSspTransportTest {
         server.send(0, 1, screen("one"))
         await { transport.statusFlow.value.state == MoshConnectionState.CONNECTED }
         assertFalse(transport.statusFlow.value.needsAttention)
+
+        advance(4_999L)
+        Thread.sleep(SETTLE_MS)
+        assertFalse(transport.statusFlow.value.needsAttention)
+        assertEquals(0L, transport.statusFlow.value.lastHeardElapsedMs)
+
+        advance(1L)
         await { transport.statusFlow.value.needsAttention }
-        assertTrue(transport.statusFlow.value.lastHeardElapsedMs in 5_000L..6_500L)
+        assertEquals(5_000L, transport.statusFlow.value.lastHeardElapsedMs)
         assertEquals(MoshConnectionState.CONNECTED, transport.statusFlow.value.state)
 
         server.send(1, 2)
@@ -290,5 +356,9 @@ class MoshSspTransportTest {
 
     private companion object {
         const val TIMEOUT_MS = 20_000L
+        const val ACK_DELAY_MS = 100L
+        const val SEND_INTERVAL_MS = 250L
+        const val RETRY_ADVANCE_MS = 1_200L
+        const val SETTLE_MS = 40L
     }
 }

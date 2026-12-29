@@ -12,6 +12,7 @@ class MoshSspPowerTest {
 
     private val server = FakeMoshServer()
     private val listener = RecordingListener()
+    private val clock = AtomicLong(10_000L)
     private var transport: MoshSspTransport? = null
 
     @After
@@ -20,13 +21,26 @@ class MoshSspPowerTest {
         server.close()
     }
 
+    private fun advance(ms: Long) {
+        clock.addAndGet(ms)
+        transport?.wakeForClock()
+    }
+
     /** Connected, with everything acknowledged on both sides. */
     private fun connected(timings: MoshTimings = MoshTimings()): MoshSspTransport {
-        val connected = server.transport(timings = timings)
+        val connected = MoshSspTransport(
+            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+            startupCommand = "",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = timings,
+            clockMs = clock::get,
+        )
         transport = connected
         connected.start(80, 24, listener)
         server.awaitFirst()
         server.send(0, 1, screen("hello"))
+        await { listener.output.endsWith("hello") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 1L }
         await { connected.statusFlow.value.state == MoshConnectionState.CONNECTED }
         server.send(1, 2)
@@ -34,39 +48,45 @@ class MoshSspPowerTest {
         return connected
     }
 
-    private fun packetsWithin(ms: Long, during: () -> Unit = {}): Int {
+    private fun assertNoPacketsSent(steps: Int = 5, stepMs: Long = 3_000L, during: () -> Unit = {}) {
         val before = server.received.size
         during()
-        Thread.sleep(ms)
-        return server.received.size - before
+        repeat(steps) {
+            advance(stepMs)
+            Thread.sleep(STEP_SETTLE_MS)
+        }
+        assertEquals(0, server.received.size - before)
     }
 
     @Test(timeout = TIMEOUT_MS)
     fun eco_sendsNothingWhileIdle() {
         val transport = connected()
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        // Longer than the real heartbeat.
-        assertEquals(0, packetsWithin(4_000))
+        // Well past the 3-second foreground heartbeat.
+        assertNoPacketsSent(steps = 5, stepMs = 3_000L)
     }
 
     @Test(timeout = TIMEOUT_MS)
     fun eco_sendsNothingOverManyHeartbeats() {
-        val transport = connected(MoshTimings(heartbeatMs = 50))
-        assertTrue(packetsWithin(500) >= 4)
+        val transport = connected(MoshTimings(heartbeatMs = 500))
+        repeat(4) {
+            val before = server.received.size
+            advance(500L)
+            await { server.received.size > before }
+        }
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
         Thread.sleep(SETTLE_MS)
-        assertEquals(0, packetsWithin(1_000))
+        assertNoPacketsSent(steps = 10, stepMs = 500L)
     }
 
     @Test(timeout = TIMEOUT_MS)
     fun eco_showsWhatArrivesWithoutAnswering() {
         val transport = connected()
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        val sent = packetsWithin(500) {
+        assertNoPacketsSent(steps = 5, stepMs = 1_000L) {
             server.send(2, 3, screen("passive"))
             await { listener.output.endsWith("passive") }
         }
-        assertEquals(0, sent)
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -74,26 +94,26 @@ class MoshSspPowerTest {
         val transport = connected()
         val port = server.received.last().from
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        assertEquals(0, packetsWithin(500) {
+        assertNoPacketsSent(steps = 5, stepMs = 1_000L) {
             transport.onNetworkChanged()
             transport.syncNow()
-        })
+        }
 
-        transport.setPowerState(MoshPowerState.FOREGROUND)
         val before = server.received.size
-        await { server.received.size > before || server.received.last().from != port }
+        transport.setPowerState(MoshPowerState.FOREGROUND)
+        await { server.received.size > before }
         assertNotEquals(port, server.received.last().from)
     }
 
     @Test(timeout = TIMEOUT_MS)
     fun eco_acknowledgesWhatWasPendingAndStops() {
         val transport = connected()
-        val sent = packetsWithin(500) {
-            server.send(2, 3, screen("last"))
-            await { listener.output.endsWith("last") }
-            transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        }
-        assertTrue("$sent packets", sent <= 1)
+        val before = server.received.size
+        server.send(2, 3, screen("last"))
+        await { listener.output.endsWith("last") }
+        transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        await { server.received.size == before + 1 }
+        assertNoPacketsSent(steps = 5, stepMs = 3_000L)
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -102,12 +122,16 @@ class MoshSspPowerTest {
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
         val before = server.received.size
         transport.write("x".encodeToByteArray(), 0, 1)
-        await { server.received.size > before }
+        advance(SEND_INTERVAL_MS)
+        await { server.received.size == before + 1 }
         assertEquals(listOf(UserAction.Keystroke("x".encodeToByteArray())), server.received[before].actions)
 
-        // Never acknowledged: the first copy and three more, then silence.
-        await { server.received.size == before + 4 }
-        assertEquals(0, packetsWithin(2_000))
+        // Never acknowledged: the first copy and three retries, then silence.
+        repeat(3) { retry ->
+            advance(2_000L)
+            await { server.received.size == before + 2 + retry }
+        }
+        assertNoPacketsSent(steps = 5, stepMs = 5_000L)
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -116,12 +140,10 @@ class MoshSspPowerTest {
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
         Thread.sleep(SETTLE_MS)
 
+        // With a frozen virtual clock, sending without advancing time proves immediate sync.
         val before = server.received.size
-        val startedAt = System.nanoTime()
         transport.setPowerState(MoshPowerState.FOREGROUND)
         await { server.received.size > before }
-        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-        assertTrue("$elapsedMs ms", elapsedMs < 1_000)
 
         val sync = server.received[before]
         assertEquals(2L, sync.instruction.ackNum)
@@ -150,12 +172,24 @@ class MoshSspPowerTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun nat_sendsOnlyItsKeepAlive() {
-        val transport = connected(MoshTimings(heartbeatMs = 50, natKeepAliveMs = 1_000))
+        val transport = connected(MoshTimings(heartbeatMs = 3_000, natKeepAliveMs = 60_000))
         transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
-        val sent = packetsWithin(2_500) { server.send(2, 3, screen("data")) }
-        assertTrue("$sent packets", sent in 2..3)
+        val before = server.received.size
+        server.send(2, 3, screen("data"))
+        await { listener.output.endsWith("data") }
+
+        // Quiet until the full NAT keep-alive interval elapses (not on the 3 s heartbeat).
+        advance(59_999L)
+        Thread.sleep(SETTLE_MS)
+        assertEquals(before, server.received.size)
+
+        advance(1L)
+        await { server.received.size == before + 1 }
         // Which carries the acknowledgement.
         assertEquals(3L, server.received.last().instruction.ackNum)
+
+        advance(60_000L)
+        await { server.received.size == before + 2 }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -163,14 +197,24 @@ class MoshSspPowerTest {
         assertEquals(60_000L, MoshTimings().natKeepAliveMs)
         val transport = connected()
         transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
-        assertEquals(0, packetsWithin(4_000))
+        val before = server.received.size
+        advance(59_999L)
+        Thread.sleep(SETTLE_MS)
+        assertEquals(before, server.received.size)
+
+        advance(1L)
+        await { server.received.size == before + 1 }
     }
 
     @Test(timeout = TIMEOUT_MS)
     fun always_keepsTheHeartbeat() {
-        val transport = connected(MoshTimings(heartbeatMs = 100))
+        val transport = connected(MoshTimings(heartbeatMs = 3_000))
         transport.setPowerState(MoshPowerState.BACKGROUND_ALWAYS)
-        assertTrue(packetsWithin(1_000) >= 4)
+        repeat(4) {
+            val before = server.received.size
+            advance(3_000L)
+            await { server.received.size > before }
+        }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -178,7 +222,7 @@ class MoshSspPowerTest {
         val transport = connected()
         // Server packet with empty diff sets peerTimestamp without scheduling an ack.
         server.send(2, 2)
-        Thread.sleep(50)
+        Thread.sleep(SETTLE_MS)
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
         val before = server.received.size
         transport.setPowerState(MoshPowerState.FOREGROUND)
@@ -188,24 +232,12 @@ class MoshSspPowerTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun deepSleep_hopsPortAndDropsStalePeerTimestampOnWake() {
-        val clock = AtomicLong(10_000L)
-        val t = MoshSspTransport(
-            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
-            startupCommand = "",
-            initialPowerState = MoshPowerState.FOREGROUND,
-            timings = MoshTimings(),
-            clockMs = clock::get,
-        )
-        transport = t
-        t.start(80, 24, listener)
-        server.awaitFirst()
-        server.send(0, 1, screen("hello"))
-        await { t.statusFlow.value.state == MoshConnectionState.CONNECTED }
+        val t = connected()
         val portBeforeSleep = server.received.last().from
 
         t.setPowerState(MoshPowerState.BACKGROUND_ECO)
         // Server sends a packet right before suspend while in BACKGROUND_ECO (sets peerTimestamp/lastHeardAt).
-        server.send(1, 2, screen("pre-sleep"))
+        server.send(2, 3, screen("pre-sleep"))
         await { listener.output.endsWith("pre-sleep") }
 
         // Simulate 2 minutes of Android deep sleep (CLOCK_BOOTTIME advances while wall/awake time does not).
@@ -252,6 +284,9 @@ class MoshSspPowerTest {
 
     private companion object {
         const val TIMEOUT_MS = 20_000L
-        const val SETTLE_MS = 300L
+        const val ACK_DELAY_MS = 100L
+        const val SEND_INTERVAL_MS = 250L
+        const val SETTLE_MS = 40L
+        const val STEP_SETTLE_MS = 10L
     }
 }
