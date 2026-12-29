@@ -6,6 +6,8 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The terminal's typeface: the bundled JetBrainsMono Nerd Font, or a font file the user picked
@@ -32,14 +34,18 @@ object TerminalFont {
     @Volatile
     private var cache: Pair<String, Typeface>? = null
 
-    private fun customFile(ctx: Context) = File(ctx.filesDir, "terminal/font.ttf")
+    private val commitLock = Any()
+    private val operationGen = AtomicLong(0L)
+
+    private fun customFile(ctx: Context) = File(ctx.applicationContext.filesDir, "terminal/font.ttf")
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** Display name of the picked font, or null when the bundled one is in use. */
-    fun customName(ctx: Context): String? =
+    fun customName(ctx: Context): String? = synchronized(commitLock) {
         if (customFile(ctx).isFile) prefs(ctx).getString(KEY_CUSTOM_NAME, null) ?: "font.ttf" else null
+    }
 
     /**
      * The typeface to draw with. Same instance until the font changes, so callers can compare
@@ -78,16 +84,45 @@ object TerminalFont {
     }
 
     /** Copies [uri] in and validates it; call off the main thread. Keeps the old font on failure. */
-    fun import(ctx: Context, uri: Uri): ImportResult {
-        val target = customFile(ctx)
-        target.parentFile?.mkdirs()
-        val staging = File(target.parentFile, "font.ttf.new")
+    fun import(ctx: Context, uri: Uri, isCancelled: () -> Boolean = { false }): ImportResult {
+        val appCtx = ctx.applicationContext
+        val target = customFile(appCtx)
+        return importStream(
+            target = target,
+            openStream = { appCtx.contentResolver.openInputStream(uri) },
+            validate = { staging ->
+                val typeface = runCatching { Typeface.Builder(staging).build() }.getOrNull()
+                    ?: return@importStream ImportResult.Unreadable
+                if (isMonospaceTypeface(typeface)) ImportResult.Ok else ImportResult.NotMonospace
+            },
+            onCommit = {
+                prefs(appCtx).edit().putString(KEY_CUSTOM_NAME, displayName(appCtx, uri)).apply()
+            },
+            isCancelled = isCancelled,
+        )
+    }
+
+    internal fun importStream(
+        target: File,
+        openStream: () -> InputStream?,
+        validate: (File) -> ImportResult,
+        onCommit: () -> Unit,
+        isCancelled: () -> Boolean = { false },
+    ): ImportResult {
+        val gen = operationGen.incrementAndGet()
+        val dir = target.parentFile ?: return ImportResult.Unreadable
+        dir.mkdirs()
+        var staging: File? = null
         try {
-            val copied = ctx.contentResolver.openInputStream(uri)?.use { input ->
-                staging.outputStream().use { out ->
+            if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
+            val temp = File.createTempFile("font-", ".new", dir)
+            staging = temp
+            val copied = openStream()?.use { input ->
+                temp.outputStream().use { out ->
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
                     while (true) {
+                        if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
                         val n = input.read(buffer)
                         if (n < 0) break
                         total += n
@@ -97,24 +132,39 @@ object TerminalFont {
                 }
                 true
             } ?: false
-            if (!copied || staging.length() == 0L) return ImportResult.Unreadable
-            val typeface = runCatching { Typeface.Builder(staging).build() }.getOrNull()
-                ?: return ImportResult.Unreadable
-            if (!isMonospaceTypeface(typeface)) return ImportResult.NotMonospace
-            if (!staging.renameTo(target)) return ImportResult.Unreadable
-            prefs(ctx).edit().putString(KEY_CUSTOM_NAME, displayName(ctx, uri)).apply()
+            if (!copied || temp.length() == 0L) return ImportResult.Unreadable
+            if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
+            val validation = validate(temp)
+            if (validation != ImportResult.Ok) return validation
+            synchronized(commitLock) {
+                if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
+                if (!temp.renameTo(target)) return ImportResult.Unreadable
+                cache = null
+                onCommit()
+            }
             return ImportResult.Ok
         } catch (_: Exception) {
             return ImportResult.Unreadable
         } finally {
-            staging.delete()
+            staging?.delete()
         }
     }
 
     /** Back to the bundled JetBrainsMono Nerd Font. */
     fun reset(ctx: Context) {
-        customFile(ctx).delete()
-        prefs(ctx).edit().remove(KEY_CUSTOM_NAME).apply()
+        val appCtx = ctx.applicationContext
+        resetTarget(customFile(appCtx)) {
+            prefs(appCtx).edit().remove(KEY_CUSTOM_NAME).apply()
+        }
+    }
+
+    internal fun resetTarget(target: File, onReset: () -> Unit) {
+        synchronized(commitLock) {
+            operationGen.incrementAndGet()
+            target.delete()
+            cache = null
+            onReset()
+        }
     }
 
     private fun displayName(ctx: Context, uri: Uri): String? = runCatching {
