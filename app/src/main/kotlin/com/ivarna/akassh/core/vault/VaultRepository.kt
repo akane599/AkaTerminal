@@ -1,6 +1,5 @@
 package com.ivarna.akassh.core.vault
 
-import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -290,18 +289,4 @@ internal fun replaceVaultFile(
         syncFile(target)
     }
     target.toAbsolutePath().parent?.let(syncDirectory)
-}
-
-/** The app's one vault, `filesDir/vault/vault.enc`, encrypted under the Android Keystore. */
-object VaultHolder {
-    @Volatile
-    private var instance: VaultRepository? = null
-
-    /** Cheap enough for the main thread: nothing is read before [VaultRepository.unlock]. */
-    fun get(context: Context): VaultRepository = instance ?: synchronized(this) {
-        instance ?: VaultRepository(
-            vaultFile = File(context.applicationContext.filesDir, "vault/vault.enc"),
-            cipher = AndroidKeystoreVaultCipher(),
-        ).also { instance = it }
-    }
 }

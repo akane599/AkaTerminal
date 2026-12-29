@@ -1,21 +1,25 @@
 package com.ivarna.akassh.core.runtime
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import androidx.annotation.MainThread
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
+import com.ivarna.akassh.core.service.AppExit
 import com.ivarna.akassh.core.service.ConnectionService
+import com.ivarna.akassh.core.service.ConnectionServiceHost
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.ssh.CryptoBootstrap
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnectionManager
 import com.ivarna.akassh.core.ssh.SshShellTransport
 import com.ivarna.akassh.core.terminal.SessionRegistry
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.tunnel.TunnelManager
-import com.ivarna.akassh.core.tunnel.TunnelManagerHolder
 import com.ivarna.akassh.core.utils.BatteryPreferences
-import com.ivarna.akassh.core.vault.VaultHolder
+import com.ivarna.akassh.core.vault.AndroidKeystoreVaultCipher
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +34,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import java.io.File
 
 /** The app's connections and what keeps them going, created once and shared by all screens and the service. */
 object AppRuntime {
@@ -58,14 +63,18 @@ object AppRuntime {
     private val tunnelStarts = SupervisorJob(scope.coroutineContext.job)
     private var isInitialized = false
 
+    @Volatile
+    private var launchActivityClass: Class<out Activity>? = null
+
     // A flow, so that the app lock can wait for the last one.
     private val activeSftpTransfers = MutableStateFlow(0)
 
     val activeSftpTransferCount: Int get() = activeSftpTransfers.value
 
-    /** Called by the Application; later calls do nothing. */
+    /** Called by the Application; later calls do nothing beyond recording [launchActivity] if provided. */
     @MainThread
-    fun initialize(context: Context) {
+    fun initialize(context: Context, launchActivity: Class<out Activity>? = null) {
+        if (launchActivity != null) launchActivityClass = launchActivity
         if (isInitialized) return
         isInitialized = true
         appContext = context.applicationContext
@@ -73,13 +82,18 @@ object AppRuntime {
         // Loading BouncyCastle would hold up the start. Whoever connects first waits for it.
         scope.launch { CryptoBootstrap.ensureInitialized() }
 
-        vault = VaultHolder.get(appContext)
+        vault = VaultRepository(
+            vaultFile = File(appContext.filesDir, "vault/vault.enc"),
+            cipher = AndroidKeystoreVaultCipher(),
+        )
         ssh = SshConnectionManager(vault, onDeadSessionDetected = ::onDeadSession)
         interactionBridge = SshInteractionBridge()
-        tunnels = TunnelManagerHolder.getOrCreate {
-            TunnelManager(ssh, onActiveCountChanged = { syncService(appContext) })
-        }
-        sftp = SftpRepository(ssh)
+        tunnels = TunnelManager(
+            connector = ssh,
+            onActiveCountChanged = { syncService(appContext) },
+            cleanupScope = scope,
+        )
+        sftp = SftpRepository(ssh, cleanupScope = scope)
         sessions = SessionRegistry(
             vault = vault,
             scope = scope,
@@ -107,6 +121,27 @@ object AppRuntime {
             },
         )
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
+        ConnectionService.registerHost(
+            object : ConnectionServiceHost {
+                override fun liveSessionCount(): Int = sessions.liveSessionCount
+                override fun liveTunnelCount(): Int = tunnels.activeCount
+                override fun liveTransferCount(): Int = activeSftpTransferCount
+                override fun isWakeLockHeld(): Boolean = TerminalWakeLock.held.value
+                override fun toggleWakeLock(context: Context) = TerminalWakeLock.toggle(context)
+                override fun releaseWakeLock() = TerminalWakeLock.release()
+                override fun createLaunchIntent(context: Context): Intent? =
+                    launchActivityClass?.let { Intent(context, it) }
+            },
+        )
+        AppExit.registerRuntimeHandler(
+            object : AppExit.RuntimeHandler {
+                override fun releaseWakeLock() = TerminalWakeLock.release()
+                override fun stopTunnels() = stopAllTunnels()
+                override fun closeSessions(app: Context) = sessions.closeAll(app)
+                override fun closeConnections() = ssh.closeAll()
+                override fun lockVault() = vault.lock()
+            },
+        )
         powerMonitor.start(appContext)
         scope.launch(Dispatchers.Main) {
             vault.state.map { it is VaultState.Unlocked }.distinctUntilChanged().filter { it }.collect {

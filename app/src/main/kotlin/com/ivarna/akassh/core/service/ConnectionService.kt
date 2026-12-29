@@ -12,10 +12,18 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.ivarna.akassh.MainActivity
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.runtime.AppRuntime
-import com.ivarna.akassh.core.terminal.TerminalWakeLock
+
+/** Supplies live connection counts, wakelock actions, and launcher intent so [ConnectionService] stays acyclic. */
+interface ConnectionServiceHost {
+    fun liveSessionCount(): Int
+    fun liveTunnelCount(): Int
+    fun liveTransferCount(): Int
+    fun isWakeLockHeld(): Boolean
+    fun toggleWakeLock(context: Context)
+    fun releaseWakeLock()
+    fun createLaunchIntent(context: Context): Intent?
+}
 
 /**
  * Keeps terminal sessions, tunnels and file transfers alive behind a notification while the app is in the background.
@@ -26,12 +34,16 @@ class ConnectionService : Service() {
     private var stoppedAtSeq: Long? = null
 
     private inner class PlatformActions(private val startId: Int) : ConnectionServiceCommands.Actions {
-        override fun liveSessionCount(): Int = AppRuntime.sessions.liveSessionCount
-        override fun liveTunnelCount(): Int = AppRuntime.tunnels.activeCount
-        override fun liveTransferCount(): Int = AppRuntime.activeSftpTransferCount
+        override fun liveSessionCount(): Int = host?.liveSessionCount() ?: 0
+        override fun liveTunnelCount(): Int = host?.liveTunnelCount() ?: 0
+        override fun liveTransferCount(): Int = host?.liveTransferCount() ?: 0
         override fun exitAll() = AppExit.exitAll(this@ConnectionService)
-        override fun toggleWakeLock() = TerminalWakeLock.toggle(this@ConnectionService)
-        override fun releaseWakeLock() = TerminalWakeLock.release()
+        override fun toggleWakeLock() {
+            host?.toggleWakeLock(this@ConnectionService)
+        }
+        override fun releaseWakeLock() {
+            host?.releaseWakeLock()
+        }
 
         override fun stop() {
             if (state.consumePendingForegroundStart()) {
@@ -77,7 +89,7 @@ class ConnectionService : Service() {
     }
 
     override fun onDestroy() {
-        state.onDestroy(stoppedAtSeq) { TerminalWakeLock.release() }
+        state.onDestroy(stoppedAtSeq) { host?.releaseWakeLock() }
         super.onDestroy()
     }
 
@@ -95,20 +107,15 @@ class ConnectionService : Service() {
     }
 
     private fun createNotification(sessions: Int, tunnels: Int, transfers: Int): Notification {
-        val isHeld = TerminalWakeLock.held.value
+        val isHeld = host?.isWakeLockHeld() == true
         val summary = ConnectionServiceCommands.summary(sessions, tunnels, transfers)
-        val open = Intent(this, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        // Going anywhere else would close the file browser, and end the transfer with it.
-        if (transfers == 0) {
-            val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
-            open.putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
-        }
+        val open = buildLaunchIntent(this, host, sessions, transfers)
+        val contentIntent = open?.let { PendingIntent.getActivity(this, 0, it, PENDING_INTENT_FLAGS) }
         return configureNotification(
             builder = NotificationCompat.Builder(this, CHANNEL_ID),
             title = getString(R.string.terminal_notification_title),
             text = if (isHeld) getString(R.string.terminal_notification_wakelock_held, summary) else summary,
-            contentIntent = PendingIntent.getActivity(this, 0, open, PENDING_INTENT_FLAGS),
+            contentIntent = contentIntent,
             exitLabel = getString(R.string.terminal_notification_exit),
             exitIntent = commandIntent(ACTION_EXIT),
             wakeLockLabel = getString(if (isHeld) R.string.terminal_wakelock_release else R.string.terminal_wakelock_hold),
@@ -145,17 +152,47 @@ class ConnectionService : Service() {
 
         private val state = ConnectionServiceState()
 
+        @Volatile
+        private var host: ConnectionServiceHost? = null
+
+        fun registerHost(host: ConnectionServiceHost) {
+            this.host = host
+        }
+
+        internal fun resetHostForTest() {
+            host = null
+        }
+
+        internal fun buildLaunchIntent(
+            context: Context,
+            host: ConnectionServiceHost?,
+            sessions: Int,
+            transfers: Int,
+        ): Intent? {
+            val open = (host?.createLaunchIntent(context)
+                ?: context.packageManager?.getLaunchIntentForPackage(context.packageName))
+                ?: return null
+            open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            // Going anywhere else would close the file browser, and end the transfer with it.
+            if (transfers == 0) {
+                val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
+                open.putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
+            }
+            return open
+        }
+
         /** Starts, updates or stops the service for that many open connections. */
         fun sync(ctx: Context, sessions: Int, tunnels: Int, transfers: Int = 0) {
-            val update = intent(ctx)
-                .putExtra(EXTRA_SESSION_COUNT, sessions)
-                .putExtra(EXTRA_TUNNEL_COUNT, tunnels)
-                .putExtra(EXTRA_TRANSFER_COUNT, transfers)
+            val update = intent(ctx).apply {
+                putExtra(EXTRA_SESSION_COUNT, sessions)
+                putExtra(EXTRA_TUNNEL_COUNT, tunnels)
+                putExtra(EXTRA_TRANSFER_COUNT, transfers)
+            }
             val isNeeded = sessions + tunnels + transfers > 0
             try {
                 state.sync(
                     isNeeded = isNeeded,
-                    releaseWakeLock = TerminalWakeLock::release,
+                    releaseWakeLock = { host?.releaseWakeLock() },
                     startService = { ctx.startService(update) },
                     startForegroundService = { ctx.startForegroundService(update) },
                     stopService = { ctx.stopService(update) },

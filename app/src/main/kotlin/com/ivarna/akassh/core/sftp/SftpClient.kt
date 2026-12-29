@@ -9,6 +9,7 @@ import com.ivarna.akassh.core.vault.HostProfile
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -90,11 +91,16 @@ internal interface SftpChannelApi : Closeable {
 class SftpRepository internal constructor(
     private val connector: SshConnector,
     private val ioDispatcher: CoroutineDispatcher,
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     private val openChannel: (SshSessionLease, SshConnectOptions) -> SftpChannelApi,
 ) {
-    constructor(connector: SshConnector) : this(
+    constructor(
+        connector: SshConnector,
+        cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) : this(
         connector,
         Dispatchers.IO,
+        cleanupScope,
         { lease, options -> JschSftpChannel(lease, options.connectTimeoutMs) },
     )
 
@@ -108,7 +114,9 @@ class SftpRepository internal constructor(
         var session: SftpSession? = null
         try {
             // Stored from inside: a cancellation at the last moment would drop a returned session.
-            withContext(ioDispatcher) { session = SftpSession(lease, openChannel(lease, options), ioDispatcher) }
+            withContext(ioDispatcher) {
+                session = SftpSession(lease, openChannel(lease, options), ioDispatcher, cleanupScope)
+            }
             return checkNotNull(session)
         } catch (e: Throwable) {
             session?.close() ?: lease.close()
@@ -128,6 +136,7 @@ class SftpSession internal constructor(
     private val lease: SshSessionLease,
     private val channel: SftpChannelApi,
     private val ioDispatcher: CoroutineDispatcher,
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) : Closeable {
 
     private val isClosed = AtomicBoolean()
@@ -268,7 +277,7 @@ class SftpSession internal constructor(
      * may never end on its own, on a dead connection.
      */
     fun closeAfterCancelling(timeoutMs: Long = CLEANUP_TIMEOUT_MS) {
-        CoroutineScope(ioDispatcher).launch {
+        cleanupScope.launch(ioDispatcher) {
             withTimeoutOrNull(timeoutMs) { mutex.withLock { } }
             close()
         }
@@ -277,7 +286,7 @@ class SftpSession internal constructor(
     /** Returns at once, also on the main thread; a running operation fails. */
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
-        CoroutineScope(ioDispatcher).launch {
+        cleanupScope.launch(ioDispatcher) {
             try {
                 runCatching { channel.close() }
             } finally {

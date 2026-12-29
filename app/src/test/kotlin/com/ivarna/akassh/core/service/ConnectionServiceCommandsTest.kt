@@ -1,16 +1,26 @@
 package com.ivarna.akassh.core.service
 
+import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import androidx.core.app.NotificationCompat
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_EXIT
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_TOGGLE_WAKELOCK
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionServiceCommandsTest {
+
+    @After
+    fun tearDown() {
+        ConnectionService.resetHostForTest()
+    }
 
     private class Recorder(
         private val sessions: Int,
@@ -233,5 +243,34 @@ class ConnectionServiceCommandsTest {
             stopService = { events += "stopService" },
         )
         assertEquals(listOf("syncRelease", "startService"), events)
+    }
+
+    @Test
+    fun `buildLaunchIntent delegates to ConnectionServiceHost without depending on MainActivity`() {
+        var createdIntent: Intent? = null
+        val host = object : ConnectionServiceHost {
+            override fun liveSessionCount() = 1
+            override fun liveTunnelCount() = 0
+            override fun liveTransferCount() = 0
+            override fun isWakeLockHeld() = false
+            override fun toggleWakeLock(context: Context) {}
+            override fun releaseWakeLock() {}
+            override fun createLaunchIntent(context: Context): Intent {
+                return Intent().also { createdIntent = it }
+            }
+        }
+        val ctx = ContextWrapper(null)
+
+        val resolved = ConnectionService.buildLaunchIntent(ctx, host, sessions = 1, transfers = 0)
+        assertSame(createdIntent, resolved)
+
+        val fallback = ConnectionService.buildLaunchIntent(ctx, host = null, sessions = 0, transfers = 0)
+        assertNull(fallback)
+    }
+
+    @Test
+    fun `sync before host registration does not throw when counts are zero`() {
+        ConnectionService.resetHostForTest()
+        ConnectionService.sync(ContextWrapper(null), sessions = 0, tunnels = 0, transfers = 0)
     }
 }

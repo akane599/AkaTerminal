@@ -453,6 +453,54 @@ class SshConnectionPoolTest {
         return found
     }
 
+    @Test
+    fun connectLocks_evictsIdleEntriesAfterConnectCompletesOrFails() = runTest {
+        val hosts = (1..20).map { host("h$it") }
+        val failingHost = host("fail")
+        val lookup = FakeLookup(*(hosts + failingHost).toTypedArray())
+
+        for (h in hosts) {
+            val lease = acquire(h, lookup)
+            lease.close()
+        }
+
+        dialer.beforeConnected = { if (it.id == "fail") throw IOException("refused") }
+        try {
+            acquire(failingHost, lookup)
+            org.junit.Assert.fail("Expected failing dial to throw")
+        } catch (_: IOException) {
+        } finally {
+            dialer.beforeConnected = {}
+        }
+
+        // Concurrent acquires for the same host still serialize on one lock and evict when all waiters exit.
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        dialer.beforeConnected = {
+            started.complete(Unit)
+            gate.await()
+        }
+        val first = async { acquire(a, FakeLookup(a)) }
+        started.await()
+        val second = async { acquire(a, FakeLookup(a)) }
+        val cancelledWaiter = async { acquire(a, FakeLookup(a)) }
+        testScheduler.runCurrent()
+        cancelledWaiter.cancel()
+        gate.complete(Unit)
+        val lease1 = first.await()
+        val lease2 = second.await()
+        assertEquals(listOf("a"), dialer.dialed.filter { it == "a" })
+        lease1.close()
+        lease2.close()
+        dialer.beforeConnected = {}
+
+        val field = SshConnectionManager::class.java.getDeclaredField("connectLocks").apply {
+            isAccessible = true
+        }
+        val lockMap = field.get(manager) as Map<*, *>
+        assertEquals("Idle connectLocks entries should be evicted", 0, lockMap.size)
+    }
+
     private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
         manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 

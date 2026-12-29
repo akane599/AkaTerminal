@@ -11,11 +11,16 @@ import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -50,6 +55,41 @@ class SftpRepositoryTest {
         assertEquals(1, lease.closeCount)
         assertFalse(session.isConnected)
         assertFails { session.pwd() }
+    }
+
+    @Test
+    fun `close and closeAfterCancelling run teardown inside the injected cleanupScope`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val cleanupScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val firstLease = FakeLease(host("web"))
+        val firstChannel = FakeSftp()
+        val firstRepo = SftpRepository(FakeConnector(firstLease), dispatcher, cleanupScope) { _, _ -> firstChannel }
+        val firstSession = firstRepo.open(host("web"), FakeLookup(), FakeInteraction())
+
+        firstSession.close()
+        assertTrue("close() must launch on cleanupScope", cleanupScope.coroutineContext.job.children.any())
+        assertEquals(0, firstChannel.closeCount)
+
+        advanceUntilIdle()
+        assertEquals(1, firstChannel.closeCount)
+        assertEquals(1, firstLease.closeCount)
+
+        val secondLease = FakeLease(host("web"))
+        val secondChannel = FakeSftp()
+        val secondRepo = SftpRepository(FakeConnector(secondLease), dispatcher, cleanupScope) { _, _ -> secondChannel }
+        val secondSession = secondRepo.open(host("web"), FakeLookup(), FakeInteraction())
+
+        secondSession.closeAfterCancelling(timeoutMs = 100L)
+        assertTrue(
+            "closeAfterCancelling() must launch on cleanupScope",
+            cleanupScope.coroutineContext.job.children.any(),
+        )
+        assertEquals(0, secondChannel.closeCount)
+
+        advanceUntilIdle()
+        assertEquals(1, secondChannel.closeCount)
+        assertEquals(1, secondLease.closeCount)
+        cleanupScope.cancel()
     }
 
     @Test

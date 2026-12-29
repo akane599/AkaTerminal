@@ -57,10 +57,14 @@ class TunnelManager internal constructor(
     private val onActiveCountChanged: (Int) -> Unit,
     private val forwarder: TunnelForwarder,
     private val ioDispatcher: CoroutineDispatcher,
-    private val clock: () -> Long,
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    constructor(connector: SshConnector, onActiveCountChanged: (Int) -> Unit = {}) :
-        this(connector, onActiveCountChanged, JschForwarder, Dispatchers.IO, System::currentTimeMillis)
+    constructor(
+        connector: SshConnector,
+        onActiveCountChanged: (Int) -> Unit = {},
+        cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) : this(connector, onActiveCountChanged, JschForwarder, Dispatchers.IO, cleanupScope, System::currentTimeMillis)
 
     private val lock = Any()
 
@@ -174,8 +178,8 @@ class TunnelManager internal constructor(
         if (lost.isEmpty()) return
         notifyActiveCount()
         // Frees the listening ports.
-        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
-            lost.forEach { tunnel -> launch { tunnel.release() } }
+        lost.forEach { tunnel ->
+            cleanupScope.launch(ioDispatcher) { tunnel.release() }
         }
     }
 
@@ -282,14 +286,4 @@ class TunnelManager internal constructor(
         fun describe(error: Exception): String =
             error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
     }
-}
-
-/** Keeps the app's one [TunnelManager], so that tunnels outlive the screen they were started from. */
-object TunnelManagerHolder {
-    @Volatile
-    var instance: TunnelManager? = null
-        private set
-
-    @Synchronized
-    fun getOrCreate(create: () -> TunnelManager): TunnelManager = instance ?: create().also { instance = it }
 }

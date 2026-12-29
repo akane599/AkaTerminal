@@ -102,7 +102,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppRuntime.initialize(this)
+        AppRuntime.initialize(this, MainActivity::class.java)
         updateSecureFlag()
         lifecycleScope.launch {
             AppExit.finishRequests.collect { finishAndRemoveTask() }

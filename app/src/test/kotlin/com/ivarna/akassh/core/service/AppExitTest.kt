@@ -1,9 +1,23 @@
 package com.ivarna.akassh.core.service
 
+import android.content.Context
+import android.content.ContextWrapper
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class AppExitTest {
+
+    @After
+    fun tearDown() {
+        AppExit.resetRuntimeHandlerForTest()
+    }
 
     private class Recorder(private val failing: Set<String> = emptySet()) : AppExit.Actions {
         val calls = mutableListOf<String>()
@@ -44,5 +58,43 @@ class AppExitTest {
             AppExit.run(recorder)
             assertEquals("failing: $failing", steps, recorder.calls)
         }
+    }
+
+    @Test
+    fun `exitAll delegates to registered runtime handler without requiring AppRuntime`() = runTest {
+        val calls = mutableListOf<String>()
+        var capturedContext: Context? = null
+        val appContext = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        AppExit.registerRuntimeHandler(
+            object : AppExit.RuntimeHandler {
+                override fun releaseWakeLock() { calls += "wakelock" }
+                override fun stopTunnels() { calls += "tunnels" }
+                override fun closeSessions(app: Context) {
+                    capturedContext = app
+                    calls += "sessions"
+                }
+                override fun closeConnections() { calls += "connections" }
+                override fun lockVault() { calls += "vault" }
+            },
+        )
+        val finishDeferred = async(UnconfinedTestDispatcher(testScheduler)) { AppExit.finishRequests.first() }
+
+        AppExit.exitAll(appContext)
+
+        finishDeferred.await()
+        assertEquals(listOf("wakelock", "tunnels", "sessions", "connections", "vault"), calls)
+        assertSame(appContext, capturedContext)
+    }
+
+    @Test
+    fun `exitAll before handler registration is safe and still requests UI finish`() = runTest {
+        AppExit.resetRuntimeHandlerForTest()
+        val finishDeferred = async(UnconfinedTestDispatcher(testScheduler)) { AppExit.finishRequests.first() }
+
+        AppExit.exitAll(ContextWrapper(null))
+
+        finishDeferred.await()
     }
 }

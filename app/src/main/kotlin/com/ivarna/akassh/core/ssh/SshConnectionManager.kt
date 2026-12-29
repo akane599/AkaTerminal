@@ -23,7 +23,6 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.SocketTimeoutException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -114,7 +113,8 @@ class SshConnectionManager internal constructor(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /** Per host: held while connecting, so that a second user waits for the first one's connection. */
-    private val connectLocks = ConcurrentHashMap<String, Mutex>()
+    private val connectLocksLock = Any()
+    private val connectLocks = HashMap<String, RefCountedMutex>()
 
     // A plain monitor, as closing a lease can't suspend. Only ever held for a few field accesses.
     private val stateLock = Any()
@@ -275,7 +275,18 @@ class SshConnectionManager internal constructor(
 
     private suspend fun <T> withConnectLock(poolKey: String?, block: suspend () -> T): T {
         if (poolKey == null) return block()
-        return connectLocks.getOrPut(poolKey) { Mutex() }.withLock { block() }
+        val entry = synchronized(connectLocksLock) {
+            connectLocks.getOrPut(poolKey) { RefCountedMutex() }.also { it.waiters++ }
+        }
+        return try {
+            entry.mutex.withLock { block() }
+        } finally {
+            synchronized(connectLocksLock) {
+                if (--entry.waiters == 0 && connectLocks[poolKey] === entry) {
+                    connectLocks.remove(poolKey)
+                }
+            }
+        }
     }
 
     /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
@@ -384,6 +395,11 @@ class SshConnectionManager internal constructor(
         } finally {
             channel.disconnect()
         }
+    }
+
+    private class RefCountedMutex {
+        val mutex = Mutex()
+        var waiters = 0
     }
 
     private class Snapshot(val closeCount: Int, val keepAlivePolicyCount: Int)
