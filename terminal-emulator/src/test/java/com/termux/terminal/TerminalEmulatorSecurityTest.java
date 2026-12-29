@@ -9,6 +9,7 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Security, bounds, correctness, and regression tests for {@link TerminalEmulator},
@@ -313,5 +314,30 @@ public class TerminalEmulatorSecurityTest {
         assertEquals(20, lines.length);
         assertEquals("line20", lines[0]);
         assertEquals("line39", lines[19]);
+    }
+
+    @Test
+    public void bug012_sendMouseEventSgr_usesAsciiDigitsUnderArabicAndPersianLocales() {
+        Locale previous = Locale.getDefault();
+        try {
+            for (Locale locale : new Locale[]{
+                Locale.forLanguageTag("ar-EG"),
+                Locale.forLanguageTag("fa-IR"),
+                Locale.forLanguageTag("tr-TR")
+            }) {
+                Locale.setDefault(locale);
+                RecordingOutput out = new RecordingOutput();
+                TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+                feed(emu, "\u001b[?1000h\u001b[?1006h");
+
+                emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, 12, 5, true);
+                emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, 12, 5, false);
+
+                assertEquals("Locale " + locale + " must emit ASCII digits",
+                    "\u001b[<0;12;5M\u001b[<0;12;5m", out.joinedWrites());
+            }
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 }
