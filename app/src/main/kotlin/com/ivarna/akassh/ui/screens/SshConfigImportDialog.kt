@@ -44,6 +44,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.ImportedConfigEntry
 import com.ivarna.akassh.core.vault.PortForwardRule
@@ -174,10 +175,14 @@ private fun ConfigPreview(
     val entries = import.entries
     var picked by remember(import) { mutableStateOf(entries.map { it.host.id }.toSet()) }
     var defaultUsername by remember(import) { mutableStateOf("") }
+    // Port forwards (especially -R or 0.0.0.0 from Host *) require explicit opt-in.
+    var importTunnels by remember(import) { mutableStateOf(false) }
 
     val included = withJumpHosts(entries, picked)
     val chosen = entries.filter { it.host.id in included }
     val hosts = chosen.map { it.host.withDefaultUsername(defaultUsername) }
+    val tunnelsToImport = selectImportedTunnels(chosen, importTunnels)
+    val availableTunnelCount = chosen.sumOf { it.tunnels.size }
 
     FormDialog(
         title = "Choose hosts",
@@ -193,8 +198,8 @@ private fun ConfigPreview(
                     .padding(AkaSpacing.lg),
             ) {
                 AkaButton(
-                    "Import ${countLabel(hosts.size, "host")}",
-                    onClick = { onImport(hosts, chosen.flatMap { it.tunnels }) },
+                    importButtonLabel(hosts.size, tunnelsToImport.size),
+                    onClick = { onImport(hosts, tunnelsToImport) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = hosts.isNotEmpty() && hosts.none { it.username.isBlank() },
                 )
@@ -217,6 +222,51 @@ private fun ConfigPreview(
                         hint = "The config leaves it out where it's the same as on your computer.",
                         imeAction = ImeAction.Done,
                     )
+                }
+            }
+            if (entries.any { it.tunnels.isNotEmpty() }) {
+                item(key = "tunnels") {
+                    val colors = MaterialTheme.colorScheme
+                    val hasRiskyTunnels = chosen.any { entry -> entry.tunnels.any { tunnelWarnings(it).isNotEmpty() } }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .akaTile(selected = importTunnels)
+                            .toggleable(
+                                value = importTunnels,
+                                role = Role.Checkbox,
+                                onValueChange = { importTunnels = it },
+                            )
+                            .heightIn(min = AkaSpacing.touch)
+                            .padding(horizontal = AkaSpacing.lg, vertical = AkaSpacing.md),
+                        horizontalArrangement = Arrangement.spacedBy(AkaSpacing.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = importTunnels,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = colors.secondary,
+                                checkmarkColor = colors.onSecondary,
+                            ),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AkaSpacing.xxs)) {
+                            Text(
+                                "Import port forwards (${countLabel(availableTunnelCount, "tunnel")})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                if (hasRiskyTunnels) {
+                                    "Review reverse (-R) and network-exposed forwards below. Imported tunnels won't auto-start."
+                                } else {
+                                    "Off by default. Imported tunnels won't auto-start until you enable them in Tunnels."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (hasRiskyTunnels) colors.error else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
             item(key = "summary") {
@@ -288,7 +338,6 @@ private fun EntryRow(
     val colors = MaterialTheme.colorScheme
     val details = listOfNotNull(
         jumpAlias?.let { "via $it" },
-        entry.tunnels.size.takeIf { it > 0 }?.let { countLabel(it, "tunnel") },
         "needed as a jump host".takeIf { isRequired },
     )
     Row(
@@ -320,6 +369,14 @@ private fun EntryRow(
                     details.joinToString(", "),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.secondary,
+                )
+            }
+            entry.tunnels.forEach { rule ->
+                val hasWarnings = tunnelWarnings(rule).isNotEmpty()
+                Text(
+                    formatTunnelPreview(rule),
+                    style = CodeStyle,
+                    color = if (hasWarnings) colors.error else colors.onSurfaceVariant,
                 )
             }
             if (entry.identityFiles.isNotEmpty()) {
@@ -357,6 +414,54 @@ private fun SshConfigWarning.describe(): String {
 }
 
 internal fun countLabel(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
+
+private val LOOPBACK_BIND_ADDRESSES = setOf("127.0.0.1", "localhost", "::1", "[::1]")
+
+/** True when [bindAddress] exposes the listener beyond loopback (e.g. `0.0.0.0`, `*`, `::`, LAN IP). */
+internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean {
+    val trimmed = bindAddress.trim().lowercase()
+    if (trimmed.isEmpty()) return direction == ForwardDirection.REMOTE
+    return trimmed !in LOOPBACK_BIND_ADDRESSES
+}
+
+/** Security warnings for an imported port-forward rule; empty for plain loopback -L/-D rules. */
+internal fun tunnelWarnings(rule: PortForwardRule): List<String> = buildList {
+    if (rule.direction == ForwardDirection.REMOTE) {
+        add("reverse forward: exposes device port")
+    }
+    if (isNonLoopbackBind(rule.bindAddress, rule.direction)) {
+        val target = rule.bindAddress.trim().ifEmpty { "server default" }
+        add("exposed on $target")
+    }
+}
+
+/** One-line preview of an imported tunnel showing direction, bind/target, and any security warnings. */
+internal fun formatTunnelPreview(rule: PortForwardRule): String {
+    val warnings = tunnelWarnings(rule)
+    return if (warnings.isEmpty()) {
+        rule.summary
+    } else {
+        "${rule.summary} [${warnings.joinToString("; ")}]"
+    }
+}
+
+/**
+ * Tunnels to persist for [chosen] hosts. Tunnels are omitted unless the user explicitly opts in
+ * via [importTunnels], and imported rules always have [PortForwardRule.autoStartWithSession]
+ * cleared so an imported config cannot silently start forwards on first connect.
+ */
+internal fun selectImportedTunnels(
+    chosen: List<ImportedConfigEntry>,
+    importTunnels: Boolean,
+): List<PortForwardRule> =
+    if (!importTunnels) emptyList() else chosen.flatMap { it.tunnels }.map { it.copy(autoStartWithSession = false) }
+
+internal fun importButtonLabel(hostCount: Int, tunnelCount: Int): String =
+    if (tunnelCount > 0) {
+        "Import ${countLabel(hostCount, "host")}, ${countLabel(tunnelCount, "tunnel")}"
+    } else {
+        "Import ${countLabel(hostCount, "host")}"
+    }
 
 /** Far beyond any real config, but keeps a wrongly chosen video out of memory. */
 private const val MAX_CONFIG_BYTES = 1024 * 1024
