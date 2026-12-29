@@ -225,11 +225,20 @@ class SftpSession internal constructor(
     suspend fun delete(path: String, recursive: Boolean = false) = onChannel {
         if (path.isBlank()) throw IOException("No path to delete")
         val target = resolve(path)
+        val pwd = SftpPaths.normalize(channel.pwd())
         // The home directory or one above it: rather a mistake than a wish.
-        if (target == "/" || "${SftpPaths.normalize(channel.pwd())}/".startsWith("$target/")) {
+        if (isProtected(target, pwd)) {
             throw IOException("Refusing to delete $target")
         }
-        deleteEntry(target, recursive)
+        val attributes = channel.lstat(target)
+        if (!attributes.isSymlink && attributes.isDirectory) {
+            val realTarget = SftpPaths.normalize(channel.realpath(target))
+            val realPwd = SftpPaths.normalize(channel.realpath(pwd))
+            if (isProtected(realTarget, realPwd)) {
+                throw IOException("Refusing to delete $target")
+            }
+        }
+        deleteEntry(target, recursive, attributes)
     }
 
     /** The start of a file as text, decoding at most [maxBytes]. */
@@ -369,10 +378,14 @@ class SftpSession internal constructor(
         )
     }
 
-    private suspend fun deleteEntry(path: String, recursive: Boolean) {
+    private suspend fun deleteEntry(
+        path: String,
+        recursive: Boolean,
+        knownAttributes: SftpAttributes? = null,
+    ) {
         currentCoroutineContext().ensureActive()
         // Asked again for every directory, as the listing it was found in may be outdated by now.
-        val attributes = channel.lstat(path)
+        val attributes = knownAttributes ?: channel.lstat(path)
         if (attributes.isSymlink || !attributes.isDirectory) {
             channel.rm(path)
             return
@@ -423,6 +436,9 @@ class SftpSession internal constructor(
             SftpPaths.parent(path),
             ".akassh-upload-${UUID.randomUUID().toString().take(8)}.$extension",
         )
+
+        fun isProtected(candidate: String, home: String): Boolean =
+            candidate == "/" || "$home/".startsWith("$candidate/")
 
         /** Names with a slash are not valid, and could lead out of the directory (here or on this device). */
         fun isChild(name: String): Boolean = name.isNotEmpty() && name != "." && name != ".." && '/' !in name

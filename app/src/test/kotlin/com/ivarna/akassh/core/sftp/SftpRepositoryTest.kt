@@ -395,6 +395,27 @@ class SftpRepositoryTest {
         assertTrue("/home/akane/a" in remote.files)
     }
 
+    @Test
+    fun `the home directory and its ancestors are not deleted through an intermediate symlink`() = runTest {
+        remote.file("/home/akane/a")
+        remote.link("/home/akane/parent", "/home")
+        remote.link("/home/akane/root", "/")
+        remote.link("/home/akane/to-home", "/home/akane")
+        val session = open()
+
+        assertFails { session.delete("/home/akane/parent/akane", recursive = true) }
+        assertFails { session.delete("/home/akane/root/home", recursive = true) }
+        assertFails { session.delete("/home/akane/root/home/akane", recursive = true) }
+        assertTrue("/home/akane/a" in remote.files)
+
+        // Deleting a symlink itself that points to home or root removes only the symlink.
+        session.delete("/home/akane/to-home", recursive = true)
+        session.delete("/home/akane/root", recursive = true)
+        assertFalse("/home/akane/to-home" in remote.files)
+        assertFalse("/home/akane/root" in remote.files)
+        assertTrue("/home/akane/a" in remote.files)
+    }
+
     // Preview
 
     @Test
@@ -510,7 +531,7 @@ class SftpRepositoryTest {
         override fun pwd() = "/home/akane"
 
         override fun list(path: String): List<SftpItem> {
-            val dir = follow(path)
+            val dir = resolvePath(path, followLast = true)
             if (!node(dir).isDirectory) throw IOException("$path is not a directory")
             val children = files.filterKeys { it != "/" && it.substringBeforeLast('/').ifEmpty { "/" } == dir }
             val items = listOf(".", "..").map { SftpItem(it, Node(isDirectory = true).attributes()) } +
@@ -520,12 +541,12 @@ class SftpRepositoryTest {
             return items
         }
 
-        override fun stat(path: String) = node(follow(path)).attributes()
+        override fun stat(path: String) = node(resolvePath(path, followLast = true)).attributes()
 
-        override fun lstat(path: String) = node(path).attributes()
+        override fun lstat(path: String) = node(resolvePath(path, followLast = false)).attributes()
 
         override fun openRead(path: String): InputStream {
-            val from = ByteArrayInputStream(node(follow(path)).content)
+            val from = ByteArrayInputStream(node(resolvePath(path, followLast = true)).content)
             openStreams++
             return object : InputStream() {
                 override fun read(): Int = error("Too slow")
@@ -540,7 +561,7 @@ class SftpRepositoryTest {
         }
 
         override fun openWrite(path: String): OutputStream {
-            val target = follow(path)
+            val target = resolvePath(path, followLast = true)
             if (target !in files && !canCreate(target)) throw IOException("$path: Permission denied")
             val node = files.getOrPut(target) { Node() }.also { it.content = ByteArray(0) }
             openStreams++
@@ -553,33 +574,37 @@ class SftpRepositoryTest {
             }
         }
 
-        override fun mkdir(path: String) = dir(path)
+        override fun mkdir(path: String) = dir(resolvePath(path, followLast = false))
 
-        override fun realpath(path: String) = follow(path)
+        override fun realpath(path: String) = resolvePath(path, followLast = true)
 
         override fun chmod(path: String, mode: Int) {
-            node(path).mode = mode
+            node(resolvePath(path, followLast = true)).mode = mode
         }
 
         override fun chown(path: String, uid: Int, gid: Int) {
-            node(path).uid = uid
+            node(resolvePath(path, followLast = true)).uid = uid
         }
 
         override fun rename(oldPath: String, newPath: String) {
+            val from = resolvePath(oldPath, followLast = false)
+            val to = resolvePath(newPath, followLast = false)
             if (!canRename(oldPath, newPath)) throw IOException("$newPath: Failure")
-            files[newPath] = node(oldPath)
-            files.remove(oldPath)
+            files[to] = node(from)
+            files.remove(from)
         }
 
         override fun rm(path: String) {
-            if (node(path).isDirectory) throw IOException("$path is a directory")
-            files.remove(path)
+            val target = resolvePath(path, followLast = false)
+            if (node(target).isDirectory) throw IOException("$path is a directory")
+            files.remove(target)
         }
 
         override fun rmdir(path: String) {
-            if (!node(path).isDirectory) throw IOException("$path is not a directory")
-            if (files.keys.any { it.startsWith("$path/") }) throw IOException("$path is not empty")
-            files.remove(path)
+            val target = resolvePath(path, followLast = false)
+            if (!node(target).isDirectory) throw IOException("$path is not a directory")
+            if (files.keys.any { it.startsWith("$target/") }) throw IOException("$path is not empty")
+            files.remove(target)
         }
 
         override fun close() {
@@ -588,6 +613,30 @@ class SftpRepositoryTest {
 
         private fun node(path: String): Node = files[path] ?: throw FileNotFoundException(path)
 
-        private fun follow(path: String): String = files[path]?.linkTarget ?: path
+        private fun resolvePath(path: String, followLast: Boolean): String {
+            var remaining = SftpPaths.normalize(path).split('/').filter { it.isNotEmpty() }.toMutableList()
+            var current = "/"
+            var hops = 0
+            while (remaining.isNotEmpty()) {
+                val part = remaining.removeAt(0)
+                val next = if (current == "/") "/$part" else "$current/$part"
+                val isLast = remaining.isEmpty()
+                val linkTarget = files[next]?.linkTarget
+                if (linkTarget != null && (!isLast || followLast)) {
+                    if (++hops > 40) throw IOException("Too many levels of symbolic links")
+                    val resolvedTarget = if (linkTarget.startsWith('/')) {
+                        SftpPaths.normalize(linkTarget)
+                    } else {
+                        SftpPaths.join(current, linkTarget)
+                    }
+                    val targetParts = resolvedTarget.split('/').filter { it.isNotEmpty() }
+                    remaining = (targetParts + remaining).toMutableList()
+                    current = "/"
+                } else {
+                    current = next
+                }
+            }
+            return current
+        }
     }
 }
