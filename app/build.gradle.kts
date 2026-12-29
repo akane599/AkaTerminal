@@ -117,6 +117,8 @@ android {
                 // Baseline profiles are off for F-Droid reproducible builds.
                 "**.prof",
                 "assets/dexopt/baseline.prof",
+                // Coroutines debug agent probes are never used in release builds.
+                "DebugProbesKt.bin",
             )
         }
     }
@@ -130,6 +132,12 @@ android {
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+}
+
+configurations.configureEach {
+    // Baseline profiles are disabled in fix-baseline-profiles.gradle for F-Droid reproducible builds,
+    // so omit ProfileInstallerInitializer and exported ProfileInstallReceiver from the merged APK.
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
 }
 
 dependencies {
