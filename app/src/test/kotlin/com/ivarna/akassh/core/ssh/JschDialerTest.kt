@@ -16,6 +16,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -219,5 +221,77 @@ class JschDialerTest {
                 acceptedSocket?.close()
             }
         }
+    }
+
+    @Test
+    fun `multi record DNS connect stays within single overall connectTimeoutMs deadline`() {
+        val addresses = arrayOf(
+            InetAddress.getByName("192.0.2.1"),
+            InetAddress.getByName("192.0.2.2"),
+            InetAddress.getByName("192.0.2.3"),
+            InetAddress.getByName("192.0.2.4"),
+        )
+        var nowNanos = 0L
+        val recordedTimeouts = mutableListOf<Int>()
+        val factory = TrackingSocketFactory(
+            connectTimeoutMs = 10_000,
+            resolveAddresses = { addresses },
+            openSocket = {
+                object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        recordedTimeouts += timeout
+                        nowNanos += timeout * 1_000_000L
+                        throw SocketTimeoutException("blackholed")
+                    }
+                }
+            },
+            nanoTime = { nowNanos },
+        )
+
+        val failure = runCatching { factory.createSocket("multi.example.com", 22) }.exceptionOrNull()
+
+        assertTrue("expected SocketTimeoutException, got $failure", failure is SocketTimeoutException)
+        assertTrue(
+            "total connect timeout ${recordedTimeouts.sum()} ms exceeded 10_000 ms budget ($recordedTimeouts)",
+            recordedTimeouts.sum() <= 10_000,
+        )
+        assertTrue("expected all addresses to get a share of the budget", recordedTimeouts.size == 4)
+    }
+
+    @Test
+    fun `blackholed first DNS record does not starve second record within connectTimeoutMs`() {
+        val first = InetAddress.getByName("192.0.2.1")
+        val second = InetAddress.getByName("192.0.2.2")
+        var nowNanos = 0L
+        val attempted = mutableListOf<Pair<InetAddress, Int>>()
+        val factory = TrackingSocketFactory(
+            connectTimeoutMs = 10_000,
+            resolveAddresses = { arrayOf(first, second) },
+            openSocket = {
+                object : Socket() {
+                    private var connectedAddr: InetAddress? = null
+
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        val addr = (endpoint as InetSocketAddress).address
+                        attempted += addr to timeout
+                        if (addr == first) {
+                            nowNanos += timeout * 1_000_000L
+                            throw SocketTimeoutException("AAAA blackholed")
+                        }
+                        connectedAddr = addr
+                    }
+
+                    override fun getInetAddress(): InetAddress? = connectedAddr
+                }
+            },
+            nanoTime = { nowNanos },
+        )
+
+        factory.createSocket("dualstack.example.com", 22)
+
+        assertEquals(listOf(first, second), attempted.map { it.first })
+        assertTrue("first attempt should leave budget for second: $attempted", attempted[0].second < 10_000)
+        assertTrue("second attempt should still have positive timeout: $attempted", attempted[1].second > 0)
+        assertEquals("192.0.2.2", factory.remoteAddress)
     }
 }

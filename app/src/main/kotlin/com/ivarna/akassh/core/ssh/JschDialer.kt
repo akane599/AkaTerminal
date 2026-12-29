@@ -29,6 +29,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -276,6 +277,9 @@ private class JschLink(
 internal class TrackingSocketFactory(
     private val connectTimeoutMs: Int,
     private val onBeforeConnect: ((Socket, InetAddress) -> Unit)? = null,
+    private val resolveAddresses: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    private val openSocket: () -> Socket = ::Socket,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : SocketFactory {
 
     private var current: Socket? = null
@@ -297,14 +301,33 @@ internal class TrackingSocketFactory(
         private set
 
     override fun createSocket(host: String, port: Int): Socket {
+        val addresses = resolveAddresses(host)
+        if (addresses.isEmpty()) throw IOException("$host has no address")
+        val hasDeadline = connectTimeoutMs > 0
+        val deadlineNanos = if (hasDeadline) nanoTime() + connectTimeoutMs * 1_000_000L else 0L
         var failure: IOException? = null
-        for (address in InetAddress.getAllByName(host)) {
-            val socket = track(Socket())
+        for (index in addresses.indices) {
+            val attemptTimeoutMs = if (hasDeadline) {
+                val remainingMs = (deadlineNanos - nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    val timeout = SocketTimeoutException("Connection to $host:$port timed out")
+                    failure?.let(timeout::addSuppressed)
+                    throw timeout
+                }
+                val remainingAddresses = addresses.size - index
+                ((remainingMs + remainingAddresses - 1) / remainingAddresses)
+                    .coerceIn(1L, remainingMs)
+                    .toInt()
+            } else {
+                0
+            }
+            val address = addresses[index]
+            val socket = track(openSocket())
             try {
                 socket.keepAlive = true
                 socket.tcpNoDelay = true
                 onBeforeConnect?.invoke(socket, address)
-                socket.connect(InetSocketAddress(address, port), connectTimeoutMs)
+                socket.connect(InetSocketAddress(address, port), attemptTimeoutMs)
                 remoteAddress = socket.inetAddress.hostAddress
                 return socket
             } catch (e: IOException) {
