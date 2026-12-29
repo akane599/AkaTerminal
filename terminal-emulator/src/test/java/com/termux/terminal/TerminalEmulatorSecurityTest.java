@@ -394,4 +394,24 @@ public class TerminalEmulatorSecurityTest {
         feed(emu, "\u001bP+q6b4e;6b50\u001b\\");
         assertEquals("\u001bP1+r6b4e=1B5B367E\u001b\\\u001bP1+r6b50=1B5B357E\u001b\\", out.joinedWrites());
     }
+
+    @Test
+    public void bug013_resetClearsSgrEffectAndLastEmittedCodePoint() {
+        // RIS (ESC c) must clear active SGR/protected attributes and REP state.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu, "X\u001b[1;7;8m\u001b[1\"q\u001bc\u001b[3bA");
+        assertEquals("A", emu.getScreen().getTranscriptText());
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 0)));
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 1)));
+
+        // DECSTR (CSI ! p) must clear active SGR attributes.
+        feed(emu, "\u001b[7;8m\u001b[!pB");
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 1)));
+
+        // Direct reset() must clear active SGR attributes.
+        feed(emu, "\u001b[4;7m");
+        emu.reset();
+        feed(emu, "C");
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 2)));
+    }
 }
