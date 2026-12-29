@@ -27,12 +27,7 @@ object SshKeyManager {
     private const val ECDSA_BITS = 256
 
     init {
-        // Appended last, never first: ahead of Android's own providers it would take over TLS and
-        // the keystore. Android already has a cut-down "BC", which stays: JSch's Ed25519 calls
-        // BouncyCastle's classes directly and needs no provider.
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
+        SshCryptoSupport.ensureBouncyCastleProvider()
     }
 
     /**
@@ -42,6 +37,7 @@ object SshKeyManager {
      * @throws JSchException if the key can't be generated
      */
     fun generateKey(name: String, algorithm: KeyAlgorithm, passphrase: String? = null): SshKeyRecord {
+        SshCryptoSupport.ensureBouncyCastleProvider()
         val secret = passphrase?.takeIf { it.isNotEmpty() }
         val keyPair = when (algorithm) {
             KeyAlgorithm.ED25519 -> KeyPair.genKeyPair(JSch(), KeyPair.ED25519)
@@ -63,6 +59,7 @@ object SshKeyManager {
      * as given, so an encrypted key stays encrypted, next to its passphrase.
      */
     fun importPrivateKey(name: String, privateKeyText: String, passphrase: String? = null): KeyImportResult {
+        SshCryptoSupport.ensureBouncyCastleProvider()
         val text = normalize(privateKeyText)
         if (text.isBlank()) return KeyImportResult.InvalidKey("The key is empty")
         if (PUBLIC_KEY.containsMatchIn(text)) {
@@ -81,10 +78,8 @@ object SshKeyManager {
     }
 
     /** OpenSSH's `SHA256:<base64-no-pad>` fingerprint of a public key in SSH wire format. */
-    fun computeSha256Fingerprint(publicKeyBlob: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(publicKeyBlob)
-        return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
-    }
+    fun computeSha256Fingerprint(publicKeyBlob: ByteArray): String =
+        SshCryptoSupport.sha256Fingerprint(publicKeyBlob)
 
     private fun readKey(name: String, text: String, keyPair: KeyPair, passphrase: String?): KeyImportResult {
         val encrypted = keyPair.isEncrypted
@@ -137,4 +132,30 @@ object SshKeyManager {
 
     private val LINE_BREAKING = Regex("[\\p{Cntrl}\\u2028\\u2029]+")
     private val PUBLIC_KEY = Regex("^(ssh-|ecdsa-sha2-|sk-|-----BEGIN (RSA )?PUBLIC KEY|---- BEGIN SSH2 PUBLIC KEY)")
+}
+
+/**
+ * Shared JCA BouncyCastle provider setup and SSH SHA-256 fingerprinting used by both
+ * [SshKeyManager] (`core/vault`) and `CryptoBootstrap` (`core/ssh`).
+ */
+internal object SshCryptoSupport {
+
+    /**
+     * Registers the full BouncyCastle provider last so it never shadows Android's Conscrypt or
+     * Keystore providers. Android's own cut-down `"BC"` stub blocks the name and is replaced.
+     */
+    @Synchronized
+    fun ensureBouncyCastleProvider() {
+        val current = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
+        if (current is BouncyCastleProvider) return
+        val full = BouncyCastleProvider()
+        if (current != null) Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
+        Security.addProvider(full)
+    }
+
+    /** OpenSSH's `SHA256:<base64-no-pad>` fingerprint of a public key in SSH wire format. */
+    fun sha256Fingerprint(publicKeyBlob: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(publicKeyBlob)
+        return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
+    }
 }

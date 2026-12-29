@@ -1,5 +1,7 @@
 package com.ivarna.akassh.core.ssh
 
+import com.ivarna.akassh.core.vault.KeyAlgorithm
+import com.ivarna.akassh.core.vault.SshKeyManager
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -10,6 +12,8 @@ import org.junit.Test
 import java.security.Provider
 import java.security.Security
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import javax.net.ssl.SSLContext
 
 class CryptoBootstrapTest {
@@ -78,6 +82,36 @@ class CryptoBootstrapTest {
             .decode("AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
 
         assertEquals("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU", CryptoBootstrap.sha256Fingerprint(blob))
+        assertEquals(SshKeyManager.computeSha256Fingerprint(blob), CryptoBootstrap.sha256Fingerprint(blob))
+    }
+
+    @Test
+    fun concurrentInitializationWithSshKeyManagerInstallsSingleProviderLast() {
+        Security.removeProvider(name)
+        Security.insertProviderAt(CutDownProvider(), 2)
+
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val start = CountDownLatch(1)
+            val futures = List(4) { index ->
+                pool.submit {
+                    start.await()
+                    if (index % 2 == 0) {
+                        CryptoBootstrap.ensureInitialized()
+                    } else {
+                        SshKeyManager.generateKey("concurrent-$index", KeyAlgorithm.ED25519)
+                    }
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val providers = Security.getProviders()
+        assertEquals(1, providers.count { it.name == name })
+        assertTrue(providers.last() is BouncyCastleProvider)
     }
 
     @Suppress("DEPRECATION")

@@ -1,13 +1,10 @@
 package com.ivarna.akassh.core.ssh
 
+import com.ivarna.akassh.core.vault.SshCryptoSupport
 import com.jcraft.jsch.Cipher
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Signature
 import com.jcraft.jsch.XDH
-import org.bouncycastle.jce.provider.BouncyCastleProvider
-import java.security.MessageDigest
-import java.security.Security
-import java.util.Base64
 
 /** Makes the algorithms modern SSH servers expect available to JSch. */
 object CryptoBootstrap {
@@ -20,14 +17,7 @@ object CryptoBootstrap {
      * Appended last, never first: ahead of Android's Conscrypt it would take over TLS. Android's own
      * "BC" is a cut-down copy that blocks the name, so that one is replaced.
      */
-    @Synchronized
-    fun ensureInitialized() {
-        val current = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
-        if (current is BouncyCastleProvider) return
-        val full = BouncyCastleProvider()
-        if (current != null) Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        Security.addProvider(full)
-    }
+    fun ensureInitialized() = SshCryptoSupport.ensureBouncyCastleProvider()
 
     /**
      * The algorithms out of the modern set that this runtime can't actually run, empty when all is
@@ -50,10 +40,7 @@ object CryptoBootstrap {
     }
 
     /** OpenSSH's `SHA256:<base64-no-pad>` fingerprint of a public key in SSH wire format. */
-    fun sha256Fingerprint(keyBlob: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(keyBlob)
-        return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
-    }
+    fun sha256Fingerprint(keyBlob: ByteArray): String = SshCryptoSupport.sha256Fingerprint(keyBlob)
 
     private val MODERN_ALGORITHMS: List<Pair<String, () -> Unit>> = listOf(
         "ssh-ed25519" to { probeSignature("ssh-ed25519") },
