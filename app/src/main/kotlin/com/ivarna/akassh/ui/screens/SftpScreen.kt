@@ -3,9 +3,6 @@ package com.ivarna.akassh.ui.screens
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
-import android.os.SystemClock
-import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +82,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -115,11 +113,15 @@ import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.sftp.RemoteFileEntry
+import com.ivarna.akassh.core.sftp.SftpOverwritePrompt
 import com.ivarna.akassh.core.sftp.SftpPaths
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.sftp.SftpSession
 import com.ivarna.akassh.core.sftp.SftpSort
-import com.ivarna.akassh.core.sftp.TransferProgress
+import com.ivarna.akassh.core.sftp.SftpTransferEvent
+import com.ivarna.akassh.core.sftp.SftpTransferManager
+import com.ivarna.akassh.core.sftp.SftpTransferState
+import com.ivarna.akassh.core.sftp.SftpUploadSource
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
 import com.ivarna.akassh.core.vault.HostProfile
@@ -136,18 +138,15 @@ import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.AkaTheme
 import com.ivarna.akassh.ui.theme.CodeStyle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -158,16 +157,14 @@ private const val PREVIEW_MAX_BYTES = 512 * 1024
 /** Longer lines are shown in pieces: laying out a minified file as one line would freeze the screen. */
 private const val PREVIEW_LINE_CHARS = 1000
 
-private const val PROGRESS_INTERVAL_MS = 100L
 private val TOP_BAR_HEIGHT = 56.dp
 private val FILE_ROW_HEIGHT = 52.dp
 
 /**
  * The files of [host], over the connection its terminals and tunnels use too. Leaving the screen ends
- * its SFTP sessions (and a transfer), nothing else on the connection.
+ * only its browsing session; active transfers continue in [transferManager].
  *
- * @param isCovered the app is locked, and hides this screen while its transfer goes on: no dialog may
- *   show above the cover
+ * @param isCovered the app is locked: no dialog or popup menu may show above the lock screen
  */
 @Composable
 fun SftpScreen(
@@ -178,25 +175,46 @@ fun SftpScreen(
     connectOptions: () -> SshConnectOptions,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
     isCovered: Boolean = false,
 ) {
-    // Another host starts from scratch, with the old one's sessions closed.
+    // Another host starts from scratch, with the old one's browsing session closed.
     key(host.id) {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
-        // Survives a rotation, unlike the connection.
+        // Survives a rotation, unlike the browsing session.
         var savedPath by rememberSaveable { mutableStateOf("") }
-        val browser = remember {
+        val browser = remember(host.id, transferManager) {
             SftpBrowser(
                 context = context.applicationContext,
                 host = host,
                 openSession = { sftpRepository.open(host, vault, interaction, connectOptions()) },
                 scope = scope,
                 initialPath = savedPath,
+                transferManager = transferManager,
             )
         }
         LaunchedEffect(browser, browser.attempt) { browser.connect() }
         LaunchedEffect(browser.path) { savedPath = browser.path }
+        LaunchedEffect(browser, transferManager) {
+            transferManager.events.collect { event ->
+                browser.say(event.message)
+                val uploadDir = when (event) {
+                    is SftpTransferEvent.Completed -> event.uploadDir
+                    is SftpTransferEvent.Failed -> event.uploadDir
+                    is SftpTransferEvent.Cancelled -> event.uploadDir
+                    is SftpTransferEvent.Rejected -> null
+                }
+                if (
+                    event.hostId == host.id &&
+                    uploadDir != null &&
+                    uploadDir == browser.path &&
+                    browser.phase == SftpPhase.Ready
+                ) {
+                    browser.refresh()
+                }
+            }
+        }
         DisposableEffect(browser) { onDispose { browser.close() } }
         SftpBrowserContent(browser, isCovered, onBack, modifier)
     }
@@ -211,47 +229,12 @@ internal sealed interface SftpPhase {
 /** @property childCount set once the folder turned out not to be empty, so everything in it goes too */
 internal data class SftpDeleteRequest(val entry: RemoteFileEntry, val childCount: Int? = null)
 
-/** @property canSkip some of the files to upload are not in the way of anything */
-internal class SftpOverwriteRequest(val names: List<String>, val canSkip: Boolean) {
-    /** True to replace the files, false to leave them out. */
-    val answer = CompletableDeferred<Boolean>()
-}
-
 internal class SftpPreviewText(val name: String, val text: String, val lines: List<String>)
 
-internal class SftpUploadSource(val uri: Uri?, val name: String, val sizeBytes: Long)
-
-/** A running transfer. Written by its background thread and read by the UI. */
-@Stable
-internal class SftpTransfer(val isUpload: Boolean, name: String) {
-    var name by mutableStateOf(name)
-        private set
-    var position by mutableIntStateOf(1)
-        private set
-    var count by mutableIntStateOf(1)
-        private set
-    var progress by mutableStateOf(TransferProgress(0, -1))
-        private set
-    var isCancelling by mutableStateOf(false)
-    private var reportedAt = 0L
-
-    fun begin(name: String, position: Int, count: Int) {
-        this.name = name
-        this.position = position
-        this.count = count
-        progress = TransferProgress(0, -1)
-    }
-
-    /** Comes with every chunk, far more often than the screen needs it. */
-    fun report(update: TransferProgress) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - reportedAt < PROGRESS_INTERVAL_MS && update.bytesTransferred != update.totalBytes) return
-        reportedAt = now
-        progress = update
-    }
-}
-
-/** The state of the screen and everything it does with the server. For the main thread. */
+/**
+ * UI-scoped browser state for [host]. Owns only directory browsing and short remote operations;
+ * active transfers are delegated to the process-scoped [transferManager].
+ */
 @Stable
 internal class SftpBrowser(
     private val context: Context,
@@ -259,9 +242,7 @@ internal class SftpBrowser(
     private val openSession: suspend () -> SftpSession,
     private val scope: CoroutineScope,
     initialPath: String,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val beginTransfer: () -> Unit = AppRuntime::beginSftpTransfer,
-    private val endTransfer: () -> Unit = AppRuntime::endSftpTransfer,
+    private val transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
 ) {
     var phase by mutableStateOf<SftpPhase>(SftpPhase.Connecting)
         private set
@@ -285,23 +266,17 @@ internal class SftpBrowser(
         private set
     var showHidden by mutableStateOf(false)
         private set
-    var transfer by mutableStateOf<SftpTransfer?>(null)
-        private set
     var pendingDelete by mutableStateOf<SftpDeleteRequest?>(null)
-    var overwrite by mutableStateOf<SftpOverwriteRequest?>(null)
-        private set
     var preview by mutableStateOf<SftpPreviewText?>(null)
     val messages = SnackbarHostState()
 
-    private val resolver get() = context.contentResolver
+    val transferState: StateFlow<SftpTransferState?> get() = transferManager.transferState
+    val overwritePrompt: StateFlow<SftpOverwritePrompt?> get() = transferManager.overwritePrompt
+
     private val history = ArrayDeque<String>()
     private val listStates = HashMap<String, LazyListState>()
     private var session: SftpSession? = null
     private var loadJob: Job? = null
-    private var transferJob: Job? = null
-
-    /** Transfers have a session of their own, or browsing would wait for them. */
-    @Volatile private var transferSession: SftpSession? = null
 
     /** Going back to a folder finds it scrolled as it was. */
     fun listState(path: String): LazyListState = listStates.getOrPut(path) { LazyListState() }
@@ -415,38 +390,11 @@ internal class SftpBrowser(
     }
 
     fun download(remotePath: String, target: Uri) {
-        val name = remotePath.substringAfterLast('/')
-        startTransfer(SftpTransfer(isUpload = false, name)) { transfer ->
-            var isWritten = false
-            var isComplete = false
-            try {
-                trackActiveTransfer {
-                    withTransferSession { session ->
-                        openOutput(target).use { output ->
-                            isWritten = true
-                            session.download(remotePath, output, transfer::report)
-                        }
-                    }
-                }
-                isComplete = true
-            } finally {
-                // Half a file is of no use, and neither is the empty one the picker made. But a file that
-                // was picked to be replaced and hasn't been touched yet stays.
-                if (!isComplete && (isWritten || describe(target).sizeBytes == 0L)) {
-                    runCatching { DocumentsContract.deleteDocument(resolver, target) }
-                }
-            }
-            "Downloaded $name"
-        }
+        transferManager.download(context, host, remotePath, target, openSession)
     }
 
     fun upload(sources: List<Uri>, dir: String) {
-        if (sources.isEmpty()) return
-        uploadSources(
-            resolveSources = { sources.map(::describe) },
-            openInput = { file -> file.uri?.let(resolver::openInputStream) },
-            dir = dir,
-        )
+        transferManager.upload(context, host, sources, dir, openSession)
     }
 
     internal fun uploadSources(
@@ -454,35 +402,26 @@ internal class SftpBrowser(
         openInput: (SftpUploadSource) -> InputStream?,
         dir: String,
     ) {
-        startTransfer(SftpTransfer(isUpload = true, "Preparing…"), uploadDir = dir) { transfer ->
-            withTransferSession { session ->
-                val files = withUniqueNames(resolveSources())
-                val existing = session.list(dir, showHidden = true).mapTo(HashSet()) { it.name }
-                val taken = files.filter { it.name in existing }
-                val chosen = if (taken.isEmpty() || askToReplace(taken, files)) files else files - taken.toSet()
-                if (chosen.isEmpty()) return@withTransferSession "Nothing uploaded"
-                trackActiveTransfer {
-                    chosen.forEachIndexed { index, file ->
-                        transfer.begin(file.name, index + 1, chosen.size)
-                        uploadFile(session, file, dir, isNew = file.name !in existing, transfer, openInput)
-                    }
-                }
-                if (chosen.size == 1) "Uploaded ${chosen.first().name}" else "Uploaded ${chosen.size} files"
-            }
-        }
+        transferManager.uploadSources(
+            hostId = host.id,
+            hostTitle = host.displayTitle,
+            dir = dir,
+            openSession = openSession,
+            resolveSources = resolveSources,
+            openInput = openInput,
+        )
+    }
+
+    fun respondToOverwrite(replace: Boolean) {
+        transferManager.respondToOverwrite(replace)
+    }
+
+    fun cancelPendingOverwrite() {
+        transferManager.cancelPendingOverwrite()
     }
 
     fun cancelTransfer() {
-        val current = transfer ?: return
-        if (current.isCancelling) return
-        current.isCancelling = true
-        transferJob?.cancel()
-        // Cancelling alone waits for the next chunk, which a dead connection never delivers.
-        transferSession?.closeAfterCancelling()
-        say(
-            if (current.isUpload) "Upload cancelled. A new file may be incomplete on the server."
-            else "Download cancelled",
-        )
+        transferManager.cancelTransfer()
     }
 
     fun say(message: String) {
@@ -492,10 +431,9 @@ internal class SftpBrowser(
         }
     }
 
+    /** Cleans up only the browsing session and directory-listing job; in-flight transfers survive. */
     fun close() {
         loadJob?.cancel()
-        transferJob?.cancel()
-        transferSession?.closeAfterCancelling()
         session?.close()
         session = null
     }
@@ -533,148 +471,16 @@ internal class SftpBrowser(
             phase = SftpPhase.Failed("The connection was lost")
         }
     }
-
-    /** Runs [work] in the background; it returns what to tell the user at the end. */
-    private fun startTransfer(
-        started: SftpTransfer,
-        uploadDir: String? = null,
-        work: suspend (SftpTransfer) -> String,
-    ) {
-        if (transfer != null) {
-            say("Wait for the current transfer to finish")
-            return
-        }
-        transfer = started
-        transferJob = scope.launch {
-            try {
-                say(withContext(ioDispatcher) { work(started) })
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Cancelling closes the session, which can come out as a failure too.
-                ensureActive()
-                say(e.readable())
-            } finally {
-                transfer = null
-                if (uploadDir != null && uploadDir == path && phase == SftpPhase.Ready) refresh()
-            }
-        }
-    }
-
-    /** Counts only actual I/O against the active transfer refcount, never interactive prompts. */
-    private suspend fun <T> trackActiveTransfer(work: suspend () -> T): T {
-        beginTransfer()
-        return try {
-            work()
-        } finally {
-            endTransfer()
-        }
-    }
-
-    private suspend fun <T> withTransferSession(work: suspend (SftpSession) -> T): T =
-        openSession().use { opened ->
-            transferSession = opened
-            try {
-                // [cancelTransfer] either saw the session, or is seen here.
-                currentCoroutineContext().ensureActive()
-                work(opened)
-            } finally {
-                transferSession = null
-            }
-        }
-
-    private suspend fun uploadFile(
-        session: SftpSession,
-        file: SftpUploadSource,
-        dir: String,
-        isNew: Boolean,
-        transfer: SftpTransfer,
-        openInput: (SftpUploadSource) -> InputStream?,
-    ) {
-        val input = openInput(file) ?: throw IOException("Couldn't read ${file.name}")
-        input.use {
-            try {
-                session.upload(it, SftpPaths.join(dir, file.name), file.sizeBytes, transfer::report)
-            } catch (e: IOException) {
-                throw if (isNew) {
-                    IOException("${e.readable()}. ${file.name} may be incomplete on the server.", e)
-                } else {
-                    e
-                }
-            }
-        }
-    }
-
-    private suspend fun askToReplace(taken: List<SftpUploadSource>, all: List<SftpUploadSource>): Boolean {
-        val request = SftpOverwriteRequest(taken.map { it.name }, canSkip = taken.size < all.size)
-        overwrite = request
-        try {
-            return request.answer.await()
-        } finally {
-            overwrite = null
-        }
-    }
-
-    private fun openOutput(target: Uri): OutputStream {
-        val output = try {
-            // Truncates, which plain "w" doesn't for every provider.
-            resolver.openOutputStream(target, "wt")
-        } catch (_: Exception) {
-            resolver.openOutputStream(target)
-        }
-        return output ?: throw IOException("Couldn't write to the chosen file")
-    }
-
-    private fun describe(uri: Uri): SftpUploadSource {
-        var name: String? = null
-        var size = -1L
-        runCatching {
-            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-            resolver.query(uri, columns, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameColumn >= 0) name = cursor.getString(nameColumn)
-                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
-                }
-            }
-        }
-        // The name comes from another app: it must not lead out of the folder.
-        val safeName = sanitizeSftpUploadName(name, uri.lastPathSegment)
-        return SftpUploadSource(uri, safeName, size)
-    }
 }
 
-internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String {
-    val raw = (displayName ?: lastPathSegment).orEmpty()
-    if ('\u0000' in raw) return "upload"
-    val safeName = raw.substringAfterLast('/').substringAfterLast('\\')
-    return safeName.takeIf { sftpNameProblem(it) == null } ?: "upload"
-}
-
-/** Two files of the same name, picked from different folders, would overwrite each other. */
-private fun withUniqueNames(files: List<SftpUploadSource>): List<SftpUploadSource> {
-    val used = HashSet<String>()
-    return files.map { file ->
-        val stem = file.name.substringBeforeLast('.', file.name)
-        val extension = file.name.removePrefix(stem)
-        var name = file.name
-        var number = 1
-        while (!used.add(name)) name = "$stem (${number++})$extension"
-        SftpUploadSource(file.uri, name, file.sizeBytes)
-    }
-}
+internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String =
+    com.ivarna.akassh.core.sftp.sanitizeSftpUploadName(displayName, lastPathSegment)
 
 private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
 
 /** Why [name] can't be the name of a file, or null if it can. */
-internal fun sftpNameProblem(name: String): String? = when {
-    name.isBlank() -> "Enter a name"
-    '/' in name || '\\' in name -> "A name can't contain / or \\"
-    '\u0000' in name -> "A name can't contain NUL"
-    name == "." || name == ".." -> "This name is reserved"
-    else -> null
-}
+internal fun sftpNameProblem(name: String): String? =
+    com.ivarna.akassh.core.sftp.sftpNameProblem(name)
 
 private val SFTP_SIZE_UNITS = listOf("KB", "MB", "GB", "TB")
 
@@ -712,10 +518,11 @@ private fun SftpBrowserContent(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val transfer by browser.transferState.collectAsState()
+    val overwrite by browser.overwritePrompt.collectAsState()
     var selected by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var renaming by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isNamingFolder by remember { mutableStateOf(false) }
-    var isConfirmingLeave by remember { mutableStateOf(false) }
 
     // The system may restart the app behind its file picker, so what it was opened for is saved.
     var downloadPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -738,11 +545,8 @@ private fun SftpBrowserContent(
         }
     }
 
-    fun leave() {
-        if (browser.transfer != null) isConfirmingLeave = true else onBack()
-    }
     BackHandler {
-        if (browser.phase != SftpPhase.Ready || !browser.goBack()) leave()
+        if (browser.phase != SftpPhase.Ready || !browser.goBack()) onBack()
     }
 
     val phase = browser.phase
@@ -758,11 +562,11 @@ private fun SftpBrowserContent(
                     title = "${browser.host.displayTitle} · SFTP",
                     enabled = isReady,
                     canChange = isReady && browser.busy == null,
-                    canUpload = isReady && browser.transfer == null,
+                    canUpload = isReady && transfer == null,
                     isCovered = isCovered,
                     sort = browser.sort,
                     showHidden = browser.showHidden,
-                    onBack = ::leave,
+                    onBack = onBack,
                     onRefresh = { browser.refresh() },
                     onNewFolder = { isNamingFolder = true },
                     onUpload = {
@@ -780,7 +584,13 @@ private fun SftpBrowserContent(
                     )
                 }
                 HorizontalDivider(color = AkaTheme.inks.tileEdge)
-                browser.transfer?.let { SftpTransferBanner(it, onCancel = { browser.cancelTransfer() }) }
+                transfer?.let {
+                    SftpTransferBanner(
+                        transfer = it,
+                        currentHostId = browser.host.id,
+                        onCancel = { browser.cancelTransfer() },
+                    )
+                }
                 browser.busy?.let { SftpBusyBar(it) }
                 when (phase) {
                     SftpPhase.Connecting -> SftpNotice(
@@ -811,14 +621,14 @@ private fun SftpBrowserContent(
     }
 
     LaunchedEffect(isCovered) {
-        if (isCovered && browser.overwrite != null) browser.cancelTransfer()
+        if (isCovered) browser.cancelPendingOverwrite()
     }
     if (isCovered) return
     selected?.let { entry ->
         SftpActionSheet(
             entry = entry,
             canChange = isReady && browser.busy == null,
-            canDownload = browser.transfer == null,
+            canDownload = transfer == null,
             onOpen = { browser.open(entry.path) },
             onDownload = {
                 downloadPath = entry.path
@@ -871,29 +681,18 @@ private fun SftpBrowserContent(
             onDismiss = { browser.pendingDelete = null },
         )
     }
-    browser.overwrite?.let { request ->
+    overwrite?.let { request ->
         SftpConfirmDialog(
             title = if (request.names.size == 1) "Replace ${request.names.first()}?" else "Replace ${request.names.size} files?",
             text = "Already on the server: " + request.names.take(5).joinToString() +
                 if (request.names.size > 5) " and ${request.names.size - 5} more." else ".",
             confirm = "Replace",
             dismiss = if (request.canSkip) "Skip" else "Cancel",
-            onConfirm = { request.answer.complete(true) },
-            onDecline = { if (request.canSkip) request.answer.complete(false) else browser.cancelTransfer() },
-            onDismiss = { browser.cancelTransfer() },
-        )
-    }
-    if (isConfirmingLeave) {
-        SftpConfirmDialog(
-            title = "Stop the transfer?",
-            text = "Leaving the file browser ends the transfer that is running.",
-            confirm = "Stop and leave",
-            dismiss = "Stay",
-            onConfirm = {
-                isConfirmingLeave = false
-                onBack()
+            onConfirm = { browser.respondToOverwrite(replace = true) },
+            onDecline = {
+                if (request.canSkip) browser.respondToOverwrite(replace = false) else browser.cancelTransfer()
             },
-            onDismiss = { isConfirmingLeave = false },
+            onDismiss = { browser.cancelTransfer() },
         )
     }
     browser.preview?.let { preview ->
@@ -1033,8 +832,17 @@ private fun SftpBreadcrumbs(path: String, isWorking: Boolean, onOpen: (String) -
 }
 
 @Composable
-private fun SftpTransferBanner(transfer: SftpTransfer, onCancel: () -> Unit) {
+private fun SftpTransferBanner(
+    transfer: SftpTransferState,
+    currentHostId: String,
+    onCancel: () -> Unit,
+) {
     val progress = transfer.progress
+    val displayName = if (transfer.hostId == currentHostId) {
+        transfer.name
+    } else {
+        "${transfer.hostTitle}: ${transfer.name}"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1051,7 +859,7 @@ private fun SftpTransferBanner(transfer: SftpTransfer, onCancel: () -> Unit) {
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = transfer.name,
+                    text = displayName,
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,

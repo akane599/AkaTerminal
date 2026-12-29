@@ -10,6 +10,8 @@ import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.sftp.SftpSession
+import com.ivarna.akassh.core.sftp.SftpTransferManager
+import com.ivarna.akassh.core.sftp.SftpUploadSource
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeLease
 import com.ivarna.akassh.core.ssh.FakeLookup
@@ -55,6 +57,7 @@ class SftpScreenSecurityTest {
     fun `upload overwrite prompt does not hold activeSftpTransfers before user confirms`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
         try {
             val activeTransfers = AtomicInteger(0)
             val activeCountDuringWrite = AtomicInteger(-1)
@@ -62,15 +65,20 @@ class SftpScreenSecurityTest {
                 existingNames = mutableSetOf("existing.txt"),
                 onWrite = { activeCountDuringWrite.set(activeTransfers.get()) },
             )
+            val transferManager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
             val browser = SftpBrowser(
                 context = FakePrefsContext(),
                 host = host("web"),
                 openSession = { openFakeSession(dispatcher, channel) },
                 scope = uiScope,
                 initialPath = "/remote",
-                ioDispatcher = dispatcher,
-                beginTransfer = { activeTransfers.incrementAndGet() },
-                endTransfer = { activeTransfers.decrementAndGet() },
+                transferManager = transferManager,
             )
 
             browser.uploadSources(
@@ -80,7 +88,7 @@ class SftpScreenSecurityTest {
             )
             advanceUntilIdle()
 
-            val prompt = browser.overwrite
+            val prompt = browser.overwritePrompt.value
             assertNotNull("Expected overwrite confirmation prompt to be shown", prompt)
             assertEquals(
                 "activeSftpTransfers must remain 0 while waiting on overwrite confirmation",
@@ -88,14 +96,15 @@ class SftpScreenSecurityTest {
                 activeTransfers.get(),
             )
 
-            prompt!!.answer.complete(true)
+            browser.respondToOverwrite(replace = true)
             advanceUntilIdle()
 
-            assertNull(browser.overwrite)
+            assertNull(browser.overwritePrompt.value)
             assertEquals("activeSftpTransfers must be 1 during actual upload I/O", 1, activeCountDuringWrite.get())
             assertEquals("activeSftpTransfers must return to 0 after upload completes", 0, activeTransfers.get())
         } finally {
             uiScope.cancel()
+            runtimeScope.cancel()
         }
     }
 
@@ -103,19 +112,25 @@ class SftpScreenSecurityTest {
     fun `cancelling during overwrite prompt leaves activeSftpTransfers untouched at zero`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
         try {
             val begins = AtomicInteger(0)
             val ends = AtomicInteger(0)
             val channel = RecordingSftpChannel(existingNames = mutableSetOf("existing.txt"))
+            val transferManager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { begins.incrementAndGet() },
+                endTransfer = { ends.incrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
             val browser = SftpBrowser(
                 context = FakePrefsContext(),
                 host = host("web"),
                 openSession = { openFakeSession(dispatcher, channel) },
                 scope = uiScope,
                 initialPath = "/remote",
-                ioDispatcher = dispatcher,
-                beginTransfer = { begins.incrementAndGet() },
-                endTransfer = { ends.incrementAndGet() },
+                transferManager = transferManager,
             )
 
             browser.uploadSources(
@@ -125,17 +140,18 @@ class SftpScreenSecurityTest {
             )
             advanceUntilIdle()
 
-            assertNotNull(browser.overwrite)
+            assertNotNull(browser.overwritePrompt.value)
             assertEquals(0, begins.get())
 
             browser.cancelTransfer()
             advanceUntilIdle()
 
-            assertNull(browser.overwrite)
+            assertNull(browser.overwritePrompt.value)
             assertEquals(0, begins.get())
             assertEquals(0, ends.get())
         } finally {
             uiScope.cancel()
+            runtimeScope.cancel()
         }
     }
 
@@ -143,6 +159,7 @@ class SftpScreenSecurityTest {
     fun `skipping colliding files tracks activeSftpTransfers only during upload of remaining files`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
         try {
             val activeTransfers = AtomicInteger(0)
             val writtenNames = mutableListOf<String>()
@@ -153,15 +170,20 @@ class SftpScreenSecurityTest {
                     writtenNames += path.substringAfterLast('/')
                 },
             )
+            val transferManager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
             val browser = SftpBrowser(
                 context = FakePrefsContext(),
                 host = host("web"),
                 openSession = { openFakeSession(dispatcher, channel) },
                 scope = uiScope,
                 initialPath = "/remote",
-                ioDispatcher = dispatcher,
-                beginTransfer = { activeTransfers.incrementAndGet() },
-                endTransfer = { activeTransfers.decrementAndGet() },
+                transferManager = transferManager,
             )
 
             browser.uploadSources(
@@ -176,17 +198,18 @@ class SftpScreenSecurityTest {
             )
             advanceUntilIdle()
 
-            val prompt = browser.overwrite
+            val prompt = browser.overwritePrompt.value
             assertNotNull(prompt)
             assertEquals(0, activeTransfers.get())
 
-            prompt!!.answer.complete(false)
+            browser.respondToOverwrite(replace = false)
             advanceUntilIdle()
 
             assertEquals(listOf("fresh.txt"), writtenNames)
             assertEquals(0, activeTransfers.get())
         } finally {
             uiScope.cancel()
+            runtimeScope.cancel()
         }
     }
 

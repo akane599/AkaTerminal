@@ -11,6 +11,7 @@ import com.ivarna.akassh.core.service.AppExit
 import com.ivarna.akassh.core.service.ConnectionService
 import com.ivarna.akassh.core.service.ConnectionServiceHost
 import com.ivarna.akassh.core.sftp.SftpRepository
+import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.ssh.CryptoBootstrap
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnectionManager
@@ -20,6 +21,7 @@ import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.tunnel.TunnelManager
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.AndroidKeystoreVaultCipher
+import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineScope
@@ -49,12 +51,17 @@ object AppRuntime {
         private set
     lateinit var sftp: SftpRepository
         private set
+    lateinit var sftpTransfers: SftpTransferManager
+        private set
     lateinit var sessions: SessionRegistry
         private set
     lateinit var powerMonitor: PowerAndNetworkMonitor
         private set
     lateinit var vaultAutoLock: VaultAutoLock
         private set
+
+    /** Quick-connect host currently open in SFTP; survives config changes and is scrubbed on exit/lock. */
+    internal val sftpQuickHost = MutableStateFlow<HostProfile?>(null)
 
     private lateinit var appContext: Context
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -94,6 +101,14 @@ object AppRuntime {
             cleanupScope = scope,
         )
         sftp = SftpRepository(ssh, cleanupScope = scope)
+        sftpTransfers = SftpTransferManager(
+            scope = scope,
+            beginTransfer = ::beginSftpTransfer,
+            endTransfer = ::endSftpTransfer,
+            isOverwriteAllowed = {
+                vault.state.value is VaultState.Unlocked && !vaultAutoLock.isUnlockDue.value
+            },
+        )
         sessions = SessionRegistry(
             vault = vault,
             scope = scope,
@@ -116,6 +131,8 @@ object AppRuntime {
             scope = scope + Dispatchers.Main,
             activeTransfers = activeSftpTransfers,
             lockVault = {
+                sftpTransfers.cancelPendingOverwrite()
+                sftpQuickHost.value = null
                 vault.lock()
                 sessions.onVaultLocked()
             },
@@ -138,11 +155,31 @@ object AppRuntime {
                 override fun releaseWakeLock() = TerminalWakeLock.release()
                 override fun stopTunnels() = stopAllTunnels()
                 override fun closeSessions(app: Context) = sessions.closeAll(app)
-                override fun closeConnections() = ssh.closeAll()
-                override fun lockVault() = vault.lock()
+                override fun closeConnections() {
+                    sftpTransfers.cancelAll()
+                    ssh.closeAll()
+                }
+                override fun lockVault() {
+                    sftpTransfers.cancelPendingOverwrite()
+                    sftpQuickHost.value = null
+                    vault.lock()
+                }
             },
         )
         powerMonitor.start(appContext)
+        scope.launch {
+            vaultAutoLock.isUnlockDue.collect { unlockDue ->
+                if (unlockDue) sftpTransfers.cancelPendingOverwrite()
+            }
+        }
+        scope.launch {
+            vault.state.collect { state ->
+                if (state !is VaultState.Unlocked) {
+                    sftpTransfers.cancelPendingOverwrite()
+                    sftpQuickHost.value = null
+                }
+            }
+        }
         scope.launch(Dispatchers.Main) {
             vault.state.map { it is VaultState.Unlocked }.distinctUntilChanged().filter { it }.collect {
                 // With the app lock on, the return to the foreground came while the vault was locked.

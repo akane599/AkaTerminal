@@ -1,0 +1,553 @@
+package com.ivarna.akassh.core.sftp
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import com.ivarna.akassh.core.vault.HostProfile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+/** Immutable snapshot of the active SFTP transfer, observed by UI and service layers. */
+data class SftpTransferState(
+    val hostId: String,
+    val hostTitle: String,
+    val isUpload: Boolean,
+    val name: String,
+    val position: Int = 1,
+    val count: Int = 1,
+    val progress: TransferProgress = TransferProgress(0, -1),
+    val isCancelling: Boolean = false,
+)
+
+/**
+ * Interactive confirmation required before an upload replaces files that already exist on the server.
+ * Does NOT count toward active transfer refcounts until confirmed.
+ *
+ * @property canSkip some of the files to upload do not collide with existing files
+ */
+class SftpOverwritePrompt internal constructor(
+    val hostId: String,
+    val names: List<String>,
+    val canSkip: Boolean,
+) {
+    /** True to replace the colliding files, false to skip them. */
+    internal val answer = CompletableDeferred<Boolean>()
+}
+
+/** One-shot transfer lifecycle notifications for UI snackbars and post-upload directory refresh. */
+sealed interface SftpTransferEvent {
+    val hostId: String
+    val message: String
+
+    data class Completed(
+        override val hostId: String,
+        val isUpload: Boolean,
+        val uploadDir: String?,
+        override val message: String,
+    ) : SftpTransferEvent
+
+    data class Failed(
+        override val hostId: String,
+        val isUpload: Boolean,
+        val uploadDir: String?,
+        override val message: String,
+    ) : SftpTransferEvent
+
+    data class Cancelled(
+        override val hostId: String,
+        val isUpload: Boolean,
+        val uploadDir: String?,
+        override val message: String,
+    ) : SftpTransferEvent
+
+    data class Rejected(
+        override val hostId: String,
+        override val message: String,
+    ) : SftpTransferEvent
+}
+
+data class SftpUploadSource(
+    val uri: Uri?,
+    val name: String,
+    val sizeBytes: Long,
+)
+
+/**
+ * Process-scoped owner of active SFTP uploads and downloads.
+ *
+ * Runs transfers on [scope] (owned by `AppRuntime`) rather than a Composable scope so transfers
+ * survive navigating away from `SftpScreen` and unhandled configuration changes. Only active file
+ * I/O is counted via [beginTransfer]/[endTransfer] — never interactive overwrite prompts.
+ */
+class SftpTransferManager internal constructor(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val beginTransfer: () -> Unit = {},
+    private val endTransfer: () -> Unit = {},
+    private val isOverwriteAllowed: () -> Boolean = { true },
+    private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
+    private val progressIntervalMs: Long = PROGRESS_INTERVAL_MS,
+) {
+    constructor(
+        scope: CoroutineScope,
+        beginTransfer: () -> Unit,
+        endTransfer: () -> Unit,
+        isOverwriteAllowed: () -> Boolean = { true },
+    ) : this(
+        scope = scope,
+        ioDispatcher = Dispatchers.IO,
+        beginTransfer = beginTransfer,
+        endTransfer = endTransfer,
+        isOverwriteAllowed = isOverwriteAllowed,
+    )
+
+    private val _transferState = MutableStateFlow<SftpTransferState?>(null)
+    val transferState: StateFlow<SftpTransferState?> = _transferState.asStateFlow()
+
+    private val _overwritePrompt = MutableStateFlow<SftpOverwritePrompt?>(null)
+    val overwritePrompt: StateFlow<SftpOverwritePrompt?> = _overwritePrompt.asStateFlow()
+
+    private val _events = MutableSharedFlow<SftpTransferEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<SftpTransferEvent> = _events.asSharedFlow()
+
+    private val lock = Any()
+    private var activeTransferId = 0L
+    private var activeJob: Job? = null
+    private var activeUploadDir: String? = null
+
+    /** Transfers have a session of their own, so browsing never waits for them. */
+    @Volatile
+    private var activeSession: SftpSession? = null
+
+    fun download(
+        context: Context,
+        host: HostProfile,
+        remotePath: String,
+        target: Uri,
+        openSession: suspend () -> SftpSession,
+    ): Boolean {
+        val resolver = context.applicationContext.contentResolver
+        return downloadToStream(
+            hostId = host.id,
+            hostTitle = host.displayTitle,
+            remotePath = remotePath,
+            openSession = openSession,
+            openOutput = { openOutput(resolver, target) },
+            isTargetEmpty = { describe(resolver, target).sizeBytes == 0L },
+            deleteTarget = { runCatching { DocumentsContract.deleteDocument(resolver, target) } },
+        )
+    }
+
+    internal fun downloadToStream(
+        hostId: String,
+        hostTitle: String,
+        remotePath: String,
+        openSession: suspend () -> SftpSession,
+        openOutput: () -> OutputStream,
+        isTargetEmpty: () -> Boolean = { true },
+        deleteTarget: () -> Unit = {},
+    ): Boolean {
+        val name = remotePath.substringAfterLast('/')
+        return startTransfer(
+            initial = SftpTransferState(
+                hostId = hostId,
+                hostTitle = hostTitle,
+                isUpload = false,
+                name = name,
+            ),
+        ) { transferId ->
+            val reporter = ProgressReporter(transferId)
+            var isWritten = false
+            var isComplete = false
+            try {
+                trackActiveTransfer {
+                    withTransferSession(openSession) { session ->
+                        openOutput().use { output ->
+                            isWritten = true
+                            session.download(remotePath, output, reporter::report)
+                        }
+                    }
+                }
+                isComplete = true
+            } finally {
+                // Half a file is of no use, and neither is the empty one the picker made. But a file that
+                // was picked to be replaced and hasn't been touched yet stays.
+                if (!isComplete && (isWritten || isTargetEmpty())) {
+                    deleteTarget()
+                }
+            }
+            "Downloaded $name"
+        }
+    }
+
+    fun upload(
+        context: Context,
+        host: HostProfile,
+        sources: List<Uri>,
+        dir: String,
+        openSession: suspend () -> SftpSession,
+    ): Boolean {
+        if (sources.isEmpty()) return false
+        val resolver = context.applicationContext.contentResolver
+        return uploadSources(
+            hostId = host.id,
+            hostTitle = host.displayTitle,
+            dir = dir,
+            openSession = openSession,
+            resolveSources = { sources.map { describe(resolver, it) } },
+            openInput = { file -> file.uri?.let(resolver::openInputStream) },
+        )
+    }
+
+    internal fun uploadSources(
+        hostId: String,
+        hostTitle: String,
+        dir: String,
+        openSession: suspend () -> SftpSession,
+        resolveSources: () -> List<SftpUploadSource>,
+        openInput: (SftpUploadSource) -> InputStream?,
+    ): Boolean = startTransfer(
+        initial = SftpTransferState(
+            hostId = hostId,
+            hostTitle = hostTitle,
+            isUpload = true,
+            name = "Preparing…",
+        ),
+        uploadDir = dir,
+    ) { transferId ->
+        val reporter = ProgressReporter(transferId)
+        withTransferSession(openSession) { session ->
+            val files = withUniqueNames(resolveSources())
+            val existing = session.list(dir, showHidden = true).mapTo(HashSet()) { it.name }
+            val taken = files.filter { it.name in existing }
+            val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, taken, files)) {
+                files
+            } else {
+                files - taken.toSet()
+            }
+            if (chosen.isEmpty()) return@withTransferSession "Nothing uploaded"
+            trackActiveTransfer {
+                chosen.forEachIndexed { index, file ->
+                    reporter.reset()
+                    updateState(transferId) {
+                        it.copy(
+                            name = file.name,
+                            position = index + 1,
+                            count = chosen.size,
+                            progress = TransferProgress(0, -1),
+                        )
+                    }
+                    uploadFile(session, file, dir, isNew = file.name !in existing, reporter::report, openInput)
+                }
+            }
+            if (chosen.size == 1) "Uploaded ${chosen.first().name}" else "Uploaded ${chosen.size} files"
+        }
+    }
+
+    /** Answers a pending overwrite prompt; returns false if no prompt is awaiting or skip is unavailable. */
+    fun respondToOverwrite(replace: Boolean): Boolean {
+        val prompt = synchronized(lock) {
+            val current = _overwritePrompt.value ?: return false
+            if (!replace && !current.canSkip) return false
+            _overwritePrompt.value = null
+            current
+        }
+        return prompt.answer.complete(replace)
+    }
+
+    /** Cancels the currently running transfer or pending overwrite prompt. */
+    fun cancelTransfer() {
+        cancelInternal(onlyIfOverwritePending = false)
+    }
+
+    /**
+     * Cancels an upload only if it is currently blocked on an overwrite confirmation prompt
+     * (e.g. when the vault locks or is covered). Leaves active I/O transfers running.
+     */
+    fun cancelPendingOverwrite(): Boolean = cancelInternal(onlyIfOverwritePending = true)
+
+    /** Cancels any active transfer or pending prompt (e.g. on AppExit). */
+    fun cancelAll() {
+        cancelInternal(onlyIfOverwritePending = false)
+    }
+
+    private fun cancelInternal(onlyIfOverwritePending: Boolean): Boolean {
+        val current: SftpTransferState
+        val jobToCancel: Job?
+        val promptToCancel: SftpOverwritePrompt?
+        val uploadDir: String?
+        synchronized(lock) {
+            val state = _transferState.value ?: return false
+            if (onlyIfOverwritePending && _overwritePrompt.value == null) return false
+            if (state.isCancelling) return false
+            current = state.copy(isCancelling = true)
+            _transferState.value = current
+            jobToCancel = activeJob
+            promptToCancel = _overwritePrompt.value
+            _overwritePrompt.value = null
+            uploadDir = activeUploadDir
+        }
+        promptToCancel?.answer?.cancel()
+        jobToCancel?.cancel()
+        // Cancelling alone waits for the next chunk, which a dead connection never delivers.
+        activeSession?.closeAfterCancelling()
+        _events.tryEmit(
+            SftpTransferEvent.Cancelled(
+                hostId = current.hostId,
+                isUpload = current.isUpload,
+                uploadDir = uploadDir,
+                message = if (current.isUpload) {
+                    "Upload cancelled. A new file may be incomplete on the server."
+                } else {
+                    "Download cancelled"
+                },
+            ),
+        )
+        return true
+    }
+
+    private fun startTransfer(
+        initial: SftpTransferState,
+        uploadDir: String? = null,
+        work: suspend (transferId: Long) -> String,
+    ): Boolean {
+        val transferId: Long
+        val job: Job
+        synchronized(lock) {
+            if (_transferState.value != null) {
+                _events.tryEmit(
+                    SftpTransferEvent.Rejected(
+                        hostId = initial.hostId,
+                        message = "Wait for the current transfer to finish",
+                    ),
+                )
+                return false
+            }
+            transferId = ++activeTransferId
+            activeUploadDir = uploadDir
+            _transferState.value = initial
+            job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                try {
+                    val message = work(transferId)
+                    _events.tryEmit(
+                        SftpTransferEvent.Completed(
+                            hostId = initial.hostId,
+                            isUpload = initial.isUpload,
+                            uploadDir = uploadDir,
+                            message = message,
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Cancelling closes the session, which can come out as a failure too.
+                    ensureActive()
+                    _events.tryEmit(
+                        SftpTransferEvent.Failed(
+                            hostId = initial.hostId,
+                            isUpload = initial.isUpload,
+                            uploadDir = uploadDir,
+                            message = e.readable(),
+                        ),
+                    )
+                }
+            }
+            activeJob = job
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (activeTransferId == transferId) {
+                    _transferState.value = null
+                    _overwritePrompt.value = null
+                    activeJob = null
+                    activeUploadDir = null
+                }
+            }
+        }
+        job.start()
+        return true
+    }
+
+    /** Counts only actual I/O against the active transfer refcount, never interactive prompts. */
+    private suspend fun <T> trackActiveTransfer(work: suspend () -> T): T {
+        beginTransfer()
+        return try {
+            work()
+        } finally {
+            endTransfer()
+        }
+    }
+
+    private suspend fun <T> withTransferSession(
+        openSession: suspend () -> SftpSession,
+        work: suspend (SftpSession) -> T,
+    ): T = openSession().use { opened ->
+        activeSession = opened
+        try {
+            // [cancelTransfer] either saw the session, or is seen here.
+            currentCoroutineContext().ensureActive()
+            work(opened)
+        } finally {
+            activeSession = null
+        }
+    }
+
+    private suspend fun uploadFile(
+        session: SftpSession,
+        file: SftpUploadSource,
+        dir: String,
+        isNew: Boolean,
+        onProgress: (TransferProgress) -> Unit,
+        openInput: (SftpUploadSource) -> InputStream?,
+    ) {
+        val input = openInput(file) ?: throw IOException("Couldn't read ${file.name}")
+        input.use {
+            try {
+                session.upload(it, SftpPaths.join(dir, file.name), file.sizeBytes, onProgress)
+            } catch (e: IOException) {
+                throw if (isNew) {
+                    IOException("${e.readable()}. ${file.name} may be incomplete on the server.", e)
+                } else {
+                    e
+                }
+            }
+        }
+    }
+
+    private suspend fun askToReplace(
+        transferId: Long,
+        hostId: String,
+        taken: List<SftpUploadSource>,
+        all: List<SftpUploadSource>,
+    ): Boolean {
+        val prompt = SftpOverwritePrompt(
+            hostId = hostId,
+            names = taken.map { it.name },
+            canSkip = taken.size < all.size,
+        )
+        synchronized(lock) {
+            if (activeTransferId != transferId || _transferState.value?.isCancelling == true || !isOverwriteAllowed()) {
+                throw CancellationException("Overwrite prompt cancelled")
+            }
+            _overwritePrompt.value = prompt
+        }
+        return try {
+            prompt.answer.await()
+        } finally {
+            synchronized(lock) {
+                if (_overwritePrompt.value === prompt) {
+                    _overwritePrompt.value = null
+                }
+            }
+        }
+    }
+
+    private fun updateState(transferId: Long, transform: (SftpTransferState) -> SftpTransferState) {
+        synchronized(lock) {
+            if (activeTransferId != transferId) return
+            val current = _transferState.value ?: return
+            _transferState.value = transform(current)
+        }
+    }
+
+    private inner class ProgressReporter(private val transferId: Long) {
+        private var reportedAt = Long.MIN_VALUE
+
+        fun reset() {
+            reportedAt = Long.MIN_VALUE
+        }
+
+        /** Comes with every chunk, far more often than the screen needs it. */
+        fun report(update: TransferProgress) {
+            val now = elapsedRealtimeMs()
+            val isFinal = update.totalBytes >= 0 && update.bytesTransferred == update.totalBytes
+            if (reportedAt != Long.MIN_VALUE && now - reportedAt < progressIntervalMs && !isFinal) return
+            reportedAt = now
+            updateState(transferId) { it.copy(progress = update) }
+        }
+    }
+
+    private fun openOutput(resolver: ContentResolver, target: Uri): OutputStream {
+        val output = try {
+            // Truncates, which plain "w" doesn't for every provider.
+            resolver.openOutputStream(target, "wt")
+        } catch (_: Exception) {
+            resolver.openOutputStream(target)
+        }
+        return output ?: throw IOException("Couldn't write to the chosen file")
+    }
+
+    private fun describe(resolver: ContentResolver, uri: Uri): SftpUploadSource {
+        var name: String? = null
+        var size = -1L
+        runCatching {
+            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            resolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameColumn >= 0) name = cursor.getString(nameColumn)
+                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+                }
+            }
+        }
+        // The name comes from another app: it must not lead out of the folder.
+        val safeName = sanitizeSftpUploadName(name, uri.lastPathSegment)
+        return SftpUploadSource(uri, safeName, size)
+    }
+
+    private companion object {
+        const val PROGRESS_INTERVAL_MS = 100L
+    }
+}
+
+internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String {
+    val raw = (displayName ?: lastPathSegment).orEmpty()
+    if ('\u0000' in raw) return "upload"
+    val safeName = raw.substringAfterLast('/').substringAfterLast('\\')
+    return safeName.takeIf { sftpNameProblem(it) == null } ?: "upload"
+}
+
+/** Why [name] can't be the name of a file, or null if it can. */
+internal fun sftpNameProblem(name: String): String? = when {
+    name.isBlank() -> "Enter a name"
+    '/' in name || '\\' in name -> "A name can't contain / or \\"
+    '\u0000' in name -> "A name can't contain NUL"
+    name == "." || name == ".." -> "This name is reserved"
+    else -> null
+}
+
+/** Two files of the same name, picked from different folders, would overwrite each other. */
+private fun withUniqueNames(files: List<SftpUploadSource>): List<SftpUploadSource> {
+    val used = HashSet<String>()
+    return files.map { file ->
+        val stem = file.name.substringBeforeLast('.', file.name)
+        val extension = file.name.removePrefix(stem)
+        var name = file.name
+        var number = 1
+        while (!used.add(name)) name = "$stem (${number++})$extension"
+        SftpUploadSource(file.uri, name, file.sizeBytes)
+    }
+}
+
+private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName

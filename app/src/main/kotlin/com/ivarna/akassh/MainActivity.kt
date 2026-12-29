@@ -10,7 +10,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -36,10 +35,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -92,7 +87,6 @@ private enum class PrimaryTab(val screen: AppScreen, val label: String, val icon
 class MainActivity : FragmentActivity() {
 
     private val externalNavigation = MutableStateFlow<AppScreen?>(null)
-    private val sftpQuickHost = MutableStateFlow<HostProfile?>(null)
     private var biometricPromptInFlight = false
     private val unlockErrorFlow = MutableStateFlow<String?>(null)
 
@@ -109,7 +103,7 @@ class MainActivity : FragmentActivity() {
         }
         lifecycleScope.launch {
             AppRuntime.vault.state.collect { state ->
-                clearSftpQuickHostIfLocked(state, sftpQuickHost)
+                clearSftpQuickHostIfLocked(state, AppRuntime.sftpQuickHost)
             }
         }
         requestNotificationPermissionIfNeeded()
@@ -121,7 +115,7 @@ class MainActivity : FragmentActivity() {
                 AkaSshRoot(
                     activity = this,
                     externalNavigation = externalNavigation,
-                    sftpQuickHost = sftpQuickHost,
+                    sftpQuickHost = AppRuntime.sftpQuickHost,
                     unlockErrorFlow = unlockErrorFlow,
                     onRequestUnlock = { triggerUnlock(auto = false) },
                     onAppLockChanged = ::updateSecureFlag,
@@ -226,6 +220,7 @@ private fun AkaSshRoot(
     val sessions = AppRuntime.sessions
     val tunnels = AppRuntime.tunnels
     val sftp = AppRuntime.sftp
+    val sftpTransfers = AppRuntime.sftpTransfers
     val interactionBridge = AppRuntime.interactionBridge
 
     val vaultState by vault.state.collectAsState()
@@ -298,226 +293,221 @@ private fun AkaSshRoot(
         currentScreen = sftpReturnScreen
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            // The cover below stops touches, but not a keyboard or a screen reader.
-            .onPreviewKeyEvent { isCovered && it.key != Key.Back }
-            .then(if (isCovered) Modifier.clearAndSetSemantics { } else Modifier),
-    ) {
-        when (val state = vaultState) {
-            is VaultState.Locked -> {
-                VaultLockScreen(
-                    errorMessage = unlockError,
-                    onUnlockRequested = onRequestUnlock,
-                )
-            }
+    when {
+        isCovered -> {
+            // Active SFTP transfers run in AppRuntime.sftpTransfers and survive unmounting the UI.
+            BackHandler { activity.moveTaskToBack(true) }
+            VaultLockScreen(
+                errorMessage = unlockError,
+                onUnlockRequested = onRequestUnlock,
+            )
+        }
 
-            is VaultState.Error -> {
-                VaultLockScreen(
-                    errorMessage = unlockError ?: state.message,
-                    onUnlockRequested = onRequestUnlock,
-                )
-            }
+        vaultState is VaultState.Locked -> {
+            VaultLockScreen(
+                errorMessage = unlockError,
+                onUnlockRequested = onRequestUnlock,
+            )
+        }
 
-            is VaultState.Unlocked -> {
-                val data: VaultData = state.data
-                val isPrimaryTab = PrimaryTab.entries.any { it.screen == currentScreen }
+        vaultState is VaultState.Error -> {
+            VaultLockScreen(
+                errorMessage = unlockError ?: (vaultState as VaultState.Error).message,
+                onUnlockRequested = onRequestUnlock,
+            )
+        }
 
-                BackHandler(enabled = currentScreen != AppScreen.HOSTS && currentScreen != AppScreen.SFTP) {
-                    currentScreen = when (currentScreen) {
-                        AppScreen.SETTINGS_TERMINAL, AppScreen.SETTINGS_KNOWN_HOSTS -> AppScreen.SETTINGS
-                        AppScreen.TERMINAL, AppScreen.TUNNELS, AppScreen.KEYS, AppScreen.SETTINGS -> AppScreen.HOSTS
-                        AppScreen.SFTP -> sftpReturnScreen
-                        AppScreen.HOSTS -> AppScreen.HOSTS
-                    }
+        vaultState is VaultState.Unlocked -> {
+            val data: VaultData = (vaultState as VaultState.Unlocked).data
+            val isPrimaryTab = PrimaryTab.entries.any { it.screen == currentScreen }
+
+            BackHandler(enabled = currentScreen != AppScreen.HOSTS && currentScreen != AppScreen.SFTP) {
+                currentScreen = when (currentScreen) {
+                    AppScreen.SETTINGS_TERMINAL, AppScreen.SETTINGS_KNOWN_HOSTS -> AppScreen.SETTINGS
+                    AppScreen.TERMINAL, AppScreen.TUNNELS, AppScreen.KEYS, AppScreen.SETTINGS -> AppScreen.HOSTS
+                    AppScreen.SFTP -> sftpReturnScreen
+                    AppScreen.HOSTS -> AppScreen.HOSTS
                 }
+            }
 
-                if (isPrimaryTab) {
-                    Scaffold(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        bottomBar = {
-                            AkaBottomNavBar(
-                                current = currentScreen,
-                                activeTunnelCount = activeTunnels.count {
-                                    it.status == com.ivarna.akassh.core.tunnel.TunnelStatus.ACTIVE
-                                },
-                                onSelect = { currentScreen = it },
-                            )
-                        },
-                    ) { innerPadding ->
-                        val tabModifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                            .consumeWindowInsets(innerPadding)
-                        when (currentScreen) {
-                            AppScreen.HOSTS -> HostsScreen(
-                                hosts = data.hosts,
-                                keys = data.keys,
-                                tunnels = data.tunnels,
-                                activeSessionCount = openSessions.size,
-                                onConnectHost = { host -> openSessionAndGo(host) },
-                                onQuickConnect = { quick -> openSessionAndGo(quick) },
-                                onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },
-                                onOpenActiveTerminal = { currentScreen = AppScreen.TERMINAL },
-                                onSaveHost = { host ->
-                                    scope.launch {
-                                        runCatching { vault.upsertHost(host) }
-                                            .onFailure { toast(it.message ?: "Couldn't save host") }
-                                    }
-                                },
-                                onSaveAndConnect = { host ->
-                                    scope.launch {
-                                        // Saved first: the session looks the host up in the vault.
-                                        runCatching { vault.upsertHost(host) }
-                                            .onSuccess { openSessionAndGo(host) }
-                                            .onFailure { toast(it.message ?: "Couldn't save host") }
-                                    }
-                                },
-                                onDeleteHost = { hostId ->
-                                    scope.launch {
-                                        tunnels.stopTunnelsForHost(hostId)
-                                        runCatching { vault.deleteHost(hostId) }
-                                            .onFailure { toast(it.message ?: "Couldn't delete host") }
-                                    }
-                                },
-                                onImportConfig = { importedHosts, importedTunnels ->
-                                    scope.launch {
-                                        runCatching { vault.importHostsAndTunnels(importedHosts, importedTunnels) }
-                                            .onSuccess {
-                                                toast("Imported ${importedHosts.size} host(s)")
-                                            }
-                                            .onFailure { toast(it.message ?: "Import failed") }
-                                    }
-                                },
-                                modifier = tabModifier,
-                            )
-
-                            AppScreen.TUNNELS -> TunnelsScreen(
-                                rules = data.tunnels,
-                                hosts = data.hosts,
-                                activeTunnels = activeTunnels,
-                                onStartTunnel = { rule, host ->
-                                    scope.launch {
-                                        tunnels.startTunnel(
-                                            rule = rule,
-                                            host = host,
-                                            lookup = vault,
-                                            interaction = interactionBridge,
-                                            options = AppRuntime.connectOptions(),
-                                        )
-                                    }
-                                },
-                                onStopTunnel = { ruleId ->
-                                    scope.launch { tunnels.stopTunnel(ruleId) }
-                                },
-                                onStopAll = { AppRuntime.stopAllTunnels() },
-                                onSaveRule = { rule ->
-                                    scope.launch {
-                                        runCatching { vault.upsertTunnel(rule) }
-                                            .onFailure { toast(it.message ?: "Couldn't save tunnel") }
-                                    }
-                                },
-                                onDeleteRule = { ruleId ->
-                                    scope.launch {
-                                        tunnels.stopTunnel(ruleId)
-                                        runCatching { vault.deleteTunnel(ruleId) }
-                                            .onFailure { toast(it.message ?: "Couldn't delete tunnel") }
-                                    }
-                                },
-                                modifier = tabModifier,
-                            )
-
-                            AppScreen.KEYS -> KeysScreen(
-                                keys = data.keys,
-                                onUpsertKey = { record -> vault.upsertKey(record) },
-                                onDeleteKey = { keyId ->
-                                    scope.launch {
-                                        runCatching { vault.deleteKey(keyId) }
-                                            .onFailure { toast(it.message ?: "Couldn't delete key") }
-                                    }
-                                },
-                                modifier = tabModifier,
-                            )
-
-                            AppScreen.SETTINGS -> SettingsScreen(
-                                knownHostCount = data.knownHosts.size,
-                                onOpenTerminalSettings = { currentScreen = AppScreen.SETTINGS_TERMINAL },
-                                onOpenKnownHosts = { currentScreen = AppScreen.SETTINGS_KNOWN_HOSTS },
-                                onBatteryPolicyChanged = { AppRuntime.powerMonitor.reapplyPreferences() },
-                                onAppLockChanged = onAppLockChanged,
-                                onBack = null,
-                                modifier = tabModifier,
-                            )
-
-                            else -> Unit
-                        }
-                    }
-                } else {
+            if (isPrimaryTab) {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    bottomBar = {
+                        AkaBottomNavBar(
+                            current = currentScreen,
+                            activeTunnelCount = activeTunnels.count {
+                                it.status == com.ivarna.akassh.core.tunnel.TunnelStatus.ACTIVE
+                            },
+                            onSelect = { currentScreen = it },
+                        )
+                    },
+                ) { innerPadding ->
+                    val tabModifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                     when (currentScreen) {
-                        AppScreen.TERMINAL -> TerminalScreen(
-                            sessionRegistry = sessions,
-                            onOpenHosts = { currentScreen = AppScreen.HOSTS },
-                            onOpenSftp = { host -> openSftpFor(host, AppScreen.TERMINAL) },
-                            onOpenTunnels = { currentScreen = AppScreen.TUNNELS },
-                            onOpenKeys = { currentScreen = AppScreen.KEYS },
-                            onOpenSettings = { currentScreen = AppScreen.SETTINGS },
-                        )
-
-                        AppScreen.SFTP -> {
-                            val resolvedHost = sftpHostId?.let { id -> data.hosts.firstOrNull { it.id == id } }
-                                ?: currentSftpQuickHost
-                            if (resolvedHost == null) {
-                                LaunchedEffect(Unit) { closeSftp() }
-                            } else {
-                                SftpScreen(
-                                    host = resolvedHost,
-                                    sftpRepository = sftp,
-                                    vault = vault,
-                                    interaction = interactionBridge,
-                                    connectOptions = AppRuntime::connectOptions,
-                                    onBack = ::closeSftp,
-                                    isCovered = isCovered,
-                                )
-                            }
-                        }
-
-                        AppScreen.SETTINGS_TERMINAL -> TerminalSettingsScreen(
-                            onBack = { currentScreen = AppScreen.SETTINGS },
-                        )
-
-                        AppScreen.SETTINGS_KNOWN_HOSTS -> KnownHostsScreen(
-                            entries = data.knownHosts,
-                            onRemove = { hostKeyId, algorithm ->
+                        AppScreen.HOSTS -> HostsScreen(
+                            hosts = data.hosts,
+                            keys = data.keys,
+                            tunnels = data.tunnels,
+                            activeSessionCount = openSessions.size,
+                            onConnectHost = { host -> openSessionAndGo(host) },
+                            onQuickConnect = { quick -> openSessionAndGo(quick) },
+                            onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },
+                            onOpenActiveTerminal = { currentScreen = AppScreen.TERMINAL },
+                            onSaveHost = { host ->
                                 scope.launch {
-                                    runCatching { vault.remove(hostKeyId, algorithm) }
-                                        .onFailure { toast(it.message ?: "Couldn't remove host key") }
+                                    runCatching { vault.upsertHost(host) }
+                                        .onFailure { toast(it.message ?: "Couldn't save host") }
                                 }
                             },
-                            onClearAll = {
+                            onSaveAndConnect = { host ->
                                 scope.launch {
-                                    clearAllKnownHosts(vault, ::toast)
+                                    // Saved first: the session looks the host up in the vault.
+                                    runCatching { vault.upsertHost(host) }
+                                        .onSuccess { openSessionAndGo(host) }
+                                        .onFailure { toast(it.message ?: "Couldn't save host") }
                                 }
                             },
-                            onBack = { currentScreen = AppScreen.SETTINGS },
+                            onDeleteHost = { hostId ->
+                                scope.launch {
+                                    tunnels.stopTunnelsForHost(hostId)
+                                    runCatching { vault.deleteHost(hostId) }
+                                        .onFailure { toast(it.message ?: "Couldn't delete host") }
+                                }
+                            },
+                            onImportConfig = { importedHosts, importedTunnels ->
+                                scope.launch {
+                                    runCatching { vault.importHostsAndTunnels(importedHosts, importedTunnels) }
+                                        .onSuccess {
+                                            toast("Imported ${importedHosts.size} host(s)")
+                                        }
+                                        .onFailure { toast(it.message ?: "Import failed") }
+                                }
+                            },
+                            modifier = tabModifier,
+                        )
+
+                        AppScreen.TUNNELS -> TunnelsScreen(
+                            rules = data.tunnels,
+                            hosts = data.hosts,
+                            activeTunnels = activeTunnels,
+                            onStartTunnel = { rule, host ->
+                                scope.launch {
+                                    tunnels.startTunnel(
+                                        rule = rule,
+                                        host = host,
+                                        lookup = vault,
+                                        interaction = interactionBridge,
+                                        options = AppRuntime.connectOptions(),
+                                    )
+                                }
+                            },
+                            onStopTunnel = { ruleId ->
+                                scope.launch { tunnels.stopTunnel(ruleId) }
+                            },
+                            onStopAll = { AppRuntime.stopAllTunnels() },
+                            onSaveRule = { rule ->
+                                scope.launch {
+                                    runCatching { vault.upsertTunnel(rule) }
+                                        .onFailure { toast(it.message ?: "Couldn't save tunnel") }
+                                }
+                            },
+                            onDeleteRule = { ruleId ->
+                                scope.launch {
+                                    tunnels.stopTunnel(ruleId)
+                                    runCatching { vault.deleteTunnel(ruleId) }
+                                        .onFailure { toast(it.message ?: "Couldn't delete tunnel") }
+                                }
+                            },
+                            modifier = tabModifier,
+                        )
+
+                        AppScreen.KEYS -> KeysScreen(
+                            keys = data.keys,
+                            onUpsertKey = { record -> vault.upsertKey(record) },
+                            onDeleteKey = { keyId ->
+                                scope.launch {
+                                    runCatching { vault.deleteKey(keyId) }
+                                        .onFailure { toast(it.message ?: "Couldn't delete key") }
+                                }
+                            },
+                            modifier = tabModifier,
+                        )
+
+                        AppScreen.SETTINGS -> SettingsScreen(
+                            knownHostCount = data.knownHosts.size,
+                            onOpenTerminalSettings = { currentScreen = AppScreen.SETTINGS_TERMINAL },
+                            onOpenKnownHosts = { currentScreen = AppScreen.SETTINGS_KNOWN_HOSTS },
+                            onBatteryPolicyChanged = { AppRuntime.powerMonitor.reapplyPreferences() },
+                            onAppLockChanged = onAppLockChanged,
+                            onBack = null,
+                            modifier = tabModifier,
                         )
 
                         else -> Unit
                     }
                 }
+            } else {
+                when (currentScreen) {
+                    AppScreen.TERMINAL -> TerminalScreen(
+                        sessionRegistry = sessions,
+                        onOpenHosts = { currentScreen = AppScreen.HOSTS },
+                        onOpenSftp = { host -> openSftpFor(host, AppScreen.TERMINAL) },
+                        onOpenTunnels = { currentScreen = AppScreen.TUNNELS },
+                        onOpenKeys = { currentScreen = AppScreen.KEYS },
+                        onOpenSettings = { currentScreen = AppScreen.SETTINGS },
+                    )
+
+                    AppScreen.SFTP -> {
+                        val resolvedHost = sftpHostId?.let { id -> data.hosts.firstOrNull { it.id == id } }
+                            ?: currentSftpQuickHost
+                        if (resolvedHost == null) {
+                            LaunchedEffect(Unit) { closeSftp() }
+                        } else {
+                            SftpScreen(
+                                host = resolvedHost,
+                                sftpRepository = sftp,
+                                vault = vault,
+                                interaction = interactionBridge,
+                                connectOptions = AppRuntime::connectOptions,
+                                onBack = ::closeSftp,
+                                transferManager = sftpTransfers,
+                                isCovered = isCovered,
+                            )
+                        }
+                    }
+
+                    AppScreen.SETTINGS_TERMINAL -> TerminalSettingsScreen(
+                        onBack = { currentScreen = AppScreen.SETTINGS },
+                    )
+
+                    AppScreen.SETTINGS_KNOWN_HOSTS -> KnownHostsScreen(
+                        entries = data.knownHosts,
+                        onRemove = { hostKeyId, algorithm ->
+                            scope.launch {
+                                runCatching { vault.remove(hostKeyId, algorithm) }
+                                    .onFailure { toast(it.message ?: "Couldn't remove host key") }
+                            }
+                        },
+                        onClearAll = {
+                            scope.launch {
+                                clearAllKnownHosts(vault, ::toast)
+                            }
+                        },
+                        onBack = { currentScreen = AppScreen.SETTINGS },
+                    )
+
+                    else -> Unit
+                }
             }
+
+            // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen. Not while
+            // locked or covered: whoever holds the phone could trust a host key.
+            SshPromptHost(prompt = pendingPrompt)
         }
-
-    }
-
-    if (isCovered) {
-        // On top, not instead: the screen below runs the transfer that keeps the vault open.
-        BackHandler { activity.moveTaskToBack(true) }
-        VaultLockScreen(errorMessage = unlockError, onUnlockRequested = onRequestUnlock)
-    } else if (vaultState is VaultState.Unlocked) {
-        // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen. Not while
-        // locked: whoever holds the phone could trust a host key.
-        SshPromptHost(prompt = pendingPrompt)
     }
 }
 
