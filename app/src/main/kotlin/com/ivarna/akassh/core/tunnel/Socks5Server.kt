@@ -45,11 +45,24 @@ fun interface DirectTcpOpener {
  * @param localPort 0 picks a free port, see [boundPort]
  * @throws IOException if the address can't be bound
  */
-class Socks5Server(
+class Socks5Server internal constructor(
     bindAddress: String,
     localPort: Int,
     private val opener: DirectTcpOpener,
+    private val maxClients: Int,
+    private val handshakeTimeoutMs: Int,
 ) : Closeable {
+
+    constructor(
+        bindAddress: String,
+        localPort: Int,
+        opener: DirectTcpOpener,
+    ) : this(bindAddress, localPort, opener, MAX_CLIENTS, HANDSHAKE_TIMEOUT_MS)
+
+    init {
+        require(maxClients > 0) { "maxClients must be positive" }
+        require(handshakeTimeoutMs > 0) { "handshakeTimeoutMs must be positive" }
+    }
 
     private val serverSocket = ServerSocket(localPort, BACKLOG, InetAddress.getByName(bindAddress))
 
@@ -57,7 +70,7 @@ class Socks5Server(
 
     // Every client blocks two threads for as long as it is connected. A limited view of the IO
     // dispatcher brings its own threads, so a busy browser can't starve the rest of the app.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2 * MAX_CLIENTS + 1))
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2 * maxClients + 1))
 
     /** Guards itself and [isClosed]. */
     private val clients = HashSet<Client>()
@@ -89,7 +102,7 @@ class Socks5Server(
                 continue
             }
             val client = Client(socket)
-            val isAccepted = synchronized(clients) { !isClosed && clients.size < MAX_CLIENTS && clients.add(client) }
+            val isAccepted = synchronized(clients) { !isClosed && clients.size < maxClients && clients.add(client) }
             if (!isAccepted) {
                 client.close()
                 continue
@@ -110,13 +123,14 @@ class Socks5Server(
     private suspend fun serve(client: Client) {
         val socket = client.socket
         socket.tcpNoDelay = true
-        socket.soTimeout = HANDSHAKE_TIMEOUT_MS
         // Not buffered: a client may send its first data right behind the request.
-        val input = DataInputStream(socket.getInputStream())
+        val rawInput = socket.getInputStream()
+        val deadlineNanos = System.nanoTime() + handshakeTimeoutMs.toLong() * 1_000_000L
+        val handshakeInput = DataInputStream(DeadlineInputStream(socket, rawInput, deadlineNanos))
         val output = socket.getOutputStream()
 
-        if (!negotiate(input, output)) return
-        val target = readRequest(input, output) ?: return
+        if (!negotiate(handshakeInput, output)) return
+        val target = readRequest(handshakeInput, output) ?: return
         val stream = try {
             opener.openDirectTcpIp(target.host, target.port)
         } catch (e: Exception) {
@@ -129,7 +143,7 @@ class Socks5Server(
         socket.soTimeout = 0
 
         coroutineScope {
-            launch { pump(client, input, stream.outputStream) { stream.outputStream.close() } }
+            launch { pump(client, rawInput, stream.outputStream) { stream.outputStream.close() } }
             pump(client, stream.inputStream, output) { socket.shutdownOutput() }
         }
     }
@@ -162,7 +176,7 @@ class Socks5Server(
             output.reply(REPLY_COMMAND_NOT_SUPPORTED)
             return null
         }
-        if (host.isEmpty()) {
+        if (host.isEmpty() || port !in 1..65535) {
             output.reply(REPLY_GENERAL_FAILURE)
             return null
         }
@@ -186,6 +200,33 @@ class Socks5Server(
     }
 
     private class Target(val host: String, val port: Int)
+
+    /** Bounds total wall-clock time across all handshake reads, not just idle gaps between reads. */
+    private class DeadlineInputStream(
+        private val socket: Socket,
+        private val delegate: InputStream,
+        private val deadlineNanos: Long,
+    ) : InputStream() {
+        override fun read(): Int {
+            applyRemainingTimeout()
+            return delegate.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            applyRemainingTimeout()
+            return delegate.read(b, off, len)
+        }
+
+        private fun applyRemainingTimeout() {
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) throw SocketTimeoutException("SOCKS5 handshake timed out")
+            // Round up so 1ns..1ms becomes 1ms — 0 would disable SO_TIMEOUT altogether.
+            val remainingMs = ((remainingNanos - 1L) / 1_000_000L + 1L)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            socket.soTimeout = remainingMs
+        }
+    }
 
     private class Client(val socket: Socket) : Closeable {
         private var stream: DirectTcpStream? = null

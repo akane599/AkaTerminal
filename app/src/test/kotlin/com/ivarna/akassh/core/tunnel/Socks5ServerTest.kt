@@ -238,7 +238,75 @@ class Socks5ServerTest {
         assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
     }
 
-    private fun server(opener: DirectTcpOpener) = Socks5Server("127.0.0.1", 0, opener).also { resources += it }
+    @Test
+    fun `port zero is refused without opening a connection`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+
+        val ipv4Client = connectTo(server)
+        ipv4Client.greet()
+        ipv4Client.request(1, byteArrayOf(127, 0, 0, 1), 0)
+        assertArrayEquals(failure(1), ipv4Client.read(10))
+        assertTrue(ipv4Client.isEnded())
+
+        val domainClient = connectTo(server)
+        domainClient.greet()
+        domainClient.requestName("example.com", 0)
+        assertArrayEquals(failure(1), domainClient.read(10))
+        assertTrue(domainClient.isEnded())
+
+        assertTrue("opener must not be called for port 0", requested.isEmpty())
+    }
+
+    @Test
+    fun `slow trickle handshake times out at total deadline`() {
+        val server = server(handshakeTimeoutMs = 250, opener = unused())
+
+        // Trickle auth methods inside negotiate() past the total deadline (1 byte every 80 ms > 250 ms total).
+        val slowGreet = connectTo(server)
+        slowGreet.soTimeout = 2_000
+        slowGreet.send(byteArrayOf(5, 6))
+        val trickleBytes = byteArrayOf(1, 2, 3, 4, 5, 0)
+        val greetStartMs = System.nanoTime() / 1_000_000L
+        var writeFailed = false
+        for (b in trickleBytes) {
+            Thread.sleep(80)
+            try {
+                slowGreet.send(byteArrayOf(b))
+            } catch (_: IOException) {
+                writeFailed = true
+                break
+            }
+        }
+        val greetEnded = writeFailed || slowGreet.isEnded()
+        val greetElapsedMs = System.nanoTime() / 1_000_000L - greetStartMs
+        assertTrue("expected slowloris greeting to be dropped by total deadline, elapsed=${greetElapsedMs}ms", greetEnded)
+
+        // Fast greeting, then trickle request bytes past the shared handshake deadline.
+        val slowRequest = connectTo(server)
+        slowRequest.soTimeout = 2_000
+        slowRequest.greet()
+        val requestBytes = byteArrayOf(5, 1, 0, 1, 127, 0, 0, 1, 0, 80)
+        var reqWriteFailed = false
+        for (b in requestBytes) {
+            Thread.sleep(80)
+            try {
+                slowRequest.send(byteArrayOf(b))
+            } catch (_: IOException) {
+                reqWriteFailed = true
+                break
+            }
+        }
+        assertTrue("expected slowloris request to be dropped by total deadline", reqWriteFailed || slowRequest.isEnded())
+    }
+
+    private fun server(
+        maxClients: Int = 128,
+        handshakeTimeoutMs: Int = 15_000,
+        opener: DirectTcpOpener,
+    ) = Socks5Server("127.0.0.1", 0, opener, maxClients, handshakeTimeoutMs).also { resources += it }
+
+    private fun server(opener: DirectTcpOpener) = server(maxClients = 128, handshakeTimeoutMs = 15_000, opener = opener)
 
     private fun unused() = DirectTcpOpener { _, _ -> error("Nothing should be opened") }
 
