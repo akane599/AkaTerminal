@@ -759,6 +759,7 @@ private fun SftpBrowserContent(
                     enabled = isReady,
                     canChange = isReady && browser.busy == null,
                     canUpload = isReady && browser.transfer == null,
+                    isCovered = isCovered,
                     sort = browser.sort,
                     showHidden = browser.showHidden,
                     onBack = ::leave,
@@ -910,6 +911,7 @@ private fun SftpTopBar(
     enabled: Boolean,
     canChange: Boolean,
     canUpload: Boolean,
+    isCovered: Boolean,
     sort: SftpSort,
     showHidden: Boolean,
     onBack: () -> Unit,
@@ -943,8 +945,14 @@ private fun SftpTopBar(
         SftpBarButton(Icons.Sharp.Upload, "Upload files", canUpload, onUpload)
         Box {
             var isMenuOpen by remember { mutableStateOf(false) }
-            SftpBarButton(Icons.AutoMirrored.Sharp.Sort, "Sort and view", enabled) { isMenuOpen = true }
-            DropdownMenu(expanded = isMenuOpen, onDismissRequest = { isMenuOpen = false }) {
+            LaunchedEffect(isCovered) { if (isCovered) isMenuOpen = false }
+            SftpBarButton(Icons.AutoMirrored.Sharp.Sort, "Sort and view", enabled && !isCovered) {
+                if (!isCovered) isMenuOpen = true
+            }
+            DropdownMenu(
+                expanded = isSftpTopBarMenuExpanded(isMenuOpen, isCovered),
+                onDismissRequest = { isMenuOpen = false },
+            ) {
                 val orders = listOf(
                     SftpSort.NAME to "Name",
                     SftpSort.MODIFIED to "Modified",
@@ -970,6 +978,9 @@ private fun SftpTopBar(
 private fun SftpBarButton(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     IconButton(onClick = onClick, enabled = enabled) { Icon(icon, contentDescription = label) }
 }
+
+internal fun isSftpTopBarMenuExpanded(isMenuOpen: Boolean, isCovered: Boolean): Boolean =
+    isMenuOpen && !isCovered
 
 @Composable
 private fun SftpCheckItem(label: String, isChecked: Boolean, onClick: () -> Unit) {

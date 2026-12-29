@@ -26,8 +26,10 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -206,6 +208,16 @@ class SftpScreenSecurityTest {
         assertNotNull(sftpNameProblem(".."))
         assertNotNull(sftpNameProblem("   "))
         assertNull(sftpNameProblem("report-2026.txt"))
+    }
+
+    // SEC-015
+
+    @Test
+    fun `SftpTopBar dropdown menu is suppressed whenever screen is covered by VaultLockScreen`() {
+        assertTrue(isSftpTopBarMenuExpanded(isMenuOpen = true, isCovered = false))
+        assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = false, isCovered = false))
+        assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = true, isCovered = true))
+        assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = false, isCovered = true))
     }
 
     private suspend fun openFakeSession(
