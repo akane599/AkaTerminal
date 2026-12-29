@@ -205,6 +205,7 @@ class SshShellTransportTest {
 
         allowCloseToFinish.countDown()
         listener.awaitClosed()
+        assertTrue(transport.awaitFinished(TIMEOUT_MS / 2))
         assertEquals(listOf(0 to "Exited with status 0"), listener.closed)
 
         // Once onClosed has finished reporting the real exit status, subsequent writes fail cleanly.

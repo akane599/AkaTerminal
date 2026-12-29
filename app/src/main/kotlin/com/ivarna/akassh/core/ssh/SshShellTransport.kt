@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -96,6 +97,7 @@ class SshShellTransport internal constructor(
     private val isRemoteEnding = AtomicBoolean()
     private val isEndReported = AtomicBoolean()
     private val isFinished = AtomicBoolean()
+    private val finishedLatch = CountDownLatch(1)
 
     /** Opens once input can be written, or never will be. */
     private val inputDecided = CountDownLatch(1)
@@ -121,6 +123,9 @@ class SshShellTransport internal constructor(
 
     internal val hasPendingPasswordForTest: Boolean
         get() = connectProfile?.password != null
+
+    internal fun awaitFinished(timeoutMs: Long): Boolean =
+        finishedLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
 
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
         if (!isStarted.compareAndSet(false, true)) return
@@ -193,6 +198,7 @@ class SshShellTransport internal constructor(
                 listener.onClosed(end.code, end.reason)
             } finally {
                 isFinished.set(true)
+                finishedLatch.countDown()
             }
         }
     }
