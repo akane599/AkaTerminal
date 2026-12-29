@@ -92,25 +92,16 @@ class ConnectionService : Service() {
             val page = if (sessions > 0) LaunchTargets.PAGE_TERMINAL else LaunchTargets.PAGE_TUNNELS
             open.putExtra(LaunchTargets.EXTRA_TARGET_PAGE, page)
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_flux)
-            .setContentTitle(getString(R.string.terminal_notification_title))
-            .setContentText(
-                if (isHeld) getString(R.string.terminal_notification_wakelock_held, summary) else summary,
-            )
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, PENDING_INTENT_FLAGS))
-            .addAction(0, getString(R.string.terminal_notification_exit), commandIntent(ACTION_EXIT))
-            .addAction(
-                0,
-                getString(if (isHeld) R.string.terminal_wakelock_release else R.string.terminal_wakelock_hold),
-                commandIntent(ACTION_TOGGLE_WAKELOCK),
-            )
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
+        return configureNotification(
+            builder = NotificationCompat.Builder(this, CHANNEL_ID),
+            title = getString(R.string.terminal_notification_title),
+            text = if (isHeld) getString(R.string.terminal_notification_wakelock_held, summary) else summary,
+            contentIntent = PendingIntent.getActivity(this, 0, open, PENDING_INTENT_FLAGS),
+            exitLabel = getString(R.string.terminal_notification_exit),
+            exitIntent = commandIntent(ACTION_EXIT),
+            wakeLockLabel = getString(if (isHeld) R.string.terminal_wakelock_release else R.string.terminal_wakelock_hold),
+            wakeLockIntent = commandIntent(ACTION_TOGGLE_WAKELOCK),
+        ).build()
     }
 
     private fun commandIntent(action: String): PendingIntent =
@@ -178,6 +169,35 @@ class ConnectionService : Service() {
                 Log.w(TAG, "Couldn't toggle the wakelock", e)
             }
         }
+
+        internal fun configureNotification(
+            builder: NotificationCompat.Builder,
+            title: CharSequence,
+            text: CharSequence,
+            contentIntent: PendingIntent?,
+            exitLabel: CharSequence,
+            exitIntent: PendingIntent?,
+            wakeLockLabel: CharSequence,
+            wakeLockIntent: PendingIntent?,
+        ): NotificationCompat.Builder = builder
+            .setSmallIcon(R.drawable.ic_stat_flux)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(contentIntent)
+            .addAction(authRequiredAction(exitLabel, exitIntent))
+            .addAction(authRequiredAction(wakeLockLabel, wakeLockIntent))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+
+        private fun authRequiredAction(
+            title: CharSequence,
+            intent: PendingIntent?,
+        ): NotificationCompat.Action = NotificationCompat.Action.Builder(0, title, intent)
+            .setAuthenticationRequired(true)
+            .build()
 
         private fun intent(ctx: Context) = Intent(ctx, ConnectionService::class.java)
     }

@@ -1,8 +1,11 @@
 package com.ivarna.akassh.core.service
 
+import android.content.ContextWrapper
+import androidx.core.app.NotificationCompat
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_EXIT
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_TOGGLE_WAKELOCK
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionServiceCommandsTest {
@@ -84,5 +87,25 @@ class ConnectionServiceCommandsTest {
         assertEquals("1 session · 3 tunnels", ConnectionServiceCommands.summary(1, 3))
         assertEquals("1 session · 1 transfer", ConnectionServiceCommands.summary(1, 0, 1))
         assertEquals("2 transfers", ConnectionServiceCommands.summary(0, 0, 2))
+    }
+
+    @Test
+    fun `notification uses private visibility and requires authentication for actions`() {
+        val builder = ConnectionService.configureNotification(
+            builder = NotificationCompat.Builder(ContextWrapper(null), "connections"),
+            title = "AkaSSH",
+            text = "1 session",
+            contentIntent = null,
+            exitLabel = "Exit",
+            exitIntent = null,
+            wakeLockLabel = "Hold wakelock",
+            wakeLockIntent = null,
+        )
+        val visibilityField = NotificationCompat.Builder::class.java.getDeclaredField("mVisibility").apply {
+            isAccessible = true
+        }
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, visibilityField.getInt(builder))
+        assertEquals(2, builder.mActions.size)
+        assertTrue(builder.mActions.all { it.isAuthenticationRequired })
     }
 }
