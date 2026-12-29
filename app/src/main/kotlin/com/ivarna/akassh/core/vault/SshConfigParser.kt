@@ -91,14 +91,29 @@ private class Block(val patterns: List<String>) {
 }
 
 private fun globMatches(pattern: String, value: String): Boolean {
-    val regex = pattern.replace(Regex("\\*+"), "*").map {
-        when (it) {
-            '*' -> ".*"
-            '?' -> "."
-            else -> Regex.escape(it.toString())
+    var p = 0
+    var v = 0
+    var star = -1
+    var match = 0
+    while (v < value.length) {
+        when {
+            p < pattern.length && (pattern[p] == '?' || pattern[p] == value[v]) -> {
+                p++
+                v++
+            }
+            p < pattern.length && pattern[p] == '*' -> {
+                star = p++
+                match = v
+            }
+            star != -1 -> {
+                p = star + 1
+                v = ++match
+            }
+            else -> return false
         }
     }
-    return Regex(regex.joinToString("")).matches(value)
+    while (p < pattern.length && pattern[p] == '*') p++
+    return p == pattern.length
 }
 
 private val OPTION_LINE = Regex("""([^\s="]+)(?:\s*=\s*|\s+)(.*)""")

@@ -126,6 +126,28 @@ class SshConfigParserTest {
     }
 
     @Test
+    fun alternatingWildcards_doNotBacktrackExponentially() {
+        val pattern = "*a".repeat(20) + "*b"
+        val target = "a".repeat(50)
+        val matchingTarget = "a".repeat(50) + "b"
+        val startNs = System.nanoTime()
+        val import = parse(
+            """
+            Host $pattern
+                User matched
+            Host $target
+                User direct
+            Host $matchingTarget
+                User direct
+            """,
+        )
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals("direct", import.host(target).username)
+        assertEquals("matched", import.host(matchingTarget).username)
+        assertTrue("Expected linear glob matching (< 500 ms), took ${elapsedMs}ms", elapsedMs < 500)
+    }
+
+    @Test
     fun proxyJump_linksAliases_inAnyOrder() {
         val import = parse(
             """
