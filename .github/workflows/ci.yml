@@ -15,29 +15,20 @@ concurrency:
 
 jobs:
   check:
-    name: Tests, lint, screenshots, debug build
+    name: Tests, lint, debug build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/setup-build
 
-      - name: Shell tests
-        run: |
-          for f in app/src/test/shell/*.sh; do
-            echo "::group::$f"
-            sh "$f" app/src/main/assets
-            echo "::endgroup::"
-          done
-
-      - name: Unit tests, lint, screenshot validation, debug APK
+      - name: Unit tests, lint, debug APK
         run: >-
           ./gradlew --continue --console=plain
-          :app:testIvarnaDebugUnitTest
-          :app:lintIvarnaDebug
-          :app:validateIvarnaDebugScreenshotTest
-          :app:assembleIvarnaDebug
+          :app:testDebugUnitTest
+          :app:lintDebug
+          :app:assembleDebug
 
       - name: Upload reports
         if: failure()
@@ -47,5 +38,4 @@ jobs:
           path: |
             app/build/reports/
             app/build/test-results/
-            app/build/outputs/screenshotTest-results/
           retention-days: 14

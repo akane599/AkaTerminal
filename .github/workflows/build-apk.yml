@@ -2,7 +2,7 @@ name: Build APKs
 
 # Run from Actions → Build APKs → Run workflow. The APKs land in the run's artifacts.
 # The release APK is signed with the release key when these repository secrets exist,
-# and unsigned (app-ivarna-release-unsigned.apk) otherwise:
+# and unsigned (app-release-unsigned.apk) otherwise:
 #   RELEASE_KEYSTORE_BASE64   base64 of the keystore file (.p12 / .jks)
 #   RELEASE_STORE_PASSWORD
 #   RELEASE_KEY_ALIAS
@@ -26,7 +26,7 @@ jobs:
   build:
     name: Build ${{ inputs.variant }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -63,8 +63,8 @@ jobs:
           VARIANT: ${{ inputs.variant }}
         run: |
           tasks=()
-          [ "$VARIANT" != debug ] && tasks+=(:app:assembleIvarnaRelease)
-          [ "$VARIANT" != release ] && tasks+=(:app:assembleIvarnaDebug)
+          [ "$VARIANT" != debug ] && tasks+=(:app:assembleRelease)
+          [ "$VARIANT" != release ] && tasks+=(:app:assembleDebug)
           ./gradlew --console=plain "${tasks[@]}"
 
       - name: Collect APKs
@@ -74,14 +74,14 @@ jobs:
           mkdir -p "$out"
           sha=$(git rev-parse --short HEAD)
           version=$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
-          base="AkaTerminal-v${version}-${sha}"
-          rel=app/build/outputs/apk/ivarna/release
-          if [ -f "$rel/app-ivarna-release.apk" ]; then
-            cp "$rel/app-ivarna-release.apk" "$out/$base.apk"
-          elif [ -f "$rel/app-ivarna-release-unsigned.apk" ]; then
-            cp "$rel/app-ivarna-release-unsigned.apk" "$out/$base-unsigned.apk"
+          base="AkaSSH-v${version}-${sha}"
+          rel=app/build/outputs/apk/release
+          if [ -f "$rel/app-release.apk" ]; then
+            cp "$rel/app-release.apk" "$out/$base.apk"
+          elif [ -f "$rel/app-release-unsigned.apk" ]; then
+            cp "$rel/app-release-unsigned.apk" "$out/$base-unsigned.apk"
           fi
-          dbg=app/build/outputs/apk/ivarna/debug/app-ivarna-debug.apk
+          dbg=app/build/outputs/apk/debug/app-debug.apk
           [ -f "$dbg" ] && cp "$dbg" "$out/$base-debug.apk"
           (cd "$out" && sha256sum *.apk > SHA256SUMS.txt)
           echo "name=$base" >> "$GITHUB_OUTPUT"
