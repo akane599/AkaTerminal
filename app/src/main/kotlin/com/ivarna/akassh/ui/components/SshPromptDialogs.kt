@@ -46,7 +46,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.core.runtime.PendingSshPrompt
+import com.ivarna.akassh.core.ssh.AuthPrompts
 import com.ivarna.akassh.core.ssh.HostKeyPrompt
+import com.ivarna.akassh.core.ssh.sanitizeServerPromptText
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
 import com.ivarna.akassh.ui.components.aka.akaTile
@@ -163,8 +165,25 @@ private fun PassphraseDialog(prompt: PendingSshPrompt.Passphrase) {
 
 @Composable
 private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteractive) {
-    val answers = remember(prompt) { mutableStateListOf<String>().apply { prompt.fields.forEach { _ -> add("") } } }
-    fun submit() = prompt.respond(answers.toList())
+    val boundedFields = remember(prompt) { prompt.fields.take(AuthPrompts.MAX_KBI_PROMPTS) }
+    val safeName = remember(prompt) {
+        sanitizeServerPromptText(prompt.name, AuthPrompts.MAX_KBI_LABEL_CHARS).trim()
+    }
+    val safeInstruction = remember(prompt) {
+        sanitizeServerPromptText(
+            prompt.instruction,
+            AuthPrompts.MAX_KBI_INSTRUCTION_CHARS,
+            allowNewlines = true,
+        ).trim()
+    }
+    val answers = remember(prompt) { mutableStateListOf<String>().apply { boundedFields.forEach { _ -> add("") } } }
+    fun submit() {
+        if (prompt.fields.size > AuthPrompts.MAX_KBI_PROMPTS) {
+            prompt.respond(null)
+        } else {
+            prompt.respond(answers.toList())
+        }
+    }
     PromptDialog(
         title = "The server is asking",
         onDismiss = { prompt.respond(null) },
@@ -176,18 +195,22 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
             BodyText(target)
         }
         // Written by the server, so it stays below the app's own title and target identity.
-        if (prompt.name.isNotBlank()) {
+        if (safeName.isNotBlank()) {
             Text(
-                prompt.name.trim(),
+                safeName,
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
-        if (prompt.instruction.isNotBlank()) BodyText(prompt.instruction.trim())
-        prompt.fields.forEachIndexed { index, field ->
-            val isLast = index == prompt.fields.lastIndex
+        if (safeInstruction.isNotBlank()) BodyText(safeInstruction)
+        boundedFields.forEachIndexed { index, field ->
+            val isLast = index == boundedFields.lastIndex
+            val label = sanitizeServerPromptText(field.prompt, AuthPrompts.MAX_KBI_LABEL_CHARS)
+                .trim()
+                .trimEnd(':')
+                .ifEmpty { "Answer" }
             LabeledField(
-                label = field.prompt.trim().trimEnd(':').ifEmpty { "Answer" },
+                label = label,
                 value = answers[index],
                 onValueChange = { answers[index] = it },
                 secret = !field.echo,

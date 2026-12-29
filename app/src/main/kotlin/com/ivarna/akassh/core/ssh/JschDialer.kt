@@ -344,16 +344,33 @@ internal class AuthPrompts(
     ): Array<String>? {
         // A message without questions, which still has to be answered.
         if (prompt.isEmpty()) return emptyArray()
-        val fields = prompt.mapIndexed { index, text -> KeyboardInteractiveField(text, echo[index]) }
+        if (prompt.size > MAX_KBI_PROMPTS) {
+            isCancelled = true
+            return null
+        }
+        val fields = prompt.mapIndexed { index, text ->
+            KeyboardInteractiveField(
+                prompt = sanitizeServerPromptText(text, MAX_KBI_LABEL_CHARS),
+                echo = echo.getOrElse(index) { false },
+            )
+        }
+        val safeName = sanitizeServerPromptText(name, MAX_KBI_LABEL_CHARS)
+        val safeInstruction = sanitizeServerPromptText(instruction, MAX_KBI_INSTRUCTION_CHARS, allowNewlines = true)
         return ask {
             interaction.promptKeyboardInteractive(
                 hostLabel = profile.displayTitle,
                 username = profile.username,
-                name = name.orEmpty(),
-                instruction = instruction.orEmpty(),
+                name = safeName,
+                instruction = safeInstruction,
                 fields = fields,
             )
         }?.toTypedArray()
+    }
+
+    internal companion object {
+        const val MAX_KBI_PROMPTS = 16
+        const val MAX_KBI_LABEL_CHARS = 256
+        const val MAX_KBI_INSTRUCTION_CHARS = 2048
     }
 
     private fun <T : Any> ask(question: suspend () -> T?): T? {
@@ -370,4 +387,27 @@ internal class AuthPrompts(
     override fun promptYesNo(message: String?): Boolean = false
 
     override fun showMessage(message: String?) = Unit
+}
+
+/** Bounds server-supplied prompt text and strips control and BiDi override/isolate characters. */
+internal fun sanitizeServerPromptText(raw: String?, maxChars: Int, allowNewlines: Boolean = false): String {
+    if (raw.isNullOrEmpty() || maxChars <= 0) return ""
+    val scanLimit = minOf(raw.length, maxChars * 4)
+    val out = StringBuilder(minOf(raw.length, maxChars))
+    for (index in 0 until scanLimit) {
+        if (out.length >= maxChars) break
+        val ch = raw[index]
+        if (isDisallowedPromptChar(ch, allowNewlines)) continue
+        out.append(ch)
+    }
+    return out.toString()
+}
+
+private fun isDisallowedPromptChar(ch: Char, allowNewlines: Boolean): Boolean {
+    val code = ch.code
+    if (ch == '\n') return !allowNewlines
+    if (ch == '\t') return false
+    if (code < 0x20 || code in 0x7F..0x9F) return true
+    return code == 0x061C || code == 0x200E || code == 0x200F ||
+        code in 0x202A..0x202E || code in 0x2066..0x2069
 }

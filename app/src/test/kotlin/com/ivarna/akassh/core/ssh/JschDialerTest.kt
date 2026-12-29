@@ -8,6 +8,7 @@ import com.jcraft.jsch.JSchException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -112,5 +113,78 @@ class JschDialerTest {
         assertEquals(listOf("ok"), result?.toList())
         assertEquals("Bastion Jump", capturedHost)
         assertEquals("jumpuser", capturedUser)
+    }
+
+    @Test
+    fun `keyboard interactive rejects excessive prompt count without calling UI`() {
+        var called = false
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                called = true
+                return List(fields.size) { "" }
+            }
+        }
+        val prompts = AuthPrompts(host("a"), interaction)
+        val many = Array(100) { "Prompt $it:" }
+        val echoes = BooleanArray(100) { false }
+
+        val result = prompts.promptKeyboardInteractive(null, "name", "instr", many, echoes)
+
+        assertNull(result)
+        assertFalse(called)
+        assertTrue(prompts.isCancelled)
+    }
+
+    @Test
+    fun `keyboard interactive bounds text lengths and strips control and bidi characters`() {
+        var capturedName = ""
+        var capturedInstruction = ""
+        var capturedFields = emptyList<KeyboardInteractiveField>()
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                capturedName = name
+                capturedInstruction = instruction
+                capturedFields = fields
+                return List(fields.size) { "x" }
+            }
+        }
+        val prompts = AuthPrompts(host("a"), interaction)
+
+        val result = prompts.promptKeyboardInteractive(
+            destination = null,
+            name = "A\u001b\u202e" + "n".repeat(1_000),
+            instruction = "Line1\nLine2\u0007\u2066" + "i".repeat(20_000),
+            prompt = arrayOf("P\u202e\u0000" + "p".repeat(1_000), "Second:"),
+            echo = booleanArrayOf(true), // shorter than prompt array
+        )
+
+        assertEquals(listOf("x", "x"), result?.toList())
+        assertTrue("name must be bounded", capturedName.length <= 256)
+        assertFalse(capturedName.contains('\u001b'))
+        assertFalse(capturedName.contains('\u202e'))
+        assertTrue("instruction must be bounded", capturedInstruction.length <= 2048)
+        assertTrue(capturedInstruction.startsWith("Line1\nLine2"))
+        assertFalse(capturedInstruction.contains('\u0007'))
+        assertFalse(capturedInstruction.contains('\u2066'))
+        assertEquals(2, capturedFields.size)
+        assertTrue("prompt label must be bounded", capturedFields[0].prompt.length <= 256)
+        assertFalse(capturedFields[0].prompt.contains('\u202e'))
+        assertFalse(capturedFields[0].prompt.contains('\u0000'))
+        assertTrue(capturedFields[0].echo)
+        assertFalse(capturedFields[1].echo)
     }
 }
