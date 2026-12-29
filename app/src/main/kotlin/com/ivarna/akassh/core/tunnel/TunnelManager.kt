@@ -15,14 +15,17 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -171,12 +174,16 @@ class TunnelManager internal constructor(
         if (lost.isEmpty()) return
         notifyActiveCount()
         // Frees the listening ports.
-        CoroutineScope(ioDispatcher).launch { lost.forEach { it.release() } }
+        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+            lost.forEach { tunnel -> launch { tunnel.release() } }
+        }
     }
 
     private suspend fun stopWhere(predicate: (ActiveTunnel) -> Boolean) = withContext(NonCancellable) {
         val matching = synchronized(lock) { (tunnels.values + closing.values).filter { predicate(it.state) } }
-        matching.forEach { shutDown(it) }
+        coroutineScope {
+            matching.forEach { tunnel -> launch { shutDown(tunnel) } }
+        }
     }
 
     /** Returns the listening port. What it opens goes straight into [tunnel], so that nothing gets lost. */
@@ -189,7 +196,7 @@ class TunnelManager internal constructor(
     ): Int {
         val lease = connector.acquire(host, lookup, interaction, options.copy(isolated = true))
         tunnel.lease = lease
-        return withContext(ioDispatcher) {
+        return runInterruptible(ioDispatcher) {
             val forward = forwarder.open(lease, tunnel.state.rule, options)
             tunnel.forward = forward
             forward.boundPort
