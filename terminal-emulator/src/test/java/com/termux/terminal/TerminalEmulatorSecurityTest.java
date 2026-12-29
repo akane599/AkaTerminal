@@ -284,4 +284,34 @@ public class TerminalEmulatorSecurityTest {
         narrow.setChar(0, 0xE0100, TextStyle.NORMAL);
         assertEquals(3, narrow.getSpaceUsed());
     }
+
+    @Test
+    public void bug011_altScreenVerticalShrink_preservesOrderedBottomRows() {
+        // Case 1: rows 0..29 filled, rows 30..39 blank, cursor at row 29; shrink 80x40 -> 80x20.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 40, 100, new RecordingClient());
+        feed(emu, "\u001b[?1049h");
+        for (int i = 0; i < 30; i++) {
+            feed(emu, "row" + i + (i < 29 ? "\r\n" : ""));
+        }
+        emu.resize(80, 20);
+        String transcript = emu.getScreen().getTranscriptText();
+        assertTrue("row29 must be retained after alt-screen shrink; got:\n" + transcript,
+            transcript.contains("row29"));
+        assertFalse("row0 must not wrap below row19; got:\n" + transcript,
+            transcript.contains("row0"));
+        assertTrue("row20 must precede row29; got:\n" + transcript,
+            transcript.indexOf("row20") >= 0 && transcript.indexOf("row20") < transcript.indexOf("row29"));
+
+        // Case 2: all 40 rows filled (rows 0..39); shrink 80x40 -> 80x20 retains rows 20..39 in order.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 80, 40, 100, new RecordingClient());
+        feed(emu2, "\u001b[?1049h");
+        for (int i = 0; i < 40; i++) {
+            feed(emu2, "line" + i + (i < 39 ? "\r\n" : ""));
+        }
+        emu2.resize(80, 20);
+        String[] lines = emu2.getScreen().getTranscriptText().split("\n");
+        assertEquals(20, lines.length);
+        assertEquals("line20", lines[0]);
+        assertEquals("line39", lines[19]);
+    }
 }
