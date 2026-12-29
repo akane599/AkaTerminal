@@ -193,13 +193,15 @@ class SftpSession internal constructor(
             return@onChannel
         }
         try {
-            channel.openWrite(staged).use { copy(input, it, totalBytes, onProgress) }
-            copyAccess(existing, staged)
+            channel.openWrite(staged.file).use { copy(input, it, totalBytes, onProgress) }
+            copyAccess(existing, staged.file)
             currentCoroutineContext().ensureActive()
-            replace(target, staged)
+            replace(target, staged.file)
         } catch (e: Throwable) {
-            runCatching { channel.rm(staged) }
+            runCatching { channel.rm(staged.file) }
             throw e
+        } finally {
+            runCatching { channel.rmdir(staged.dir) }
         }
     }
 
@@ -298,17 +300,47 @@ class SftpSession internal constructor(
     private fun requireFile(path: String): SftpAttributes =
         channel.stat(path).also { if (it.isDirectory) throw IOException("$path is a directory") }
 
-    /** An empty file next to [target] that nobody else can read, or null if there can't be one. */
-    private fun createStaged(target: String): String? {
-        val staged = siblingOf(target, "tmp")
+    private data class StagedFile(val dir: String, val file: String)
+
+    /**
+     * An empty `0600` file inside an owner-only (`0700`) staging directory next to [target], or null
+     * if the server can't guarantee owner-only staging (in which case the caller overwrites in place).
+     */
+    private fun createStaged(target: String): StagedFile? {
+        val dir = siblingOf(target, "stage")
         try {
-            channel.openWrite(staged).close()
-        } catch (_: IOException) {
+            channel.mkdir(dir)
+        } catch (e: IOException) {
+            if (!lease.isConnected) throw e
             return null
         }
-        // The file it replaces may be a secret.
-        ignoringRefusal { channel.chmod(staged, OWNER_ONLY) }
-        return staged
+        var file: String? = null
+        try {
+            // Lock down the staging directory before creating any file inside it.
+            channel.chmod(dir, OWNER_DIR_ONLY)
+            val dirAttrs = channel.lstat(dir)
+            if (!dirAttrs.isDirectory || dirAttrs.isSymlink || !isOwnerOnly(dirAttrs.mode)) {
+                runCatching { channel.rmdir(dir) }
+                return null
+            }
+            val staged = SftpPaths.join(dir, "upload-${UUID.randomUUID().toString().take(8)}.tmp")
+            file = staged
+            channel.openWrite(staged).close()
+            // The file it replaces may be a secret.
+            channel.chmod(staged, OWNER_ONLY)
+            val fileAttrs = channel.lstat(staged)
+            if (fileAttrs.isDirectory || fileAttrs.isSymlink || !isOwnerOnly(fileAttrs.mode)) {
+                runCatching { channel.rm(staged) }
+                runCatching { channel.rmdir(dir) }
+                return null
+            }
+            return StagedFile(dir, staged)
+        } catch (e: IOException) {
+            file?.let { runCatching { channel.rm(it) } }
+            runCatching { channel.rmdir(dir) }
+            if (!lease.isConnected) throw e
+            return null
+        }
     }
 
     /** As far as the server allows: only root may give files away. */
@@ -457,6 +489,14 @@ class SftpSession internal constructor(
 
         /** 0600 */
         const val OWNER_ONLY = 0x180
+
+        /** 0700 */
+        const val OWNER_DIR_ONLY = 0x1c0
+
+        /** 0077 (group and other rwx bits) */
+        const val GROUP_OR_OTHER = 0x3f
+
+        fun isOwnerOnly(mode: Int?): Boolean = mode != null && (mode and GROUP_OR_OTHER) == 0
 
         fun siblingOf(path: String, extension: String): String = SftpPaths.join(
             SftpPaths.parent(path),

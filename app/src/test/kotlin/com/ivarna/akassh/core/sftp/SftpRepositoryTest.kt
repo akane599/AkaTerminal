@@ -280,6 +280,59 @@ class SftpRepositoryTest {
     }
 
     @Test
+    fun `an upload does not downgrade a 0600 file when chmod is refused`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        remote.canChmod = { false }
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
+    fun `an upload does not downgrade a 0600 file when chmod is silently ignored`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        remote.ignoreChmod = true
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
+    fun `a staged upload creates its temp file only inside an owner-only staging directory`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        val observed = mutableListOf<Triple<String, Int, Int>>() // (path, parentMode, fileModeWhenWritten)
+        remote.onWriteCommit = { path, size ->
+            val parentMode = remote.files.getValue(SftpPaths.parent(path)).mode
+            val fileMode = remote.files.getValue(path).mode
+            observed += Triple(path, parentMode, if (size > 0) fileMode else -1)
+        }
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        assertTrue("expected staged writes", observed.isNotEmpty())
+        for ((path, parentMode, writtenMode) in observed) {
+            assertTrue("staged file $path must live inside a staging subdir, not directly in /home/akane",
+                SftpPaths.parent(path) != "/home/akane")
+            assertEquals("parent staging dir must be 0700 before file creation", 0, parentMode and 0x3f)
+            if (writtenMode >= 0) {
+                assertEquals("staged file must be 0600 before payload write", 0, writtenMode and 0x3f)
+            }
+        }
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
     fun `an upload doesn't replace a directory`() = runTest {
         remote.dir("/home/akane/a")
         assertFails { open().upload(ByteArrayInputStream(content(20)), "a") }
@@ -536,6 +589,9 @@ class SftpRepositoryTest {
         var closeErrorFor: (String) -> Boolean = { true }
         var canRename: (from: String, to: String) -> Boolean = { _, _ -> true }
         var canCreate: (String) -> Boolean = { true }
+        var canChmod: (String) -> Boolean = { true }
+        var ignoreChmod = false
+        var onWriteCommit: (path: String, size: Int) -> Unit = { _, _ -> }
         var closeCount = 0
         var openStreams = 0
         var bytesRead = 0L
@@ -600,7 +656,9 @@ class SftpRepositoryTest {
                 override fun close() {
                     openStreams--
                     closeError?.takeIf { closeErrorFor(target) }?.let { throw it }
-                    node.content = toByteArray()
+                    val written = toByteArray()
+                    onWriteCommit(target, written.size)
+                    node.content = written
                 }
             }
         }
@@ -610,7 +668,9 @@ class SftpRepositoryTest {
         override fun realpath(path: String) = resolvePath(path, followLast = true)
 
         override fun chmod(path: String, mode: Int) {
-            node(resolvePath(path, followLast = true)).mode = mode
+            if (!canChmod(path)) throw IOException("$path: Permission denied")
+            val target = node(resolvePath(path, followLast = true))
+            if (!ignoreChmod) target.mode = mode
         }
 
         override fun chown(path: String, uid: Int, gid: Int) {
