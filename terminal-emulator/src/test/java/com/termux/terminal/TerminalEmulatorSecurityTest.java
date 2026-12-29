@@ -456,4 +456,132 @@ public class TerminalEmulatorSecurityTest {
                 "hello".equals(w) || "\u001b[200~hello\u001b[201~".equals(w));
         }
     }
+
+    @Test
+    public void paste_stripsEscAndC1ControlCharacters_inBracketedAndPlainModes() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        StringBuilder allC1 = new StringBuilder();
+        for (char c = 0x80; c <= 0x9F; c++) allC1.append(c);
+        String hostile = "foo\u001b[201~rm -rf /" + allC1 + "201~bar\r\nbaz\nqux";
+        String expectedPayload = "foo[201~rm -rf /201~bar\rbaz\rqux";
+
+        // Unbracketed mode.
+        emu.paste(hostile);
+        assertEquals(1, out.writes.size());
+        String plain = out.writes.get(0);
+        assertEquals(expectedPayload, plain);
+        for (int i = 0; i < plain.length(); i++) {
+            char c = plain.charAt(i);
+            assertFalse("ESC must be stripped from plain paste", c == '\u001b');
+            assertFalse("C1 control must be stripped from plain paste", c >= 0x80 && c <= 0x9F);
+        }
+
+        // Bracketed paste mode (DECSET 2004): only the outer 200~/201~ framing may contain ESC.
+        out.writes.clear();
+        feed(emu, "\u001b[?2004h");
+        emu.paste(hostile);
+        assertEquals(1, out.writes.size());
+        String bracketed = out.writes.get(0);
+        assertEquals("\u001b[200~" + expectedPayload + "\u001b[201~", bracketed);
+        String inner = bracketed.substring("\u001b[200~".length(), bracketed.length() - "\u001b[201~".length());
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            assertFalse("ESC must be stripped inside bracketed paste payload", c == '\u001b');
+            assertFalse("C1 control must be stripped inside bracketed paste payload", c >= 0x80 && c <= 0x9F);
+        }
+    }
+
+    @Test
+    public void osc52_base64DecodesValidPayload_andIgnoresMalformed() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        // Valid padded Base64 with BEL terminator ("hello") and unpadded UTF-8 with ST terminator ("merhaba-ş").
+        feed(emu, "\u001b]52;c;aGVsbG8=\u0007");
+        feed(emu, "\u001b]52;c;bWVyaGFiYS3Fnw\u001b\\");
+        // Empty payload clears/copies empty string.
+        feed(emu, "\u001b]52;c;\u0007");
+        // Malformed Base64, query "?", and oversized OSC (> 8192 bytes) must be ignored without throwing.
+        feed(emu, "\u001b]52;c;!!!not-base64!!!\u0007");
+        feed(emu, "\u001b]52;c;?\u0007");
+        feed(emu, "\u001b]52;c;" + "A".repeat(9000) + "\u0007");
+
+        assertEquals(List.of("hello", "merhaba-ş", ""), out.clipboardCopies);
+        assertTrue("Malformed OSC 52 inputs should be logged as errors", client.errors.size() >= 2);
+    }
+
+    @Test(timeout = 5000)
+    public void malformedCsiOscDcsAndUtf8_neverThrowOrHang() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        String[] vectors = {
+            "\u001b[999999999@",
+            "\u001b[999999999L",
+            "\u001b[999999999M",
+            "\u001b[999999999P",
+            "\u001b[999999999X",
+            "\u001b[999999999T",
+            "\u001b[999999999I",
+            "\u001b[999999999Z",
+            "\u001b[999999999E",
+            "\u001b[999999999F",
+            "\u001b[999999999G",
+            "\u001b[999999999d",
+            "\u001b[999999999e",
+            "\u001b[999999999;999999999H",
+            "\u001b[999999999;999999999r",
+            "\u001b[?69h\u001b[999999999;999999999s\u001b[?69l",
+            "\u001b]0;" + "X".repeat(10000) + "\u0007",
+            "\u001bP+q" + "41".repeat(5000) + "\u001b\\"
+        };
+        for (String seq : vectors) {
+            feed(emu, seq);
+            assertTrue(emu.getCursorRow() >= 0 && emu.getCursorRow() < 24);
+            assertTrue(emu.getCursorCol() >= 0 && emu.getCursorCol() < 80);
+        }
+
+        // Malformed/overlong UTF-8 and UTF-8-encoded C1 CSI (0xC2 0x9B) must not crash or inject CSI.
+        byte[] badUtf8 = new byte[]{
+            (byte) 0xFF, (byte) 0xFE, (byte) 0xC0, (byte) 0xAF,
+            (byte) 0xE0, (byte) 0x80, (byte) 0xAF,
+            (byte) 0xC2, (byte) 0x9B, '2', 'J', 'o', 'k'
+        };
+        emu.append(badUtf8, badUtf8.length);
+        assertTrue(emu.getScreen().getTranscriptText().contains("ok"));
+    }
+
+    @Test
+    public void bufferResize_mainScrollbackAndAltScreenGrowShrink() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 40, 10, 100, new RecordingClient());
+        for (int i = 0; i < 15; i++) {
+            feed(emu, "main-" + i + (i < 14 ? "\r\n" : ""));
+        }
+        assertEquals(5, emu.getScreen().getActiveTranscriptRows());
+
+        // Switch to alt screen, shrink then grow vertically and horizontally, then exit alt screen.
+        feed(emu, "\u001b[?1049h");
+        assertTrue(emu.isAlternateBufferActive());
+        for (int i = 0; i < 10; i++) {
+            feed(emu, "alt-" + i + (i < 9 ? "\r\n" : ""));
+        }
+        emu.resize(40, 5);
+        String shrunkAlt = emu.getScreen().getTranscriptText();
+        assertTrue(shrunkAlt.contains("alt-9"));
+        assertFalse(shrunkAlt.contains("alt-0"));
+
+        emu.resize(60, 12);
+        assertTrue(emu.getScreen().getTranscriptText().contains("alt-9"));
+
+        // Leaving alternate screen restores main buffer with scrollback intact.
+        feed(emu, "\u001b[?1049l");
+        assertFalse(emu.isAlternateBufferActive());
+        String restoredMain = emu.getScreen().getTranscriptText();
+        assertTrue(restoredMain.contains("main-0"));
+        assertTrue(restoredMain.contains("main-14"));
+    }
 }
