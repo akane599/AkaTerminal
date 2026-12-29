@@ -23,6 +23,8 @@ import com.ivarna.akassh.core.terminal.TerminalWakeLock
  */
 class ConnectionService : Service() {
 
+    private var stoppedAtSeq: Long? = null
+
     private inner class PlatformActions(private val startId: Int) : ConnectionServiceCommands.Actions {
         override fun liveSessionCount(): Int = AppRuntime.sessions.liveSessionCount
         override fun liveTunnelCount(): Int = AppRuntime.tunnels.activeCount
@@ -32,14 +34,18 @@ class ConnectionService : Service() {
         override fun releaseWakeLock() = TerminalWakeLock.release()
 
         override fun stop() {
+            if (state.consumePendingForegroundStart()) {
+                startAsForeground(createNotification(0, 0, 0))
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             // Does nothing if another command is on its way. Stopping regardless would crash the app
             // if that one came through startForegroundService().
-            isStarted = !stopSelfResult(startId)
+            val stopped = state.stop { stopSelfResult(startId) }
+            if (stopped != null) stoppedAtSeq = stopped
         }
 
         override fun showForeground(sessions: Int, tunnels: Int, transfers: Int) {
-            isStarted = true
+            state.markForeground()
             startAsForeground(createNotification(sessions, tunnels, transfers))
         }
     }
@@ -64,8 +70,7 @@ class ConnectionService : Service() {
     }
 
     override fun onDestroy() {
-        isStarted = false
-        TerminalWakeLock.release()
+        state.onDestroy(stoppedAtSeq) { TerminalWakeLock.release() }
         super.onDestroy()
     }
 
@@ -131,33 +136,26 @@ class ConnectionService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val PENDING_INTENT_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
 
-        /** Whether the service runs, or was asked to. */
-        @Volatile
-        private var isStarted = false
+        private val state = ConnectionServiceState()
 
-        /** Starts, updates or stops the service for that many open connections. Calls must not overlap. */
+        /** Starts, updates or stops the service for that many open connections. */
         fun sync(ctx: Context, sessions: Int, tunnels: Int, transfers: Int = 0) {
             val update = intent(ctx)
                 .putExtra(EXTRA_SESSION_COUNT, sessions)
                 .putExtra(EXTRA_TUNNEL_COUNT, tunnels)
                 .putExtra(EXTRA_TRANSFER_COUNT, transfers)
             val isNeeded = sessions + tunnels + transfers > 0
-            // Not only once the service gets to it.
-            if (!isNeeded) TerminalWakeLock.release()
             try {
-                when {
-                    // Also allowed in the background, which startForegroundService() isn't.
-                    isStarted -> ctx.startService(update)
-                    isNeeded -> {
-                        isStarted = true
-                        ctx.startForegroundService(update)
-                    }
-                }
+                state.sync(
+                    isNeeded = isNeeded,
+                    releaseWakeLock = TerminalWakeLock::release,
+                    startService = { ctx.startService(update) },
+                    startForegroundService = { ctx.startForegroundService(update) },
+                    stopService = { ctx.stopService(update) },
+                )
             } catch (e: RuntimeException) {
                 // Refused in the background. The connections go on without protection until the next call.
                 Log.w(TAG, "Couldn't update the service", e)
-                isStarted = false
-                if (!isNeeded) ctx.stopService(update)
             }
         }
 
@@ -244,7 +242,12 @@ internal object ConnectionServiceCommands {
                 if (sessions + tunnels + transfers > 0) actions.toggleWakeLock()
                 show(sessions, tunnels, transfers, actions)
             }
-            else -> show(sessionsExtra, tunnelsExtra, transfersExtra, actions)
+            else -> show(
+                actions.liveSessionCount(),
+                actions.liveTunnelCount(),
+                actions.liveTransferCount(),
+                actions,
+            )
         }
     }
 
@@ -270,4 +273,92 @@ internal object ConnectionServiceCommands {
         count == 1 -> "1 $noun"
         else -> "$count ${noun}s"
     }
+}
+
+/**
+ * Synchronizes [ConnectionService.sync] (worker/UI threads) with service lifecycle callbacks
+ * (main thread) so `isStarted` and foreground-start tracking cannot race across stop/start/destroy.
+ */
+internal class ConnectionServiceState {
+    private val lock = Any()
+    private var isStarted = false
+    private var startSeq = 0L
+    private var pendingForegroundStart = false
+
+    fun sync(
+        isNeeded: Boolean,
+        releaseWakeLock: () -> Unit,
+        startService: () -> Unit,
+        startForegroundService: () -> Unit,
+        stopService: () -> Unit,
+    ) {
+        synchronized(lock) {
+            // Not only once the service gets to it.
+            if (!isNeeded) releaseWakeLock()
+            try {
+                when {
+                    // Also allowed in the background, which startForegroundService() isn't.
+                    isStarted -> {
+                        startSeq++
+                        startService()
+                    }
+                    isNeeded -> {
+                        isStarted = true
+                        startSeq++
+                        pendingForegroundStart = true
+                        startForegroundService()
+                    }
+                }
+            } catch (e: RuntimeException) {
+                isStarted = false
+                pendingForegroundStart = false
+                if (!isNeeded) runCatching { stopService() }
+                throw e
+            }
+        }
+    }
+
+    fun markForeground() {
+        synchronized(lock) {
+            isStarted = true
+            pendingForegroundStart = false
+        }
+    }
+
+    fun consumePendingForegroundStart(): Boolean = synchronized(lock) {
+        val pending = pendingForegroundStart
+        pendingForegroundStart = false
+        pending
+    }
+
+    /**
+     * Runs [stopSelf] under [lock]. Returns the current dispatch sequence if the service actually
+     * stopped, or `null` if newer commands are already pending.
+     */
+    fun stop(stopSelf: () -> Boolean): Long? = synchronized(lock) {
+        if (stopSelf()) {
+            isStarted = false
+            startSeq
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Called from `Service.onDestroy()`. Clears `isStarted` unless a newer start command was
+     * dispatched after this service instance stopped itself.
+     */
+    fun onDestroy(stoppedAtSeq: Long?, releaseWakeLock: () -> Unit) {
+        synchronized(lock) {
+            val newerStartDispatched = stoppedAtSeq != null && startSeq != stoppedAtSeq
+            if (!newerStartDispatched) {
+                isStarted = false
+                pendingForegroundStart = false
+                releaseWakeLock()
+            }
+        }
+    }
+
+    internal val isStartedForTest: Boolean
+        get() = synchronized(lock) { isStarted }
 }

@@ -5,6 +5,8 @@ import androidx.core.app.NotificationCompat
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_EXIT
 import com.ivarna.akassh.core.service.ConnectionService.Companion.ACTION_TOGGLE_WAKELOCK
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,22 +45,23 @@ class ConnectionServiceCommandsTest {
     }
 
     @Test
-    fun `an update with open connections shows them`() {
-        assertEquals(listOf("show 2+1"), start(null, sent = 2 to 1))
-        assertEquals(listOf("show 1+0"), start(null, sent = 1 to 0))
-        assertEquals(listOf("show 0+1"), start(null, sent = 0 to 1))
+    fun `an update with open connections shows live counts`() {
+        assertEquals(listOf("show 2+1"), start(null, live = 2 to 1))
+        assertEquals(listOf("show 1+0"), start(null, live = 1 to 0))
+        assertEquals(listOf("show 0+1"), start(null, live = 0 to 1))
+        assertEquals(listOf("show 2+1"), start(null, sent = 0 to 0, live = 2 to 1))
     }
 
     @Test
     fun `an update without open connections releases the wakelock and stops`() {
-        assertEquals(listOf("release", "stop"), start(null, sent = 0 to 0, live = 2 to 2))
+        assertEquals(listOf("release", "stop"), start(null, sent = 2 to 2, live = 0 to 0))
     }
 
     @Test
     fun `a file transfer alone keeps the service going until it is over`() {
-        assertEquals(listOf("show 0+0+1"), start(null, sentTransfers = 1))
+        assertEquals(listOf("show 0+0+1"), start(null, liveTransfers = 1))
         assertEquals(listOf("toggle", "show 0+0+1"), start(ACTION_TOGGLE_WAKELOCK, liveTransfers = 1))
-        assertEquals(listOf("release", "stop"), start(null, sentTransfers = 0, liveTransfers = 1))
+        assertEquals(listOf("release", "stop"), start(null, sentTransfers = 1, liveTransfers = 0))
         assertEquals(listOf("release", "stop"), start(ACTION_TOGGLE_WAKELOCK, sentTransfers = 1))
     }
 
@@ -107,5 +110,63 @@ class ConnectionServiceCommandsTest {
         assertEquals(NotificationCompat.VISIBILITY_PRIVATE, visibilityField.getInt(builder))
         assertEquals(2, builder.mActions.size)
         assertTrue(builder.mActions.all { it.isAuthenticationRequired })
+    }
+
+    @Test
+    fun `stale intent extras do not keep service alive when live counts are zero`() {
+        assertEquals(listOf("release", "stop"), start(null, sent = 1 to 0, live = 0 to 0))
+        assertEquals(listOf("release", "stop"), start(null, sentTransfers = 1, liveTransfers = 0))
+    }
+
+    @Test
+    fun `onDestroy after a newer sync does not clobber isStarted or drop the final stop`() {
+        val state = ConnectionServiceState()
+        val events = mutableListOf<String>()
+
+        fun sync(isNeeded: Boolean) = state.sync(
+            isNeeded = isNeeded,
+            releaseWakeLock = { events += "release" },
+            startService = { events += "startService" },
+            startForegroundService = { events += "startForegroundService" },
+            stopService = { events += "stopService" },
+        )
+
+        // 1. Service starts for an open session, then the session closes.
+        sync(isNeeded = true)
+        sync(isNeeded = false)
+        assertEquals(listOf("startForegroundService", "release", "startService"), events)
+        events.clear()
+
+        // 2. Old instance stops itself (stopSelfResult == true), queueing onDestroy().
+        val stoppedAtSeq = state.stop { true }
+        assertNotNull(stoppedAtSeq)
+        assertFalse(state.isStartedForTest)
+
+        // 3. Before onDestroy() runs, a brief session starts via sync(true).
+        sync(isNeeded = true)
+        assertEquals(listOf("startForegroundService"), events)
+        assertTrue(state.isStartedForTest)
+        events.clear()
+
+        // 4. Old instance's onDestroy() must NOT clobber isStarted for the queued start.
+        state.onDestroy(stoppedAtSeq) { events += "destroyRelease" }
+        assertTrue(state.isStartedForTest)
+        assertEquals(emptyList<String>(), events)
+
+        // 5. Brief session ends: sync(false) MUST still dispatch startService to stop the new instance.
+        sync(isNeeded = false)
+        assertEquals(listOf("release", "startService"), events)
+
+        // 6. Pending foreground start is tracked so the new instance satisfies startForegroundService().
+        assertTrue(state.consumePendingForegroundStart())
+        assertFalse(state.consumePendingForegroundStart())
+
+        // 7. When the new instance stops with no newer start, onDestroy clears state and releases wakelock.
+        val finalStoppedAt = state.stop { true }
+        assertNotNull(finalStoppedAt)
+        events.clear()
+        state.onDestroy(finalStoppedAt) { events += "destroyRelease" }
+        assertFalse(state.isStartedForTest)
+        assertEquals(listOf("destroyRelease"), events)
     }
 }
