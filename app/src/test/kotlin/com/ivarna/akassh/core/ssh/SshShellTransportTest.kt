@@ -14,6 +14,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -169,6 +170,48 @@ class SshShellTransportTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun writeDuringCleanRemoteExit_doesNotThrowBeforeExitStatusIsReported() {
+        val awaitExitEntered = CountDownLatch(1)
+        val allowExitToFinish = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val allowCloseToFinish = CountDownLatch(1)
+        shell.failWritesOnceEnded = true
+        shell.onAwaitExit = {
+            awaitExitEntered.countDown()
+            assertTrue(allowExitToFinish.await(TIMEOUT_MS / 2, TimeUnit.MILLISECONDS))
+        }
+        shell.onClose = {
+            closeEntered.countDown()
+            assertTrue(allowCloseToFinish.await(TIMEOUT_MS / 2, TimeUnit.MILLISECONDS))
+        }
+
+        val transport = transport()
+        connector.connect()
+        transport.start(80, 24, listener)
+        shell.connected.await()
+
+        shell.exit(ShellExit(0, "Exited with status 0"))
+        assertTrue(awaitExitEntered.await(TIMEOUT_MS / 2, TimeUnit.MILLISECONDS))
+
+        // Writing while run() awaits the remote exit status must not throw IOException (which would
+        // cause TerminalSession.forwardInput to race and record exit code -1 instead of 0).
+        transport.write("a".toByteArray(), 0, 1)
+
+        allowExitToFinish.countDown()
+        assertTrue(closeEntered.await(TIMEOUT_MS / 2, TimeUnit.MILLISECONDS))
+
+        // Writing after shell = null and release() start, before listener.onClosed(0, ...), must also not throw.
+        transport.write("b".toByteArray(), 0, 1)
+
+        allowCloseToFinish.countDown()
+        listener.awaitClosed()
+        assertEquals(listOf(0 to "Exited with status 0"), listener.closed)
+
+        // Once onClosed has finished reporting the real exit status, subsequent writes fail cleanly.
+        assertTrue(runCatching { transport.write("c".toByteArray(), 0, 1) }.exceptionOrNull() is IOException)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun pipe_blocksTheWriterWhileFull() {
         val pipe = BytePipe(4)
         val writer = thread { pipe.sink.write("abcdefghij".toByteArray()) }
@@ -251,23 +294,40 @@ class SshShellTransportTest {
         val sizes = CopyOnWriteArrayList<TerminalSize>()
         val connected = CountDownLatch(1)
         var onConnect: () -> Unit = {}
+        var onAwaitExit: () -> Unit = {}
+        var onClose: () -> Unit = {}
+        var failWritesOnceEnded = false
 
         @Volatile
         var isClosed = false
+        @Volatile
+        private var isEnded = false
         private val writes = ByteArrayOutputStream()
+        private val checkedWrites = object : OutputStream() {
+            override fun write(b: Int) {
+                if (failWritesOnceEnded && isEnded) throw IOException("Channel closed")
+                writes.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (failWritesOnceEnded && isEnded) throw IOException("Channel closed")
+                writes.write(b, off, len)
+            }
+        }
 
         @Volatile
         private var exit = ShellExit(0, "Ended")
 
         fun exit(exit: ShellExit) {
             this.exit = exit
+            isEnded = true
             pipe.close()
         }
 
         fun written(): String = writes.toString()
 
         override val input: InputStream get() = pipe.source
-        override val output get() = writes
+        override val output: OutputStream get() = checkedWrites
 
         override fun connect(size: TerminalSize, timeoutMs: Int) {
             sizes += size
@@ -279,11 +339,15 @@ class SshShellTransportTest {
             sizes += size
         }
 
-        override fun awaitExit(): ShellExit = exit
+        override fun awaitExit(): ShellExit {
+            onAwaitExit()
+            return exit
+        }
 
         override fun close() {
             isClosed = true
             pipe.close()
+            onClose()
         }
     }
 

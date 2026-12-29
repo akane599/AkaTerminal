@@ -39,6 +39,9 @@ internal interface ShellChannel {
     /** Only valid once connected. */
     val output: OutputStream
 
+    /** True once the remote side has closed output, even while buffered bytes are still draining. */
+    val isOutputEnded: Boolean get() = false
+
     fun connect(size: TerminalSize, timeoutMs: Int)
 
     fun resize(size: TerminalSize)
@@ -85,7 +88,9 @@ class SshShellTransport internal constructor(
 
     private val isStarted = AtomicBoolean()
     private val isClosed = AtomicBoolean()
+    private val isRemoteEnding = AtomicBoolean()
     private val isEndReported = AtomicBoolean()
+    private val isFinished = AtomicBoolean()
 
     /** Opens once input can be written, or never will be. */
     private val inputDecided = CountDownLatch(1)
@@ -117,10 +122,21 @@ class SshShellTransport internal constructor(
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Interrupted while connecting")
         }
-        val current = shell
-        if (current == null || isClosed.get()) throw IOException("The connection is closed")
-        current.output.write(data, offset, length)
-        current.output.flush()
+        if (isClosed.get()) throw IOException("The connection is closed")
+        if (isRemoteEnding.get()) {
+            if (!isFinished.get()) return
+            throw IOException("The connection is closed")
+        }
+        val current = shell ?: throw IOException("The connection is closed")
+        try {
+            current.output.write(data, offset, length)
+            current.output.flush()
+        } catch (e: IOException) {
+            // While the remote shell is ending, drop trailing input instead of throwing so
+            // TerminalSession.forwardInput does not race with listener.onClosed(exitCode).
+            if (!isClosed.get() && (isRemoteEnding.get() || current.isOutputEnded) && !isFinished.get()) return
+            throw e
+        }
     }
 
     override fun resize(columns: Int, rows: Int) {
@@ -147,6 +163,7 @@ class SshShellTransport internal constructor(
                 if (count < 0) break
                 if (count > 0) listener.onOutput(buffer, 0, count)
             }
+            isRemoteEnding.set(true)
             connected.awaitExit()
         } catch (e: Exception) {
             ShellExit(CONNECTION_ERROR, describe(e))
@@ -157,8 +174,12 @@ class SshShellTransport internal constructor(
 
         val end = if (isClosed.get()) ShellExit(0, "Closed") else exit
         if (isEndReported.compareAndSet(false, true)) {
-            notifyState(SshTransportState.Disconnected(end.reason))
-            listener.onClosed(end.code, end.reason)
+            try {
+                notifyState(SshTransportState.Disconnected(end.reason))
+                listener.onClosed(end.code, end.reason)
+            } finally {
+                isFinished.set(true)
+            }
         }
     }
 
@@ -231,6 +252,7 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
 
     override val input: InputStream get() = pipe.source
     override val output: OutputStream by lazy { channel.outputStream }
+    override val isOutputEnded: Boolean get() = pipe.isClosed || channel.isEOF || channel.isClosed
 
     override fun connect(size: TerminalSize, timeoutMs: Int) {
         channel.setPty(true)
@@ -289,7 +311,9 @@ internal class BytePipe(capacity: Int) {
     private val buffer = ByteArray(capacity)
     private var start = 0
     private var size = 0
-    private var isClosed = false
+    private var closed = false
+
+    val isClosed: Boolean get() = synchronized(lock) { closed }
 
     val sink: OutputStream = object : OutputStream() {
         override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
@@ -313,7 +337,7 @@ internal class BytePipe(capacity: Int) {
     /** Ends the input: what is buffered can still be read, and further writes fail. */
     fun close() {
         synchronized(lock) {
-            isClosed = true
+            closed = true
             lock.notifyAll()
         }
     }
@@ -323,8 +347,8 @@ internal class BytePipe(capacity: Int) {
         val end = offset + length
         synchronized(lock) {
             while (from < end) {
-                while (size == buffer.size && !isClosed) lock.wait()
-                if (isClosed) throw IOException("The pipe is closed")
+                while (size == buffer.size && !closed) lock.wait()
+                if (closed) throw IOException("The pipe is closed")
                 val at = (start + size) % buffer.size
                 val count = minOf(end - from, buffer.size - size, buffer.size - at)
                 bytes.copyInto(buffer, at, from, from + count)
@@ -338,7 +362,7 @@ internal class BytePipe(capacity: Int) {
     private fun take(into: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         synchronized(lock) {
-            while (size == 0 && !isClosed) lock.wait()
+            while (size == 0 && !closed) lock.wait()
             if (size == 0) return -1
             val count = minOf(length, size, buffer.size - start)
             buffer.copyInto(into, offset, start, start + count)
