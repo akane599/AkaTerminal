@@ -46,9 +46,9 @@ class HostKeyVerifier(
         if (stored.any { it.keyBase64 == keyBase64 }) return TrustOutcome.TRUSTED
 
         val fingerprint = CryptoBootstrap.sha256Fingerprint(keyBlob)
-        // The key this one replaces; a stored key of another type is only what the warning shows.
-        val replaced = stored.filter { keyTypeOf(it.algorithm) == keyType }
-        val previous = replaced.firstOrNull() ?: stored.firstOrNull()
+        // Prefer showing a stored key of the same type if an older vault holds multiple; accepting
+        // "Replace & connect" atomically replaces every stored key for this host.
+        val previous = stored.firstOrNull { keyTypeOf(it.algorithm) == keyType } ?: stored.firstOrNull()
         val prompt = if (previous == null) {
             HostKeyPrompt.NewHost(hostKeyId, keyType, fingerprint)
         } else {
@@ -58,11 +58,13 @@ class HostKeyVerifier(
             return if (previous == null) TrustOutcome.NEW_REJECTED else TrustOutcome.CHANGED_REJECTED
         }
 
-        store.save(KnownHostEntry(hostKeyId, keyType, fingerprint, keyBase64, trustedAt = now()))
-        // Saving replaces the entry with the same algorithm name. An RSA key stored under one of its
-        // signature names would survive that, and the old key would stay trusted.
-        replaced.map { it.algorithm }.filter { it != keyType }.distinct().forEach { store.remove(hostKeyId, it) }
-        return if (previous == null) TrustOutcome.NEW_ACCEPTED else TrustOutcome.CHANGED_ACCEPTED
+        val incoming = KnownHostEntry(hostKeyId, keyType, fingerprint, keyBase64, trustedAt = now())
+        if (previous == null) {
+            store.save(incoming)
+            return TrustOutcome.NEW_ACCEPTED
+        }
+        store.replaceForHost(incoming)
+        return TrustOutcome.CHANGED_ACCEPTED
     }
 
     /** The stored keys of [hostname]:[port] in JSch's form. */

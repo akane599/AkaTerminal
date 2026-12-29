@@ -150,6 +150,16 @@ class VaultRepository(
         data.copy(knownHosts = data.knownHosts.upsert(entry) { it.hostKeyId to it.algorithm })
     }
 
+    /**
+     * Atomically replaces every stored entry for [entry.hostKeyId] across all algorithms with
+     * [entry] in a single vault write.
+     */
+    override suspend fun replaceForHost(entry: KnownHostEntry) = update { data ->
+        data.copy(
+            knownHosts = data.knownHosts.filterNot { it.hostKeyId == entry.hostKeyId } + entry,
+        )
+    }
+
     /** A null [algorithm] removes every key of the host. */
     override suspend fun remove(hostKeyId: String, algorithm: String?) = update { data ->
         data.copy(

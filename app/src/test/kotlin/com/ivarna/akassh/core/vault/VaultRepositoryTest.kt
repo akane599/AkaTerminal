@@ -236,6 +236,45 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun replaceForHost_replacesAllAlgorithmsInOneWrite_andKeepsOtherHosts() = runTest {
+        var encryptCount = 0
+        val hooked = HookedCipher { encryptCount++ }
+        val repository = unlocked(hooked)
+        repository.save(known("h:22", "ssh-rsa", "SHA256:rsa"))
+        repository.save(known("h:22", "rsa-sha2-512", "SHA256:rsa512"))
+        repository.save(known("h:22", "ecdsa-sha2-nistp256", "SHA256:ecdsa"))
+        repository.save(known("other:22", "ssh-ed25519", "SHA256:other"))
+
+        encryptCount = 0
+        val replacement = known("h:22", "ssh-ed25519", "SHA256:new")
+        repository.replaceForHost(replacement)
+
+        assertEquals(1, encryptCount)
+        assertEquals(listOf(replacement), repository.findAnyForHost("h:22"))
+        assertEquals(listOf(known("other:22", "ssh-ed25519", "SHA256:other")), repository.findAnyForHost("other:22"))
+        assertEquals(repository.data(), unlocked().data())
+    }
+
+    @Test
+    fun replaceForHost_whenLockedOrFailing_throwsAndLeavesEntriesIntact() = runTest {
+        val hooked = HookedCipher()
+        val repository = unlocked(hooked)
+        val initial = known("h:22", "rsa-sha2-512", "SHA256:old")
+        repository.save(initial)
+        val before = file.readBytes()
+
+        hooked.duringEncrypt = { throw VaultCryptoException("keystore error") }
+        assertFails<VaultCryptoException> { repository.replaceForHost(known("h:22", "ssh-ed25519", "SHA256:new")) }
+        assertEquals(listOf(initial), repository.findAnyForHost("h:22"))
+        assertArrayEquals(before, file.readBytes())
+
+        hooked.duringEncrypt = {}
+        repository.lock()
+        assertFails<VaultLockedException> { repository.replaceForHost(known("h:22", "ssh-ed25519", "SHA256:new")) }
+        assertEquals(listOf(initial), unlocked().findAnyForHost("h:22"))
+    }
+
+    @Test
     fun clearKnownHosts_removesAllEntriesInOneWrite_andKeepsOtherVaultData() = runTest {
         var encryptCount = 0
         val hooked = HookedCipher { encryptCount++ }

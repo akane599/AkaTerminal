@@ -167,6 +167,7 @@ interface KnownHostsStore {
     fun find(hostKeyId: String, algorithm: String): KnownHostEntry?
     fun findAnyForHost(hostKeyId: String): List<KnownHostEntry>
     suspend fun save(entry: KnownHostEntry)
+    suspend fun replaceForHost(entry: KnownHostEntry)
     suspend fun remove(hostKeyId: String, algorithm: String? = null)
 }
 

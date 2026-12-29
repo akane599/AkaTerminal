@@ -1,17 +1,28 @@
 package com.ivarna.akassh.core.ssh
 
 import com.ivarna.akassh.core.vault.KnownHostEntry
+import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
+import com.ivarna.akassh.core.vault.VaultCipher
+import com.ivarna.akassh.core.vault.VaultCryptoException
+import com.ivarna.akassh.core.vault.VaultRepository
+import com.ivarna.akassh.core.vault.VaultState
 import com.jcraft.jsch.HostKeyRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.util.Base64
 
 class HostKeyVerifierTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
 
     private val store = FakeKnownHosts()
     private val interaction = FakeInteraction()
@@ -81,7 +92,7 @@ class HostKeyVerifierTest {
     }
 
     @Test
-    fun otherKeyTypeOfAKnownHost_warnsAndIsAddedToTheKnownOne() {
+    fun otherKeyTypeOfAKnownHost_warnsAndReplacesAllPriorKeys() {
         store.entries += entry(firstKey)
 
         assertEquals(TrustOutcome.CHANGED_ACCEPTED, verify(rsaKey, "ssh-rsa"))
@@ -90,8 +101,52 @@ class HostKeyVerifierTest {
             HostKeyPrompt.ChangedHost("example.com:22", "ssh-rsa", fingerprint(firstKey), fingerprint(rsaKey)),
             interaction.hostKeyPrompts.single(),
         )
-        assertEquals(TrustOutcome.TRUSTED, verify(firstKey))
+        assertEquals(listOf(entry(rsaKey, algorithm = "ssh-rsa")), store.entries)
         assertEquals(TrustOutcome.TRUSTED, verify(rsaKey, "ssh-rsa"))
+
+        interaction.trust = false
+        assertEquals(TrustOutcome.CHANGED_REJECTED, verify(firstKey))
+    }
+
+    @Test
+    fun crossAlgorithmReplaceAndConnect_removesOldRsaKeyAtomicallyAndLeavesOnlyEd25519Trusted() = runBlocking {
+        val vaultFile = File(folder.root, "cross-algo-vault.enc")
+        val baseCipher = SoftwareAesGcmVaultCipher(ByteArray(32) { 7 })
+        var encryptCount = 0
+        val countingCipher = object : VaultCipher by baseCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray {
+                encryptCount++
+                return baseCipher.encrypt(plaintext)
+            }
+        }
+        val vault = VaultRepository(vaultFile, countingCipher).also { it.unlock() }
+        val otherHostEntry = entry(secondKey).copy(hostKeyId = "other.example.com:22")
+        vault.save(entry(rsaKey, algorithm = "ssh-rsa"))
+        vault.save(otherHostEntry)
+        val vaultVerifier = HostKeyVerifier(vault, now = { 1234L })
+        val vaultInteraction = FakeInteraction(trust = true)
+
+        encryptCount = 0
+        val outcome = vaultVerifier.verify("example.com", 22, "ssh-ed25519", firstKey, vaultInteraction)
+
+        assertEquals(TrustOutcome.CHANGED_ACCEPTED, outcome)
+        assertEquals(1, encryptCount)
+        assertEquals(
+            listOf(HostKeyPrompt.ChangedHost("example.com:22", "ssh-ed25519", fingerprint(rsaKey), fingerprint(firstKey))),
+            vaultInteraction.hostKeyPrompts,
+        )
+        assertEquals(listOf(entry(firstKey)), vault.findAnyForHost("example.com:22"))
+        assertEquals(listOf(otherHostEntry), vault.findAnyForHost("other.example.com:22"))
+
+        val repo = TofuHostKeyRepository(vaultVerifier, "example.com", 22, vaultInteraction)
+        assertEquals(listOf("ssh-ed25519"), repo.getHostKey("example.com:22", null).map { it.type })
+
+        val reloaded = VaultRepository(vaultFile, baseCipher).also { it.unlock() }
+        assertEquals(listOf(entry(firstKey)), reloaded.findAnyForHost("example.com:22"))
+
+        vaultInteraction.trust = false
+        assertEquals(TrustOutcome.TRUSTED, vaultVerifier.verify("example.com", 22, "ssh-ed25519", firstKey, vaultInteraction))
+        assertEquals(TrustOutcome.CHANGED_REJECTED, vaultVerifier.verify("example.com", 22, "ssh-rsa", rsaKey, vaultInteraction))
     }
 
     @Test
@@ -102,6 +157,7 @@ class HostKeyVerifierTest {
 
         val prompt = interaction.hostKeyPrompts.single() as HostKeyPrompt.ChangedHost
         assertEquals(fingerprint(firstKey), prompt.oldFingerprintSha256)
+        assertEquals(listOf(entry(secondKey)), store.entries)
     }
 
     @Test
@@ -113,6 +169,48 @@ class HostKeyVerifierTest {
         assertEquals(TrustOutcome.CHANGED_ACCEPTED, verify(otherRsaKey, "ssh-rsa"))
 
         assertEquals("the replaced key must not stay trusted", listOf(entry(otherRsaKey, algorithm = "ssh-rsa")), store.entries)
+    }
+
+    @Test
+    fun rsaAliasReplacement_cleansUpLegacyAliasesInSingleVaultPersist() = runBlocking {
+        val otherRsaKey = blob("ssh-rsa", 4)
+        val vaultFile = File(folder.root, "rsa-alias-vault.enc")
+        val baseCipher = SoftwareAesGcmVaultCipher(ByteArray(32) { 9 })
+        var encryptCount = 0
+        var onEncrypt: () -> Unit = {}
+        val hookedCipher = object : VaultCipher by baseCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray {
+                encryptCount++
+                onEncrypt()
+                return baseCipher.encrypt(plaintext)
+            }
+        }
+        val vault = VaultRepository(vaultFile, hookedCipher).also { it.unlock() }
+        vault.save(entry(rsaKey, algorithm = "rsa-sha2-512"))
+        vault.save(entry(rsaKey, algorithm = "rsa-sha2-256"))
+        val vaultVerifier = HostKeyVerifier(vault, now = { 1234L })
+        val vaultInteraction = FakeInteraction(trust = true)
+
+        // Failing during persist must leave legacy entries intact.
+        onEncrypt = { throw VaultCryptoException("simulated failure") }
+        encryptCount = 0
+        val failed = runCatching {
+            vaultVerifier.verify("example.com", 22, "ssh-rsa", otherRsaKey, vaultInteraction)
+        }.exceptionOrNull()
+        assertTrue("expected VaultCryptoException, got $failed", failed is VaultCryptoException)
+        assertEquals(1, encryptCount)
+        assertEquals(setOf("rsa-sha2-512", "rsa-sha2-256"), vault.findAnyForHost("example.com:22").map { it.algorithm }.toSet())
+
+        // Locking mid-write must still commit the single atomic replacement without leaving legacy aliases behind.
+        onEncrypt = { vault.lock() }
+        encryptCount = 0
+        val outcome = vaultVerifier.verify("example.com", 22, "ssh-rsa", otherRsaKey, vaultInteraction)
+        assertEquals(TrustOutcome.CHANGED_ACCEPTED, outcome)
+        assertEquals(1, encryptCount)
+        assertEquals(VaultState.Locked, vault.state.value)
+
+        val reloaded = VaultRepository(vaultFile, baseCipher).also { it.unlock() }
+        assertEquals(listOf(entry(otherRsaKey, algorithm = "ssh-rsa")), reloaded.findAnyForHost("example.com:22"))
     }
 
     @Test
