@@ -2,7 +2,9 @@ package com.ivarna.akassh.ui.screens
 
 import com.ivarna.akassh.AppScreen
 import com.ivarna.akassh.ExternalNavDecision
+import com.ivarna.akassh.clearSftpQuickHostIfLocked
 import com.ivarna.akassh.decideExternalNavigation
+import com.ivarna.akassh.shouldRetainSftpHost
 import com.ivarna.akassh.core.sftp.SftpAttributes
 import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
@@ -20,11 +22,14 @@ import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.utils.FakePrefsContext
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.VaultData
+import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -287,6 +292,29 @@ class SftpScreenSecurityTest {
                 activeSftpTransferCount = 0,
             ),
         )
+    }
+
+    // DATA-001
+
+    @Test
+    fun `cached SFTP HostProfile is cleared when leaving SFTP or when vault locks`() {
+        val secretHost = host("prod").copy(password = "s3cr3t", startupCommand = "export TOKEN=xyz")
+        val quickHost = MutableStateFlow<HostProfile?>(secretHost)
+
+        assertTrue(shouldRetainSftpHost(AppScreen.SFTP, isVaultUnlocked = true))
+        assertFalse(shouldRetainSftpHost(AppScreen.HOSTS, isVaultUnlocked = true))
+        assertFalse(shouldRetainSftpHost(AppScreen.TERMINAL, isVaultUnlocked = true))
+        assertFalse(shouldRetainSftpHost(AppScreen.SFTP, isVaultUnlocked = false))
+
+        clearSftpQuickHostIfLocked(VaultState.Unlocked(VaultData()), quickHost)
+        assertEquals(secretHost, quickHost.value)
+
+        clearSftpQuickHostIfLocked(VaultState.Locked, quickHost)
+        assertNull(quickHost.value)
+
+        quickHost.value = secretHost
+        clearSftpQuickHostIfLocked(VaultState.Error("corrupt"), quickHost)
+        assertNull(quickHost.value)
     }
 
     private suspend fun openFakeSession(

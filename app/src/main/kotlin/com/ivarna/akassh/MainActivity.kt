@@ -31,7 +31,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -91,6 +90,7 @@ private enum class PrimaryTab(val screen: AppScreen, val label: String, val icon
 class MainActivity : FragmentActivity() {
 
     private val externalNavigation = MutableStateFlow<AppScreen?>(null)
+    private val sftpQuickHost = MutableStateFlow<HostProfile?>(null)
     private var biometricPromptInFlight = false
     private val unlockErrorFlow = MutableStateFlow<String?>(null)
 
@@ -105,6 +105,11 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             AppExit.finishRequests.collect { finishAndRemoveTask() }
         }
+        lifecycleScope.launch {
+            AppRuntime.vault.state.collect { state ->
+                clearSftpQuickHostIfLocked(state, sftpQuickHost)
+            }
+        }
         requestNotificationPermissionIfNeeded()
         if (savedInstanceState == null) {
             routeLaunchIntent(intent)
@@ -114,6 +119,7 @@ class MainActivity : FragmentActivity() {
                 AkaSshRoot(
                     activity = this,
                     externalNavigation = externalNavigation,
+                    sftpQuickHost = sftpQuickHost,
                     unlockErrorFlow = unlockErrorFlow,
                     onRequestUnlock = { triggerUnlock(auto = false) },
                     onAppLockChanged = ::updateSecureFlag,
@@ -209,6 +215,7 @@ class MainActivity : FragmentActivity() {
 private fun AkaSshRoot(
     activity: FragmentActivity,
     externalNavigation: MutableStateFlow<AppScreen?>,
+    sftpQuickHost: MutableStateFlow<HostProfile?>,
     unlockErrorFlow: MutableStateFlow<String?>,
     onRequestUnlock: () -> Unit,
     onAppLockChanged: () -> Unit,
@@ -226,16 +233,23 @@ private fun AkaSshRoot(
     val openSessions by sessions.sessions.collectAsState()
     val activeTunnels by tunnels.activeTunnels.collectAsState()
     val externalScreen by externalNavigation.collectAsState()
+    val currentSftpQuickHost by sftpQuickHost.collectAsState()
     val scope = rememberCoroutineScope()
 
     var currentScreen by rememberSaveable {
         mutableStateOf(if (sessions.sessionCount > 0) AppScreen.TERMINAL else AppScreen.HOSTS)
     }
     var sftpHostId by rememberSaveable { mutableStateOf<String?>(null) }
-    var sftpQuickHost by remember { mutableStateOf<HostProfile?>(null) }
     var sftpReturnScreen by rememberSaveable { mutableStateOf(AppScreen.HOSTS) }
 
     val isCovered = isUnlockDue && vaultState is VaultState.Unlocked
+
+    LaunchedEffect(currentScreen, vaultState is VaultState.Unlocked) {
+        if (!shouldRetainSftpHost(currentScreen, vaultState is VaultState.Unlocked)) {
+            sftpQuickHost.value = null
+            sftpHostId = null
+        }
+    }
 
     LaunchedEffect(externalScreen, isCovered, vaultState) {
         val target = externalScreen ?: return@LaunchedEffect
@@ -271,9 +285,15 @@ private fun AkaSshRoot(
 
     fun openSftpFor(host: HostProfile, returnTo: AppScreen) {
         sftpHostId = host.id
-        sftpQuickHost = host
+        sftpQuickHost.value = host
         sftpReturnScreen = returnTo
         currentScreen = AppScreen.SFTP
+    }
+
+    fun closeSftp() {
+        sftpQuickHost.value = null
+        sftpHostId = null
+        currentScreen = sftpReturnScreen
     }
 
     Box(
@@ -444,9 +464,9 @@ private fun AkaSshRoot(
 
                         AppScreen.SFTP -> {
                             val resolvedHost = sftpHostId?.let { id -> data.hosts.firstOrNull { it.id == id } }
-                                ?: sftpQuickHost
+                                ?: currentSftpQuickHost
                             if (resolvedHost == null) {
-                                LaunchedEffect(Unit) { currentScreen = sftpReturnScreen }
+                                LaunchedEffect(Unit) { closeSftp() }
                             } else {
                                 SftpScreen(
                                     host = resolvedHost,
@@ -454,7 +474,7 @@ private fun AkaSshRoot(
                                     vault = vault,
                                     interaction = interactionBridge,
                                     connectOptions = AppRuntime::connectOptions,
-                                    onBack = { currentScreen = sftpReturnScreen },
+                                    onBack = ::closeSftp,
                                     isCovered = isCovered,
                                 )
                             }
@@ -554,4 +574,16 @@ internal fun decideExternalNavigation(
         ExternalNavDecision.DROP
     isCovered || !isVaultUnlocked -> ExternalNavDecision.DEFER
     else -> ExternalNavDecision.NAVIGATE
+}
+
+internal fun shouldRetainSftpHost(currentScreen: AppScreen, isVaultUnlocked: Boolean): Boolean =
+    currentScreen == AppScreen.SFTP && isVaultUnlocked
+
+internal fun clearSftpQuickHostIfLocked(
+    vaultState: VaultState,
+    quickHost: MutableStateFlow<HostProfile?>,
+) {
+    if (vaultState !is VaultState.Unlocked) {
+        quickHost.value = null
+    }
 }
