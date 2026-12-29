@@ -20,6 +20,7 @@ object AppExit {
 
         /** What is left, SFTP included. */
         fun closeConnections()
+        fun lockVault()
         fun finishUi()
     }
 
@@ -37,6 +38,7 @@ object AppExit {
         step("stop tunnels") { actions.stopTunnels() }
         step("close sessions") { actions.closeSessions() }
         step("close connections") { actions.closeConnections() }
+        step("lock the vault") { actions.lockVault() }
         step("finish the UI") { actions.finishUi() }
     }
 
@@ -53,6 +55,7 @@ object AppExit {
         override fun stopTunnels() = AppRuntime.stopAllTunnels()
         override fun closeSessions() = AppRuntime.sessions.closeAll(app)
         override fun closeConnections() = AppRuntime.ssh.closeAll()
+        override fun lockVault() = AppRuntime.vault.lock()
         override fun finishUi() {
             _finishRequests.tryEmit(Unit)
         }

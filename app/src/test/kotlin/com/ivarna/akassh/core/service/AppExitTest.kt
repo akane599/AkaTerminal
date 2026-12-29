@@ -12,6 +12,7 @@ class AppExitTest {
         override fun stopTunnels() = record("tunnels")
         override fun closeSessions() = record("sessions")
         override fun closeConnections() = record("connections")
+        override fun lockVault() = record("vault")
         override fun finishUi() = record("finish")
 
         private fun record(name: String) {
@@ -20,11 +21,18 @@ class AppExitTest {
         }
     }
 
-    private val steps = listOf("wakelock", "tunnels", "sessions", "connections", "finish")
+    private val steps = listOf("wakelock", "tunnels", "sessions", "connections", "vault", "finish")
 
     @Test
     fun `exit ends the connections, then closes the UI`() {
         val recorder = Recorder()
+        AppExit.run(recorder)
+        assertEquals(steps, recorder.calls)
+    }
+
+    @Test
+    fun `exit locks the vault after closing connections and before finishing UI`() {
+        val recorder = Recorder(failing = setOf("connections"))
         AppExit.run(recorder)
         assertEquals(steps, recorder.calls)
     }
