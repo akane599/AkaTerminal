@@ -1,16 +1,20 @@
 package com.ivarna.akassh.ui
 
+import android.content.ActivityNotFoundException
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.ui.screens.formatTunnelPreview
 import com.ivarna.akassh.ui.screens.importButtonLabel
 import com.ivarna.akassh.ui.screens.isNonLoopbackBind
+import com.ivarna.akassh.ui.screens.launchConfigFilePicker
 import com.ivarna.akassh.ui.screens.selectImportedTunnels
 import com.ivarna.akassh.ui.screens.tunnelWarnings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
@@ -115,5 +119,50 @@ class SshConfigImportDialogTest {
         assertEquals("Import 1 host", importButtonLabel(hostCount = 1, tunnelCount = 0))
         assertEquals("Import 2 hosts, 1 tunnel", importButtonLabel(hostCount = 2, tunnelCount = 1))
         assertEquals("Import 1 host, 3 tunnels", importButtonLabel(hostCount = 1, tunnelCount = 3))
+    }
+
+    @Test
+    fun chooseFile_handlesActivityNotFoundException() {
+        val src = dialogSource()
+        assertTrue(
+            "SshConfigImportDialog must catch ActivityNotFoundException when launching filePicker",
+            src.contains("ActivityNotFoundException"),
+        )
+        assertFalse(
+            "Choose file must not launch filePicker without catching ActivityNotFoundException",
+            src.contains("onClick = { filePicker.launch(arrayOf(\"*/*\")) }"),
+        )
+    }
+
+    @Test
+    fun launchConfigFilePicker_catchesActivityNotFoundAndReportsError() {
+        var reportedError: String? = null
+        launchConfigFilePicker(
+            launch = { throw ActivityNotFoundException("No Activity found") },
+            onNoFilePicker = { reportedError = it },
+        )
+        assertEquals("This device has no file picker", reportedError)
+    }
+
+    @Test
+    fun launchConfigFilePicker_succeedsWithoutErrorAndPropagatesUnexpectedExceptions() {
+        var launched = false
+        var reportedError: String? = null
+        launchConfigFilePicker(
+            launch = { launched = true },
+            onNoFilePicker = { reportedError = it },
+        )
+        assertTrue(launched)
+        assertNull(reportedError)
+
+        try {
+            launchConfigFilePicker(
+                launch = { throw IllegalStateException("unexpected") },
+                onNoFilePicker = { fail("should not report no-file-picker for unrelated exceptions") },
+            )
+            fail("Expected IllegalStateException to propagate")
+        } catch (_: IllegalStateException) {
+            // Expected.
+        }
     }
 }

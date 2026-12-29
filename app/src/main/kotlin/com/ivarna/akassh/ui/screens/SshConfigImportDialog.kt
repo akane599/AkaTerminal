@@ -1,5 +1,6 @@
 package com.ivarna.akassh.ui.screens
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -132,7 +133,12 @@ private fun ConfigSource(
             AkaButton(
                 "Choose file",
                 // The file has no extension, so providers report all kinds of types for it.
-                onClick = { filePicker.launch(arrayOf("*/*")) },
+                onClick = {
+                    launchConfigFilePicker(
+                        launch = { filePicker.launch(arrayOf("*/*")) },
+                        onNoFilePicker = { error = it },
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
                 icon = Icons.Sharp.FileUpload,
                 enabled = !isBusy,
@@ -462,6 +468,14 @@ internal fun importButtonLabel(hostCount: Int, tunnelCount: Int): String =
     } else {
         "Import ${countLabel(hostCount, "host")}"
     }
+
+internal fun launchConfigFilePicker(launch: () -> Unit, onNoFilePicker: (String) -> Unit) {
+    try {
+        launch()
+    } catch (_: ActivityNotFoundException) {
+        onNoFilePicker("This device has no file picker")
+    }
+}
 
 /** Far beyond any real config, but keeps a wrongly chosen video out of memory. */
 private const val MAX_CONFIG_BYTES = 1024 * 1024
