@@ -55,11 +55,15 @@ object MoshBootstrapper {
     fun buildServerCommand(profile: HostProfile): String {
         val server = profile.moshServerCommand.trim().ifEmpty { DEFAULT_SERVER_COMMAND }
         if (!safeCommand.matches(server)) {
-            throw MoshBootstrapException("The mosh-server command contains characters that aren't allowed: $server")
+            throw MoshBootstrapException(
+                "The mosh-server command contains characters that aren't allowed: ${sanitizeMoshMessage(server)}",
+            )
         }
         val ports = profile.moshPortRange.trim()
         if (ports.isNotEmpty() && !isPortRange(ports)) {
-            throw MoshBootstrapException("The Mosh port range should look like 60001 or 60000:61000, not $ports")
+            throw MoshBootstrapException(
+                "The Mosh port range should look like 60001 or 60000:61000, not ${sanitizeMoshMessage(ports)}",
+            )
         }
         return buildString {
             append(server).append(" new -s -c 256 -l LANG=en_US.UTF-8")
@@ -93,16 +97,36 @@ object MoshBootstrapper {
     }
 
     private fun describeFailure(profile: HostProfile, result: SshExecResult): String {
+        val host = sanitizeMoshMessage(profile.hostname)
         if (result.exitCode == COMMAND_NOT_FOUND || notFound.containsMatchIn(result.stderr)) {
-            return "mosh-server isn't installed on ${profile.hostname}. Install the mosh package there, " +
+            return "mosh-server isn't installed on $host. Install the mosh package there, " +
                 "or set the path of mosh-server in the host's settings."
         }
         if (result.stderr.contains("UTF-8 native locale")) {
-            return "mosh-server found no UTF-8 locale on ${profile.hostname}. Install en_US.UTF-8 there, " +
+            return "mosh-server found no UTF-8 locale on $host. Install en_US.UTF-8 there, " +
                 "or set the host's mosh-server command to: LC_ALL=C.UTF-8 mosh-server"
         }
-        val detail = result.stderr.lineSequence().map(String::trim).lastOrNull(String::isNotEmpty)
-        return "mosh-server didn't start on ${profile.hostname}" +
+        val detail = result.stderr.lineSequence().map(::sanitizeMoshMessage).lastOrNull(String::isNotEmpty)
+        return "mosh-server didn't start on $host" +
             (detail ?: "exit status ${result.exitCode}").let { ": $it" }
     }
+}
+
+private const val MAX_MOSH_MESSAGE_LENGTH = 512
+
+/**
+ * Strips C0 (`0x00..0x1F`, replacing CR/LF/TAB with spaces), DEL (`0x7F`), and C1 (`0x80..0x9F`)
+ * control characters and caps length so remote stderr/disconnect text cannot inject VT/OSC sequences.
+ */
+internal fun sanitizeMoshMessage(raw: String, maxLength: Int = MAX_MOSH_MESSAGE_LENGTH): String {
+    val out = StringBuilder(minOf(raw.length, maxLength))
+    for (ch in raw) {
+        if (out.length >= maxLength) break
+        when {
+            ch == '\r' || ch == '\n' || ch == '\t' -> if (out.isNotEmpty()) out.append(' ')
+            ch.code == 0x20 -> if (out.isNotEmpty()) out.append(' ')
+            ch.code in 0x21..0x7E || ch.code > 0x9F -> out.append(ch)
+        }
+    }
+    return out.toString().trimEnd()
 }

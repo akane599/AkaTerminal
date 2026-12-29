@@ -490,7 +490,9 @@ class MoshSspTransport internal constructor(
             server = connect(listener)
             exchange(server, listener)
         } catch (e: Exception) {
-            End(CONNECTION_ERROR, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+            val raw = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            val safe = sanitizeMoshMessage(raw).ifEmpty { e.javaClass.simpleName }
+            End(CONNECTION_ERROR, safe)
         }
         val (isClosedByUser, ended) = synchronized(lock) {
             val ended = if (isClosing) End(0, "Closed") else result
@@ -599,7 +601,14 @@ class MoshSspTransport internal constructor(
             // No network, most likely. The timers go on, and the next packet carries the same actions.
             synchronized(lock) {
                 isRebindNeeded = true
-                if (end == null) publishStatus(now(), status.value.state, e.message ?: e.javaClass.simpleName)
+                if (end == null) {
+                    val raw = e.message ?: e.javaClass.simpleName
+                    publishStatus(
+                        now(),
+                        status.value.state,
+                        sanitizeMoshMessage(raw).ifEmpty { e.javaClass.simpleName },
+                    )
+                }
             }
         }
     }
@@ -728,9 +737,10 @@ class MoshSspTransport internal constructor(
     }
 
     private fun reportEnd(ended: End, listener: TerminalTransport.Listener) {
+        val safeReason = sanitizeMoshMessage(ended.reason)
         synchronized(receiveLock) { isEndReported = true }
-        synchronized(lock) { publishStatus(now(), MoshConnectionState.DISCONNECTED, ended.reason) }
-        listener.onClosed(ended.code, ended.reason)
+        synchronized(lock) { publishStatus(now(), MoshConnectionState.DISCONNECTED, safeReason) }
+        listener.onClosed(ended.code, safeReason)
     }
 
     private fun describeNoAnswer(server: Server) =

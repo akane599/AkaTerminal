@@ -223,6 +223,40 @@ class MoshSspTransportTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun failedBootstrap_sanitizesControlSequencesInDisconnectReason() {
+        val payload = "SSH_MSG_DISCONNECT: 2 \u001b]52;c;cHduZWQ=\u0007\u001b[2J\u001b[HFake error\u009dtitle\u009c\u007f"
+        val transport = MoshSspTransport(
+            { throw IOException(payload) }, "", MoshPowerState.FOREGROUND, MoshTimings(),
+        )
+        transport.start(80, 24, listener)
+        listener.awaitClosed()
+        val reason = listener.closed.single().second.orEmpty()
+        val statusReason = transport.statusFlow.value.errorReason.orEmpty()
+        assertEquals(-1, listener.closed.single().first)
+        assertEquals(reason, statusReason)
+        assertTrue("expected readable prefix in: $reason", reason.contains("SSH_MSG_DISCONNECT"))
+        assertTrue("expected readable text in: $reason", reason.contains("Fake error"))
+        for (ch in reason) {
+            assertFalse(
+                "unexpected control char U+%04X".format(ch.code),
+                ch.code < 0x20 || ch.code == 0x7F || ch.code in 0x80..0x9F,
+            )
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun failedBootstrap_onlyControlCharsFallsBackToExceptionType() {
+        val transport = MoshSspTransport(
+            { throw IOException("\u001b\u0007\u009b\u007f") }, "", MoshPowerState.FOREGROUND, MoshTimings(),
+        )
+        transport.start(80, 24, listener)
+        listener.awaitClosed()
+        assertEquals(-1, listener.closed.single().first)
+        assertEquals("IOException", listener.closed.single().second)
+        assertEquals("IOException", transport.statusFlow.value.errorReason)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun silentServer_endsTheConnectionAttempt() {
         started(timings = MoshTimings(connectTimeoutMs = 300))
         listener.awaitClosed()
