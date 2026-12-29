@@ -383,4 +383,15 @@ public class TerminalEmulatorSecurityTest {
         assertEquals("https://a.example", emu3.getScreen().getWordAtLocation(12, 0));
         assertEquals("https://b.example", emu3.getScreen().getWordAtLocation(30, 0));
     }
+
+    @Test
+    public void bug010_termcapKNAndKP_mapToPageDownAndPageUp() {
+        assertEquals("\u001b[6~", KeyHandler.getCodeFromTermcap("kN", false, false));
+        assertEquals("\u001b[5~", KeyHandler.getCodeFromTermcap("kP", false, false));
+
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        feed(emu, "\u001bP+q6b4e;6b50\u001b\\");
+        assertEquals("\u001bP1+r6b4e=1B5B367E\u001b\\\u001bP1+r6b50=1B5B357E\u001b\\", out.joinedWrites());
+    }
 }
