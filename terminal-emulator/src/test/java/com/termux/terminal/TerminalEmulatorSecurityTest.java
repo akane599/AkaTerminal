@@ -229,4 +229,34 @@ public class TerminalEmulatorSecurityTest {
         emu.mColors.tryParseColor(-1, "#112233");
         emu.mColors.tryParseColor(TextStyle.NUM_INDEXED_COLORS, "#112233");
     }
+
+    @Test
+    public void sec012_vtMarginAndRectangularOps_stayInBoundsAndNeverCrash() {
+        // 1. DECDC (mCursorRow typo) and DECIC/DECDC outside left/right margins.
+        TerminalEmulator emu1 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu1, "abc\r\ndef\r\u001b['~");
+        assertEquals("bc\nef", emu1.getScreen().getTranscriptText());
+        feed(emu1, "\u001b[?69h\u001b[5;15s\u001b[20G\u001b['}\u001b['~");
+        feed(emu1, "\u001b[1G\u001b['}\u001b['~");
+
+        // 2. DECCARA / DECRARA with DECOM + DECSTBM and DECSLRM.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu2, "\u001b[11;24r\u001b[?6h\u001b[1;1;24;1;1$r");
+        assertTrue((TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 0)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD) != 0);
+        feed(emu2, "\u001b[?69h\u001b[15;75s\u001b[?6h\u001b[1;1;2;75;1$r");
+        assertTrue((TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 14)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD) != 0);
+        feed(emu2, "\u001b[1;1;2;75;1$t");
+        assertEquals(0, TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 14)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD);
+
+        // 3. Backspace underflow when DECLRMM sets mLeftMargin > 0 and cursor is at col 0.
+        TerminalEmulator emu3 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu3, "\u001b[?69h\u001b[2;10s\bA");
+        assertEquals("A", emu3.getScreen().getTranscriptText());
+
+        // 4. Wide character at mColumns - 1 when DECLRMM sets mRightMargin < mColumns.
+        TerminalEmulator emu4 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu4, "\u001b[?69h\u001b[1;10s\u001b[80G中");
+        feed(emu4, "\u001b[?7l\u001b[80G中");
+        assertTrue(emu4.getCursorCol() >= 0 && emu4.getCursorCol() < 80);
+    }
 }

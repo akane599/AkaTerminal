@@ -467,10 +467,16 @@ public final class TerminalBuffer {
     /** Support for http://vt100.net/docs/vt510-rm/DECCARA and http://vt100.net/docs/vt510-rm/DECCARA */
     public void setOrClearEffect(int bits, boolean setOrClear, boolean reverse, boolean rectangular, int leftMargin, int rightMargin, int top, int left,
                                  int bottom, int right) {
-        for (int y = top; y < bottom; y++) {
-            TerminalRow line = mLines[externalToInternalRow(y)];
-            int startOfLine = (rectangular || y == top) ? left : leftMargin;
-            int endOfLine = (rectangular || y + 1 == bottom) ? right : rightMargin;
+        int clampedTop = Math.max(0, Math.min(top, mScreenRows));
+        int clampedBottom = Math.max(0, Math.min(bottom, mScreenRows));
+        int clampedLeftMargin = Math.max(0, Math.min(leftMargin, mColumns));
+        int clampedRightMargin = Math.max(0, Math.min(rightMargin, mColumns));
+        int clampedLeft = Math.max(0, Math.min(left, mColumns));
+        int clampedRight = Math.max(0, Math.min(right, mColumns));
+        for (int y = clampedTop; y < clampedBottom; y++) {
+            TerminalRow line = allocateFullLineIfNecessary(externalToInternalRow(y));
+            int startOfLine = (rectangular || y == clampedTop) ? clampedLeft : clampedLeftMargin;
+            int endOfLine = (rectangular || y + 1 == clampedBottom) ? clampedRight : clampedRightMargin;
             for (int x = startOfLine; x < endOfLine; x++) {
                 long currentStyle = line.getStyle(x);
                 int foreColor = TextStyle.decodeForeColor(currentStyle);
