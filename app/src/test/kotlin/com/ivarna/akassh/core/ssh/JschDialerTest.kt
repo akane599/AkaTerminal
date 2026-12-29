@@ -294,4 +294,58 @@ class JschDialerTest {
         assertTrue("second attempt should still have positive timeout: $attempted", attempted[1].second > 0)
         assertEquals("192.0.2.2", factory.remoteAddress)
     }
+
+    @Test
+    fun `auth prompts clears password on read, handles empty KBI, and suppresses prompts after cancel`() {
+        var passwordCalls = 0
+        var kbiCalls = 0
+        var nextPassword: String? = "s3cr3t"
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? {
+                passwordCalls++
+                return nextPassword
+            }
+
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                kbiCalls++
+                return fields.map { if (it.echo) "visible" else "hidden" }
+            }
+        }
+        val prompts = AuthPrompts(host("prod", name = "Prod"), interaction)
+
+        // Password prompt stores password once and clears it on getPassword().
+        assertTrue(prompts.promptPassword("Password:"))
+        assertEquals("s3cr3t", prompts.password)
+        assertNull("getPassword must clear stored secret after one read", prompts.password)
+        assertFalse(prompts.isCancelled)
+
+        // Empty keyboard-interactive challenge returns emptyArray without invoking UI.
+        val emptyReply = prompts.promptKeyboardInteractive(null, "Banner", "Welcome", emptyArray(), booleanArrayOf())
+        assertEquals(0, emptyReply?.size)
+        assertEquals(0, kbiCalls)
+
+        // Multi-field KBI preserves echo flags.
+        val kbiReply = prompts.promptKeyboardInteractive(
+            null, "2FA", "Verify", arrayOf("Code:", "PIN:"), booleanArrayOf(true, false),
+        )
+        assertEquals(listOf("visible", "hidden"), kbiReply?.toList())
+        assertEquals(1, kbiCalls)
+
+        // Cancelling once sets isCancelled and suppresses all subsequent password/KBI prompts.
+        nextPassword = null
+        assertFalse(prompts.promptPassword("Retry:"))
+        assertTrue(prompts.isCancelled)
+        assertEquals(2, passwordCalls)
+
+        assertFalse(prompts.promptPassword("Should not ask again:"))
+        assertNull(prompts.promptKeyboardInteractive(null, "2FA", "Verify", arrayOf("Code:"), booleanArrayOf(true)))
+        assertEquals(2, passwordCalls)
+        assertEquals(1, kbiCalls)
+    }
 }
