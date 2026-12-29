@@ -5,8 +5,10 @@ import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalTransport
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.AssumptionViolatedException
 import org.junit.Before
 import org.junit.Test
 import java.io.Closeable
@@ -21,7 +23,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.random.Random
 
-/** Talks to the mosh-server of the machine that runs the tests; skipped where there is none. */
+/** Talks to the machine's mosh-server; skips locally when absent, fails in CI. */
 class MoshRealServerIntegrationTest {
 
     private val listener = RecordingListener()
@@ -31,7 +33,10 @@ class MoshRealServerIntegrationTest {
 
     @Before
     fun startServer() {
-        assumeTrue(File(MOSH_SERVER).canExecute())
+        checkMoshServerPrerequisite(
+            File(MOSH_SERVER).canExecute(),
+            "Missing executable $MOSH_SERVER",
+        )
         val process = ProcessBuilder(
             MOSH_SERVER, "new", "-i", "127.0.0.1", "-c", "256", "-l", "LANG=C.UTF-8", "--", "/bin/sh",
         ).redirectErrorStream(true).also { it.environment()["PS1"] = "$ " }.start()
@@ -185,9 +190,64 @@ class MoshRealServerIntegrationTest {
         }
     }
 
-    private companion object {
+    internal companion object {
         const val MOSH_SERVER = "/usr/bin/mosh-server"
+        const val REQUIRE_REAL_SERVER_PROP = "akassh.requireRealServerTests"
         const val TIMEOUT_MS = 20_000L
         const val LOSS_SEED = 1
+
+        internal fun checkMoshServerPrerequisite(
+            available: Boolean,
+            message: String,
+            ciEnv: String? = System.getenv("CI"),
+            requireProp: String? = System.getProperty(REQUIRE_REAL_SERVER_PROP),
+        ) {
+            val required = ciEnv.equals("true", ignoreCase = true) ||
+                requireProp.equals("true", ignoreCase = true)
+            if (required) {
+                assertTrue(message, available)
+            } else {
+                assumeTrue(message, available)
+            }
+        }
+    }
+}
+
+class MoshRealServerGateTest {
+
+    @Test
+    fun missingServer_failsInCi() {
+        assertThrows(AssertionError::class.java) {
+            MoshRealServerIntegrationTest.checkMoshServerPrerequisite(
+                available = false,
+                message = "mosh-server missing",
+                ciEnv = "true",
+                requireProp = null,
+            )
+        }
+    }
+
+    @Test
+    fun missingServer_failsWhenExplicitlyRequired() {
+        assertThrows(AssertionError::class.java) {
+            MoshRealServerIntegrationTest.checkMoshServerPrerequisite(
+                available = false,
+                message = "mosh-server missing",
+                ciEnv = null,
+                requireProp = "true",
+            )
+        }
+    }
+
+    @Test
+    fun missingServer_skipsLocallyWhenNotInCi() {
+        assertThrows(AssumptionViolatedException::class.java) {
+            MoshRealServerIntegrationTest.checkMoshServerPrerequisite(
+                available = false,
+                message = "mosh-server missing",
+                ciEnv = null,
+                requireProp = null,
+            )
+        }
     }
 }

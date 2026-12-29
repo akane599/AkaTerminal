@@ -1,9 +1,26 @@
 name: Set up the AkaSSH build
-description: JDK, Android SDK platform/build-tools, and Gradle setup for AkaSSH.
+description: JDK, Android SDK platform/build-tools, optional test servers, and Gradle setup for AkaSSH.
+
+inputs:
+  install-test-servers:
+    description: Install openssh-server and mosh for real-server SSH/SFTP/Mosh integration tests
+    default: 'false'
 
 runs:
   using: composite
   steps:
+    - name: Real-server test dependencies
+      if: inputs.install-test-servers == 'true'
+      shell: bash
+      run: |
+        missing=()
+        [ -x /usr/sbin/sshd ] && [ -x /usr/lib/openssh/sftp-server ] || missing+=(openssh-server)
+        [ -x /usr/bin/mosh-server ] || missing+=(mosh)
+        if [ "${#missing[@]}" -gt 0 ]; then
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+        fi
+
     - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
       with:
         distribution: temurin

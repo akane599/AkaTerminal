@@ -15,20 +15,25 @@ concurrency:
 
 jobs:
   check:
-    name: Tests, lint, debug build
+    name: Tests, lint, debug and release builds
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: ./.github/actions/setup-build
+        with:
+          install-test-servers: 'true'
 
-      - name: Unit tests, lint, debug APK
+      - name: Unit tests, lint, debug and release APKs
         run: >-
           ./gradlew --continue --console=plain
           :app:testDebugUnitTest
+          :terminal-emulator:testDebugUnitTest
           :app:lintDebug
+          :terminal-emulator:lintDebug
           :app:assembleDebug
+          :app:assembleRelease
 
       - name: Upload reports
         if: failure()
@@ -38,4 +43,6 @@ jobs:
           path: |
             app/build/reports/
             app/build/test-results/
+            terminal-emulator/build/reports/
+            terminal-emulator/build/test-results/
           retention-days: 14
