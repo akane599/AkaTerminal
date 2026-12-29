@@ -241,6 +241,74 @@ class SshConfigParserTest {
     }
 
     @Test
+    fun serverAliveInterval_overflowAndLongInput_doNotCrash() {
+        val twentyDigits = parse("Host a\n  ServerAliveInterval 11111111111111111111")
+        assertNull(twentyDigits.host("a").keepAliveSeconds)
+        assertEquals(
+            listOf(SshConfigWarning(2, "serveraliveinterval", Reason.INVALID_VALUE)),
+            twentyDigits.warnings,
+        )
+
+        val longOverflow = parse("Host b\n  ServerAliveInterval ${"999999999w".repeat(16_000)}")
+        assertNull(longOverflow.host("b").keepAliveSeconds)
+        assertEquals(
+            listOf(SshConfigWarning(2, "serveraliveinterval", Reason.INVALID_VALUE)),
+            longOverflow.warnings,
+        )
+
+        val longValid = parse("Host c\n  ServerAliveInterval ${"1s".repeat(16_000)}")
+        assertEquals(16_000, longValid.host("c").keepAliveSeconds)
+        assertTrue(longValid.warnings.isEmpty())
+
+        val intOverflow = parse("Host d\n  ServerAliveInterval 2147483648")
+        assertNull(intOverflow.host("d").keepAliveSeconds)
+        assertEquals(
+            listOf(SshConfigWarning(2, "serveraliveinterval", Reason.INVALID_VALUE)),
+            intOverflow.warnings,
+        )
+
+        val sumOverflow = parse("Host e\n  ServerAliveInterval 2147483647s1s")
+        assertNull(sumOverflow.host("e").keepAliveSeconds)
+        assertEquals(
+            listOf(SshConfigWarning(2, "serveraliveinterval", Reason.INVALID_VALUE)),
+            sumOverflow.warnings,
+        )
+
+        val maxValid = parse("Host f\n  ServerAliveInterval 2147483647")
+        assertEquals(Int.MAX_VALUE, maxValid.host("f").keepAliveSeconds)
+        assertTrue(maxValid.warnings.isEmpty())
+    }
+
+    @Test
+    fun proxyJump_excessiveHopsAndDeepChains_doNotOverflowStack() {
+        val manyHops = (0 until 4_000).joinToString(",") { "h$it" }
+        val overLimit = parse("Host t\n  ProxyJump $manyHops")
+        assertNull(overLimit.host("t").jumpHostId)
+        assertEquals(
+            listOf(SshConfigWarning(2, "proxyjump", Reason.INVALID_VALUE)),
+            overLimit.warnings,
+        )
+
+        val atLimit = (1..16).joinToString(",") { "hop$it" }
+        val maxChain = parse("Host t\n  ProxyJump $atLimit")
+        assertEquals("hop16", maxChain.jumpOf("t")?.alias)
+        assertTrue(maxChain.warnings.isEmpty())
+
+        // Deep chain of single-hop unnamed jumps triggered via wildcard blocks (no recursion allowed).
+        val deepConfig = buildString {
+            appendLine("Host target")
+            appendLine("  ProxyJump j0x")
+            for (i in 0 until 2_000) {
+                appendLine("Host j${i}?")
+                appendLine("  ProxyJump j${i + 1}x")
+            }
+        }
+        val deep = parse(deepConfig)
+        assertEquals("j0x", deep.jumpOf("target")?.alias)
+        assertTrue(deep.warnings.isEmpty())
+    }
+
+    @Test
     fun forwards_becomeRules() {
         val import = parse(
             """
