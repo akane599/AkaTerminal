@@ -22,7 +22,10 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.VaultCipher
 import com.ivarna.akassh.core.vault.VaultRepository
+import com.termux.terminal.TerminalEmulator
+import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -317,6 +320,66 @@ class SessionRegistryTest {
         registry.attachHost(host)
         tab(id).session.onCopyTextToClipboard("visible again")
         assertEquals(listOf("visible and unlocked", "visible again"), copied)
+    }
+
+    @Test
+    fun `release builds suppress terminal-emulator logs and debug builds redact raw OSC 52 payloads`() {
+        val logged = mutableListOf<Triple<Int, String?, String?>>()
+        fun makeRegistry(isDebug: Boolean): Pair<SessionRegistry, TerminalSessionClient> {
+            val reg = SessionRegistry(
+                vault = vault,
+                scope = CoroutineScope(Dispatchers.Unconfined),
+                createSsh = { profile, _ -> SshShellTransport(NoConnector, profile, vault, FakeInteraction()) },
+                createMosh = { _, power -> MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power) },
+                startTunnels = { _, _ -> },
+                onCountChanged = {},
+                isAppForeground = { true },
+                isDebug = isDebug,
+                writeLog = { priority, tag, message, _ -> logged += Triple(priority, tag, message) },
+            )
+            val id = (reg.openSession(ctx, web) as OpenSessionResult.Opened).sessionId
+            val session = reg.sessions.value.single { it.id == id }.session
+            val clientField = TerminalSession::class.java.getDeclaredField("mClient").apply { isAccessible = true }
+            return reg to (clientField.get(session) as TerminalSessionClient)
+        }
+
+        val sink = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) = Unit
+            override fun titleChanged(oldTitle: String?, newTitle: String?) = Unit
+            override fun onCopyTextToClipboard(text: String?) = Unit
+            override fun onPasteTextFromClipboard() = Unit
+            override fun onBell() = Unit
+            override fun onColorsChanged() = Unit
+        }
+        val malformedOsc52 = "\u001b]52;c;RAW_SECRET_PAYLOAD_NOT_BASE64!!!\u0007".toByteArray(Charsets.UTF_8)
+
+        // Release mode: all terminal-emulator log levels + malformed OSC 52 must be dropped.
+        val (_, releaseClient) = makeRegistry(isDebug = false)
+        releaseClient.logVerbose("Tag", "v")
+        releaseClient.logDebug("Tag", "d")
+        releaseClient.logInfo("Tag", "i")
+        releaseClient.logWarn("Tag", "w")
+        releaseClient.logError("Tag", "e")
+        releaseClient.logStackTraceWithMessage("Tag", "boom", RuntimeException("x"))
+        releaseClient.logStackTrace("Tag", RuntimeException("y"))
+        val releaseEmulator = TerminalEmulator(sink, 80, 24, 100, releaseClient)
+        releaseEmulator.append(malformedOsc52, malformedOsc52.size)
+        assertEquals(emptyList<Triple<Int, String?, String?>>(), logged)
+
+        // Debug mode: normal logs pass through, but raw malformed OSC 52 payloads are redacted.
+        val (_, debugClient) = makeRegistry(isDebug = true)
+        debugClient.logWarn("Tag", "harmless warning")
+        val debugEmulator = TerminalEmulator(sink, 80, 24, 100, debugClient)
+        debugEmulator.append(malformedOsc52, malformedOsc52.size)
+        assertTrue(logged.any { it.third == "harmless warning" })
+        assertTrue(
+            "Expected redacted OSC 52 error log in debug build: $logged",
+            logged.any { it.third == "OSC Manipulate selection, invalid string (redacted)" },
+        )
+        assertTrue(
+            "Raw OSC 52 payload must never be logged even in debug builds: $logged",
+            logged.none { it.third?.contains("RAW_SECRET_PAYLOAD_NOT_BASE64") == true },
+        )
     }
 
     @Test

@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.annotation.MainThread
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.ivarna.akassh.BuildConfig
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.mosh.MoshConnectionState
 import com.ivarna.akassh.core.mosh.MoshPowerState
@@ -151,6 +152,8 @@ class SessionRegistry internal constructor(
     private val onDisconnected: () -> Unit = {},
     private val copyText: (Context, String) -> Unit = ::copyToClipboard,
     private val isAppForeground: () -> Boolean = ::isProcessInForeground,
+    private val isDebug: Boolean = BuildConfig.DEBUG,
+    private val writeLog: (Int, String?, String?, Throwable?) -> Unit = ::logToAndroid,
 ) {
     // Transports report from their own threads, so every change is one atomic update that finds its tab
     // by session. That also keeps late news of a replaced connection away from its successor.
@@ -463,13 +466,15 @@ class SessionRegistry internal constructor(
         override fun logVerbose(tag: String?, message: String?) = log(Log.VERBOSE, tag, message)
 
         override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {
-            Log.e(tag, message, e)
+            if (!isDebug) return
+            writeLog(Log.ERROR, tag, sanitizeEmulatorLog(message), e)
         }
 
         override fun logStackTrace(tag: String?, e: Exception?) = logStackTraceWithMessage(tag, "Stacktrace", e)
 
         private fun log(priority: Int, tag: String?, message: String?) {
-            Log.println(priority, tag, message.orEmpty())
+            if (!isDebug) return
+            writeLog(priority, tag, sanitizeEmulatorLog(message), null)
         }
     }
 
@@ -523,6 +528,25 @@ private fun isProcessInForeground(): Boolean {
     val coveredByLock = runCatching { AppRuntime.vaultAutoLock.isUnlockDue.value }.getOrDefault(false)
     if (coveredByLock) return false
     return runCatching { AppRuntime.powerMonitor.isEffectivelyForeground.value }.getOrDefault(true)
+}
+
+private const val OSC52_INVALID_LOG_PREFIX = "OSC Manipulate selection, invalid string"
+
+private fun sanitizeEmulatorLog(message: String?): String {
+    val text = message.orEmpty()
+    return if (text.startsWith(OSC52_INVALID_LOG_PREFIX)) {
+        "$OSC52_INVALID_LOG_PREFIX (redacted)"
+    } else {
+        text
+    }
+}
+
+private fun logToAndroid(priority: Int, tag: String?, message: String?, error: Throwable?) {
+    if (error != null) {
+        Log.e(tag, message, error)
+    } else {
+        Log.println(priority, tag, message.orEmpty())
+    }
 }
 
 private fun clipboard(ctx: Context): ClipboardManager? = ctx.getSystemService(ClipboardManager::class.java)
