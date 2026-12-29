@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.mosh
 
+import android.os.SystemClock
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnector
 import com.ivarna.akassh.core.ssh.SshInteraction
@@ -103,6 +104,7 @@ class MoshSspTransport internal constructor(
     startupCommand: String,
     initialPowerState: MoshPowerState,
     private val timings: MoshTimings,
+    private val clockMs: () -> Long = DEFAULT_CLOCK,
 ) : TerminalTransport {
 
     /** Starts mosh-server on [profile]'s host over SSH, then connects to it. */
@@ -113,11 +115,13 @@ class MoshSspTransport internal constructor(
         interaction: SshInteraction,
         options: SshConnectOptions = SshConnectOptions(),
         initialPowerState: MoshPowerState = MoshPowerState.FOREGROUND,
+        clockMs: () -> Long = DEFAULT_CLOCK,
     ) : this(
         resolveServer = { MoshBootstrapper.bootstrap(connector, profile, lookup, interaction, options) },
         startupCommand = profile.startupCommand,
         initialPowerState = initialPowerState,
         timings = MoshTimings(),
+        clockMs = clockMs,
     )
 
     /** Connects to a mosh-server that already runs. */
@@ -126,11 +130,13 @@ class MoshSspTransport internal constructor(
         udpPort: Int,
         keyBase64: String,
         initialPowerState: MoshPowerState = MoshPowerState.FOREGROUND,
+        clockMs: () -> Long = DEFAULT_CLOCK,
     ) : this(
         resolveServer = { MoshBootstrapResult(serverIp, udpPort, keyBase64) },
         startupCommand = "",
         initialPowerState = initialPowerState,
         timings = MoshTimings(),
+        clockMs = clockMs,
     )
 
     /** A state of ours: the first [end] actions, counted from the start of the session. */
@@ -250,7 +256,11 @@ class MoshSspTransport internal constructor(
             if (state.isQuiet) {
                 isSyncRequested = false
                 // A last word while the radio is still on: without it the server would repeat itself for 10 s.
-                if (!previous.isQuiet && ackAt != null) ackAt = now()
+                if (!previous.isQuiet && ackAt != null) {
+                    ackAt = now()
+                } else {
+                    peerTimestamp = MoshPacket.NO_TIMESTAMP
+                }
             } else if (previous.isQuiet || state == MoshPowerState.FOREGROUND) {
                 requestSync()
             }
@@ -279,6 +289,13 @@ class MoshSspTransport internal constructor(
         wake.trySend(Unit)
     }
 
+    /** Wakes the sender loop after a test advances its injected [clockMs]. */
+    internal fun wakeForClock() {
+        wake.trySend(Unit)
+    }
+
+    private fun now(): Long = clockMs()
+
     private val MoshPowerState.isQuiet: Boolean
         get() = this == MoshPowerState.BACKGROUND_ECO || this == MoshPowerState.BACKGROUND_NAT_60S
 
@@ -290,6 +307,10 @@ class MoshSspTransport internal constructor(
         isSyncRequested = true
         // A mapping that was silent for this long may be gone from the NATs on the way.
         if (now - lastHeardAt > PORT_HOP_MS) isRebindNeeded = true
+        val heldMs = now - peerTimestampAt
+        if (heldMs < 0 || heldMs >= MAX_TIMESTAMP_AGE_MS) {
+            peerTimestamp = MoshPacket.NO_TIMESTAMP
+        }
         expectingSince = now
         staleBaseSince = null
         // The server acknowledges only actions quickly, and setting the size again changes nothing.
@@ -616,7 +637,7 @@ class MoshSspTransport internal constructor(
     private fun packet(payload: ByteArray): MoshPacket = synchronized(lock) {
         val now = now()
         val heldMs = now - peerTimestampAt
-        val reply = if (peerTimestamp != MoshPacket.NO_TIMESTAMP && heldMs < MAX_TIMESTAMP_AGE_MS) {
+        val reply = if (peerTimestamp != MoshPacket.NO_TIMESTAMP && heldMs in 0 until MAX_TIMESTAMP_AGE_MS) {
             (peerTimestamp + heldMs.toInt()) and 0xFFFF
         } else {
             MoshPacket.NO_TIMESTAMP
@@ -784,9 +805,24 @@ class MoshSspTransport internal constructor(
                 "\u001b[r\u001b[0m\u001b[H\u001b[2J"
             ).encodeToByteArray()
 
-        /** Doesn't advance while the device sleeps, which suits: nobody waits for an answer then. */
-        fun now(): Long = System.nanoTime() / 1_000_000
+        private val DEFAULT_CLOCK: () -> Long = resolveDefaultMoshClock()
 
         fun timestamp16(now: Long): Int = (now and 0xFFFF).toInt().let { if (it == MoshPacket.NO_TIMESTAMP) 0 else it }
     }
+}
+
+/**
+ * Uses [SystemClock.elapsedRealtime] (`CLOCK_BOOTTIME`, advances during Android deep sleep)
+ * on device, falling back to [System.nanoTime] under JVM unit tests where stubs return 0.
+ */
+internal fun resolveDefaultMoshClock(
+    elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
+    nanoTimeMs: () -> Long = { System.nanoTime() / 1_000_000 },
+): () -> Long {
+    val probe = try {
+        elapsedRealtimeMs()
+    } catch (_: Throwable) {
+        0L
+    }
+    return if (probe > 0L) elapsedRealtimeMs else nanoTimeMs
 }

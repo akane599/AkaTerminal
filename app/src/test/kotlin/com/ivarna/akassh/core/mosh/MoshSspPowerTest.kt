@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
 
 class MoshSspPowerTest {
 
@@ -170,6 +171,83 @@ class MoshSspPowerTest {
         val transport = connected(MoshTimings(heartbeatMs = 100))
         transport.setPowerState(MoshPowerState.BACKGROUND_ALWAYS)
         assertTrue(packetsWithin(1_000) >= 4)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun eco_clearsPeerTimestampWhenEnteringQuietState() {
+        val transport = connected()
+        // Server packet with empty diff sets peerTimestamp without scheduling an ack.
+        server.send(2, 2)
+        Thread.sleep(50)
+        transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        val before = server.received.size
+        transport.setPowerState(MoshPowerState.FOREGROUND)
+        await { server.received.size > before }
+        assertEquals(MoshPacket.NO_TIMESTAMP, server.received[before].packet.timestampReply)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun deepSleep_hopsPortAndDropsStalePeerTimestampOnWake() {
+        val clock = AtomicLong(10_000L)
+        val t = MoshSspTransport(
+            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+            startupCommand = "",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+            clockMs = clock::get,
+        )
+        transport = t
+        t.start(80, 24, listener)
+        server.awaitFirst()
+        server.send(0, 1, screen("hello"))
+        await { t.statusFlow.value.state == MoshConnectionState.CONNECTED }
+        val portBeforeSleep = server.received.last().from
+
+        t.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        // Server sends a packet right before suspend while in BACKGROUND_ECO (sets peerTimestamp/lastHeardAt).
+        server.send(1, 2, screen("pre-sleep"))
+        await { listener.output.endsWith("pre-sleep") }
+
+        // Simulate 2 minutes of Android deep sleep (CLOCK_BOOTTIME advances while wall/awake time does not).
+        clock.addAndGet(120_000L)
+        val before = server.received.size
+        t.setPowerState(MoshPowerState.FOREGROUND)
+        await { server.received.size > before }
+
+        val sync = server.received[before]
+        assertNotEquals("expected immediate NAT port hop after deep sleep", portBeforeSleep, sync.from)
+        assertEquals(
+            "expected stale pre-sleep peerTimestamp not to be echoed",
+            MoshPacket.NO_TIMESTAMP,
+            sync.packet.timestampReply,
+        )
+        assertEquals(MoshConnectionState.SYNCING, t.statusFlow.value.state)
+        assertFalse(t.statusFlow.value.needsAttention)
+    }
+
+    @Test
+    fun defaultClock_prefersElapsedRealtimeAndFallsBackWhenUnavailable() {
+        var bootTime = 42_000L
+        val nanoTime = 1_000L
+        val onDevice = resolveDefaultMoshClock(
+            elapsedRealtimeMs = { bootTime },
+            nanoTimeMs = { nanoTime },
+        )
+        assertEquals(42_000L, onDevice())
+        bootTime += 120_000L
+        assertEquals(162_000L, onDevice())
+
+        val onJvmStub = resolveDefaultMoshClock(
+            elapsedRealtimeMs = { 0L },
+            nanoTimeMs = { nanoTime },
+        )
+        assertEquals(1_000L, onJvmStub())
+
+        val onThrowingStub = resolveDefaultMoshClock(
+            elapsedRealtimeMs = { throw RuntimeException("not mocked") },
+            nanoTimeMs = { nanoTime },
+        )
+        assertEquals(1_000L, onThrowingStub())
     }
 
     private companion object {
