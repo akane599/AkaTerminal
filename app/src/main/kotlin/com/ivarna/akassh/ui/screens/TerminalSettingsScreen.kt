@@ -1,6 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +37,7 @@ import com.ivarna.akassh.core.terminal.TerminalFont
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.SectionLabel
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile
@@ -173,11 +173,12 @@ private fun FontTile() {
         AkaButton(
             stringResource(R.string.terminal_settings_font_choose),
             onClick = {
-                try {
-                    picker.launch(FontMimeTypes)
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, "No app can open files on this device", Toast.LENGTH_SHORT).show()
-                }
+                SafFileHelper.launchSafPicker(
+                    launch = { picker.launch(FontMimeTypes) },
+                    onActivityNotFound = {
+                        Toast.makeText(context, "No app can open files on this device", Toast.LENGTH_SHORT).show()
+                    },
+                )
             },
             enabled = !isBusy,
             kind = AkaButtonKind.SECONDARY,

@@ -1,32 +1,16 @@
 package com.ivarna.akassh.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.sharp.GppBad
-import androidx.compose.material.icons.sharp.Visibility
-import androidx.compose.material.icons.sharp.VisibilityOff
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -34,26 +18,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.core.runtime.PendingSshPrompt
 import com.ivarna.akassh.core.ssh.AuthPrompts
 import com.ivarna.akassh.core.ssh.HostKeyPrompt
 import com.ivarna.akassh.core.ssh.sanitizeServerPromptText
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaDestructiveButton
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaFieldLabel
+import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
-import com.ivarna.akassh.ui.theme.AkaTheme
 import com.ivarna.akassh.ui.theme.CodeStyle
 
 /**
@@ -79,11 +58,11 @@ fun SshPromptHost(prompt: PendingSshPrompt?) {
 
 @Composable
 private fun NewHostDialog(question: HostKeyPrompt.NewHost, respond: (Boolean) -> Unit) {
-    PromptDialog(
+    AkaDialog(
         title = "Trust this server?",
         onDismiss = { respond(false) },
-        confirm = { AkaButton("Trust & connect", onClick = { respond(true) }) },
-        dismiss = { AkaButton("Cancel", onClick = { respond(false) }, kind = AkaButtonKind.SECONDARY) },
+        confirmButton = { AkaButton("Trust & connect", onClick = { respond(true) }) },
+        dismissButton = { AkaButton("Cancel", onClick = { respond(false) }, kind = AkaButtonKind.SECONDARY) },
     ) {
         BodyText("This is the first connection to this server. If you can, compare the fingerprint with the server's own.")
         HostKeyIdentity(question)
@@ -93,12 +72,12 @@ private fun NewHostDialog(question: HostKeyPrompt.NewHost, respond: (Boolean) ->
 
 @Composable
 private fun ChangedHostDialog(question: HostKeyPrompt.ChangedHost, respond: (Boolean) -> Unit) {
-    PromptDialog(
+    AkaDialog(
         title = "Host key changed!",
         onDismiss = { respond(false) },
         // The usual place of "yes" holds the safe answer here.
-        confirm = { AkaButton("Cancel", onClick = { respond(false) }) },
-        dismiss = { DestructiveButton("Replace & connect", onClick = { respond(true) }) },
+        confirmButton = { AkaButton("Cancel", onClick = { respond(false) }) },
+        dismissButton = { AkaDestructiveButton("Replace & connect", onClick = { respond(true) }) },
         warningIcon = Icons.Sharp.GppBad,
     ) {
         BodyText(
@@ -118,15 +97,15 @@ private fun PasswordDialog(prompt: PendingSshPrompt.Password) {
     fun submit() {
         if (password.isNotEmpty()) prompt.respond(password)
     }
-    PromptDialog(
+    AkaDialog(
         title = "Password",
         onDismiss = { prompt.respond(null) },
-        confirm = { AkaButton("Connect", onClick = ::submit, enabled = password.isNotEmpty()) },
-        dismiss = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
+        confirmButton = { AkaButton("Connect", onClick = ::submit, enabled = password.isNotEmpty()) },
+        dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
         BodyText("To sign in to ${prompt.hostLabel}")
-        LabeledField(
+        AkaTextField(
             label = "Password for ${prompt.username}",
             value = password,
             onValueChange = { password = it },
@@ -144,14 +123,14 @@ private fun PassphraseDialog(prompt: PendingSshPrompt.Passphrase) {
     fun submit() {
         if (passphrase.isNotEmpty()) prompt.respond(passphrase)
     }
-    PromptDialog(
+    AkaDialog(
         title = "Unlock key",
         onDismiss = { prompt.respond(null) },
-        confirm = { AkaButton("Unlock", onClick = ::submit, enabled = passphrase.isNotEmpty()) },
-        dismiss = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
+        confirmButton = { AkaButton("Unlock", onClick = ::submit, enabled = passphrase.isNotEmpty()) },
+        dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
-        LabeledField(
+        AkaTextField(
             label = "Passphrase for ${prompt.keyName}",
             value = passphrase,
             onValueChange = { passphrase = it },
@@ -184,11 +163,11 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
             prompt.respond(answers.toList())
         }
     }
-    PromptDialog(
+    AkaDialog(
         title = "The server is asking",
         onDismiss = { prompt.respond(null) },
-        confirm = { AkaButton("Continue", onClick = ::submit) },
-        dismiss = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
+        confirmButton = { AkaButton("Continue", onClick = ::submit) },
+        dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
         formatKeyboardInteractiveTarget(prompt.hostLabel, prompt.username)?.let { target ->
@@ -209,7 +188,7 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
                 .trim()
                 .trimEnd(':')
                 .ifEmpty { "Answer" }
-            LabeledField(
+            AkaTextField(
                 label = label,
                 value = answers[index],
                 onValueChange = { answers[index] = it },
@@ -249,7 +228,7 @@ private fun HostKeyIdentity(question: HostKeyPrompt) {
 @Composable
 private fun Fingerprint(label: String, value: String) {
     Column(verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
-        FieldLabel(label)
+        AkaFieldLabel(label)
         SelectionContainer {
             Text(
                 value,
@@ -264,7 +243,6 @@ private fun Fingerprint(label: String, value: String) {
     }
 }
 
-/** The app's small dialog. A [warningIcon] also turns the title into a warning. */
 @Composable
 internal fun PromptDialog(
     title: String,
@@ -272,66 +250,22 @@ internal fun PromptDialog(
     confirm: @Composable () -> Unit,
     dismiss: @Composable () -> Unit,
     warningIcon: ImageVector? = null,
-    /** Off where something is typed: a tap beside the dialog would throw it away. */
     dismissOnClickOutside: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = confirm,
-        dismissButton = dismiss,
-        icon = warningIcon?.let { { Icon(it, contentDescription = null) } },
-        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(AkaSpacing.md),
-                content = content,
-            )
-        },
-        // One dye below the tiles and fields on it.
-        containerColor = colors.surfaceContainer,
-        iconContentColor = colors.error,
-        titleContentColor = if (warningIcon != null) colors.error else colors.onSurface,
-        tonalElevation = 0.dp,
-        properties = DialogProperties(dismissOnClickOutside = dismissOnClickOutside),
-    )
-}
+) = AkaDialog(
+    title = title,
+    onDismiss = onDismiss,
+    confirmButton = confirm,
+    dismissButton = dismiss,
+    warningIcon = warningIcon,
+    dismissOnClickOutside = dismissOnClickOutside,
+    content = content,
+)
 
-/** For an action that can't be undone; [AkaButton]'s akane fill means "main action", not "danger". */
 @Composable
-internal fun DestructiveButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    OutlinedButton(
-        onClick = onClick,
-        modifier = modifier.heightIn(min = AkaSpacing.touch),
-        shape = MaterialTheme.shapes.small,
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = colors.errorContainer,
-            contentColor = colors.onErrorContainer,
-        ),
-        border = BorderStroke(1.dp, colors.error),
-    ) {
-        Text(text, style = MaterialTheme.typography.labelLarge)
-    }
-}
+internal fun DestructiveButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) =
+    AkaDestructiveButton(text = text, onClick = onClick, modifier = modifier)
 
-/** The name above a form control. */
-@Composable
-internal fun FieldLabel(text: String, modifier: Modifier = Modifier) {
-    Text(
-        text,
-        modifier = modifier,
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.secondary,
-    )
-}
-
-/**
- * A text field with its label above it. A [secret] one is masked and has a button to show it. No
- * autocorrect: everything typed into these forms is a name, an address or a secret.
- */
 @Composable
 internal fun LabeledField(
     label: String,
@@ -349,54 +283,20 @@ internal fun LabeledField(
     keyboardType: KeyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
     imeAction: ImeAction = ImeAction.Next,
     onImeAction: (() -> Unit)? = null,
-) {
-    val colors = MaterialTheme.colorScheme
-    val inks = AkaTheme.inks
-    val textStyle = if (mono) CodeStyle else MaterialTheme.typography.bodyLarge
-    val focus = remember { FocusRequester() }
-    var isShown by remember { mutableStateOf(false) }
-    if (autoFocus) LaunchedEffect(focus) { focus.requestFocus() }
-
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
-        FieldLabel(label)
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(focus)
-                .semantics { contentDescription = label },
-            textStyle = textStyle,
-            placeholder = placeholder?.let { { Text(it, style = textStyle) } },
-            trailingIcon = if (secret) {
-                {
-                    IconButton(onClick = { isShown = !isShown }) {
-                        Icon(
-                            if (isShown) Icons.Sharp.VisibilityOff else Icons.Sharp.Visibility,
-                            contentDescription = if (isShown) "Hide" else "Show",
-                        )
-                    }
-                }
-            } else {
-                null
-            },
-            supportingText = (error ?: hint)?.let { { Text(it) } },
-            isError = error != null,
-            visualTransformation = if (secret && !isShown) PasswordVisualTransformation() else VisualTransformation.None,
-            keyboardOptions = KeyboardOptions(autoCorrect = false, keyboardType = keyboardType, imeAction = imeAction),
-            keyboardActions = if (onImeAction != null) KeyboardActions { onImeAction() } else KeyboardActions.Default,
-            singleLine = maxLines == 1,
-            minLines = minLines,
-            maxLines = maxLines,
-            shape = MaterialTheme.shapes.small,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = inks.tile,
-                unfocusedContainerColor = inks.tile,
-                errorContainerColor = inks.tile,
-                focusedBorderColor = colors.secondary,
-                unfocusedBorderColor = inks.controlLine,
-                cursorColor = colors.secondary,
-            ),
-        )
-    }
-}
+) = AkaTextField(
+    label = label,
+    value = value,
+    onValueChange = onValueChange,
+    modifier = modifier,
+    placeholder = placeholder,
+    hint = hint,
+    error = error,
+    mono = mono,
+    secret = secret,
+    autoFocus = autoFocus,
+    minLines = minLines,
+    maxLines = maxLines,
+    keyboardType = keyboardType,
+    imeAction = imeAction,
+    onImeAction = onImeAction,
+)

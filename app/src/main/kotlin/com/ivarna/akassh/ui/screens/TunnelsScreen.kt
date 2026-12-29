@@ -1,6 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,18 +8,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.sharp.Add
-import androidx.compose.material.icons.sharp.ArrowDropDown
 import androidx.compose.material.icons.sharp.Delete
 import androidx.compose.material.icons.sharp.Edit
 import androidx.compose.material.icons.sharp.MoreVert
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,7 +31,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -47,6 +42,13 @@ import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaMenu
+import com.ivarna.akassh.ui.components.aka.AkaPickerField
+import com.ivarna.akassh.ui.components.aka.AkaPickerOption
+import com.ivarna.akassh.ui.components.aka.AkaSegments
+import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.LocalInTile
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -149,7 +151,7 @@ fun TunnelsScreen(
         }
     }
     rules.firstOrNull { it.id == deletingId }?.let { rule ->
-        SettingsPageConfirmDialog(
+        AkaConfirmDialog(
             title = "Delete ${rule.title}?",
             text = if (tunnelsById[rule.id]?.isOn == true) {
                 "This stops the tunnel and removes the rule."
@@ -326,7 +328,7 @@ private fun RuleMenu(title: String, onEdit: () -> Unit, onDelete: () -> Unit) {
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
+        AkaMenu(expanded = isOpen, onDismiss = { isOpen = false }) {
             DropdownMenuItem(
                 text = { Text("Edit") },
                 leadingIcon = { Icon(Icons.Sharp.Edit, contentDescription = null) },
@@ -486,7 +488,7 @@ private fun PortForwardEditorDialog(
     val errors = draft.check()
     fun shown(error: String?, value: String?): String? = error.takeIf { showsMissing || !value.isNullOrBlank() }
 
-    SettingsPageDialog(
+    AkaDialog(
         title = if (rule == null) "New forward" else "Edit forward",
         onDismiss = onDismiss,
         confirmButton = {
@@ -499,8 +501,9 @@ private fun PortForwardEditorDialog(
             )
         },
         dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
+        dismissOnClickOutside = false,
     ) {
-        SettingsPageSegments(
+        AkaSegments(
             options = ForwardDirection.entries,
             selected = direction,
             onSelect = { direction = it },
@@ -508,13 +511,22 @@ private fun PortForwardEditorDialog(
             code = { it.flag },
         )
         Text(direction.explanation, style = MaterialTheme.typography.bodySmall)
-        HostPicker(
-            hosts = hosts,
-            selectedId = draft.hostId,
-            onSelect = { hostId = it },
+        val selectedHost = hosts.firstOrNull { it.id == draft.hostId }
+        AkaPickerField(
+            label = "Host",
+            value = selectedHost?.displayTitle ?: "Choose a host",
+            options = hosts.map { host ->
+                AkaPickerOption(
+                    value = host.id,
+                    title = host.displayTitle,
+                    detail = host.endpointLabel.takeIf { host.name.isNotBlank() },
+                )
+            },
+            onPick = { hostId = it },
             error = shown(errors.host, draft.hostId),
+            monoDetail = true,
         )
-        SettingsPageField(name, { name = it }, label = "Name (optional)")
+        AkaTextField(label = "Name (optional)", value = name, onValueChange = { name = it })
 
         val bindHint = "Other devices on the network can use this port"
             .takeUnless { bindAddress.isBlank() || isLoopback(bindAddress) }
@@ -622,13 +634,13 @@ private fun AddressField(
     error: String?,
     hint: String? = null,
 ) {
-    SettingsPageField(
+    AkaTextField(
+        label = label,
         value = value,
         onValueChange = onValueChange,
-        label = label,
         error = error,
         hint = hint,
-        code = true,
+        mono = true,
         keyboardType = KeyboardType.Uri,
     )
 }
@@ -641,77 +653,13 @@ private fun PortField(
     error: String?,
     hint: String? = null,
 ) {
-    SettingsPageField(
+    AkaTextField(
+        label = label,
         value = value,
         onValueChange = onValueChange,
-        label = label,
         error = error,
         hint = hint,
-        code = true,
+        mono = true,
         keyboardType = KeyboardType.Number,
     )
-}
-
-@Composable
-private fun HostPicker(
-    hosts: List<HostProfile>,
-    selectedId: String?,
-    onSelect: (String) -> Unit,
-    error: String?,
-) {
-    var isOpen by remember { mutableStateOf(false) }
-    val selected = hosts.firstOrNull { it.id == selectedId }
-    Column(verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
-        Box {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .akaTile(MaterialTheme.shapes.small, control = true)
-                    .clickable(role = Role.DropdownList) { isOpen = true }
-                    .heightIn(min = AkaSpacing.touch)
-                    .padding(horizontal = AkaSpacing.lg, vertical = AkaSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Host", style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        selected?.displayTitle ?: "Choose a host",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-                Icon(Icons.Sharp.ArrowDropDown, contentDescription = null)
-            }
-            DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
-                hosts.forEach { host ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(host.displayTitle)
-                                if (host.name.isNotBlank()) {
-                                    Text(
-                                        host.endpointLabel,
-                                        style = CodeStyle,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        },
-                        onClick = {
-                            isOpen = false
-                            onSelect(host.id)
-                        },
-                    )
-                }
-            }
-        }
-        if (error != null) {
-            Text(
-                error,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(horizontal = AkaSpacing.lg),
-            )
-        }
-    }
 }

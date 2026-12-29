@@ -1,8 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -52,9 +49,11 @@ import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshConfigImport
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshConfigWarning
-import com.ivarna.akassh.ui.components.LabeledField
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaFormDialog
+import com.ivarna.akassh.ui.components.aka.AkaTextField
+import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.CodeStyle
@@ -113,10 +112,12 @@ private fun ConfigSource(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) load { readConfig(context, uri) }
+        if (uri != null) {
+            load { SafFileHelper.readBoundedUtf8Text(context, uri, SafFileHelper.MAX_SSH_CONFIG_BYTES) }
+        }
     }
 
-    FormDialog(title = "Import SSH config", onClose = onDismiss) { padding ->
+    AkaFormDialog(title = "Import SSH config", onClose = onDismiss) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -144,7 +145,7 @@ private fun ConfigSource(
                 enabled = !isBusy,
                 kind = AkaButtonKind.SECONDARY,
             )
-            LabeledField(
+            AkaTextField(
                 label = "Config text",
                 value = pasted,
                 onValueChange = onPastedChange,
@@ -190,7 +191,7 @@ private fun ConfigPreview(
     val tunnelsToImport = selectImportedTunnels(chosen, importTunnels)
     val availableTunnelCount = chosen.sumOf { it.tunnels.size }
 
-    FormDialog(
+    AkaFormDialog(
         title = "Choose hosts",
         onClose = onBack,
         closeIcon = Icons.AutoMirrored.Sharp.ArrowBack,
@@ -221,7 +222,7 @@ private fun ConfigPreview(
         ) {
             if (entries.any { it.host.username.isBlank() }) {
                 item(key = "username") {
-                    LabeledField(
+                    AkaTextField(
                         label = "Username for hosts without one",
                         value = defaultUsername,
                         onValueChange = { defaultUsername = it },
@@ -469,34 +470,10 @@ internal fun importButtonLabel(hostCount: Int, tunnelCount: Int): String =
         "Import ${countLabel(hostCount, "host")}"
     }
 
+/** Launches the SAF picker via [SafFileHelper.launchSafPicker], catching `ActivityNotFoundException`. */
 internal fun launchConfigFilePicker(launch: () -> Unit, onNoFilePicker: (String) -> Unit) {
-    try {
-        launch()
-    } catch (_: ActivityNotFoundException) {
-        onNoFilePicker("This device has no file picker")
-    }
-}
-
-/** Far beyond any real config, but keeps a wrongly chosen video out of memory. */
-private const val MAX_CONFIG_BYTES = 1024 * 1024
-
-/** The text of the file; null if it can't be opened, is too large or isn't text. */
-private fun readConfig(context: Context, uri: Uri): String? {
-    val buffer = ByteArray(MAX_CONFIG_BYTES + 1)
-    var size = 0
-    try {
-        val stream = context.contentResolver.openInputStream(uri) ?: return null
-        stream.use {
-            while (size < buffer.size) {
-                val count = it.read(buffer, size, buffer.size - size)
-                if (count < 0) break
-                size += count
-            }
-        }
-    } catch (_: Exception) {
-        // Besides I/O errors, whatever the app that provides the file throws.
-        return null
-    }
-    if (size > MAX_CONFIG_BYTES) return null
-    return buffer.decodeToString(0, size).takeIf { '\u0000' !in it }
+    SafFileHelper.launchSafPicker(
+        launch = launch,
+        onActivityNotFound = { onNoFilePicker("This device has no file picker") },
+    )
 }

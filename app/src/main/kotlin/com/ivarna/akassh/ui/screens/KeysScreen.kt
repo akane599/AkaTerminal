@@ -1,9 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,8 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.ivarna.akassh.R
@@ -49,7 +45,12 @@ import com.ivarna.akassh.core.vault.SshKeyManager
 import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaSegments
+import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.MarkState
+import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.StatusMark
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile
@@ -61,9 +62,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-/** Far more than any private key needs, and little enough to show in a text field. */
-private const val MAX_KEY_FILE_BYTES = 64 * 1024
 
 private enum class NewKeyDialog { GENERATE, IMPORT }
 
@@ -144,7 +142,7 @@ fun KeysScreen(
         null -> Unit
     }
     keys.firstOrNull { it.id == deletingId }?.let { key ->
-        SettingsPageConfirmDialog(
+        AkaConfirmDialog(
             title = "Delete ${key.name}?",
             text = "The private key is gone for good, and hosts that use it need another one. " +
                 "Servers keep accepting its public key until you remove it there.",
@@ -242,20 +240,21 @@ private fun GenerateKeyDialog(onUpsertKey: suspend (SshKeyRecord) -> Unit, onDis
         }
     }
 
-    SettingsPageDialog(
+    AkaDialog(
         title = "Generate key",
         onDismiss = { if (!isBusy) onDismiss() },
         confirmButton = { AkaButton("Generate", onClick = generate, enabled = !isBusy && name.isNotBlank()) },
         dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
+        dismissOnClickOutside = false,
     ) {
-        SettingsPageField(
+        AkaTextField(
+            label = "Name",
             value = name,
             onValueChange = { name = it },
-            label = "Name",
             error = if (name.isBlank()) "Give the key a name" else null,
             enabled = !isBusy,
         )
-        SettingsPageSegments(
+        AkaSegments(
             options = KeyAlgorithm.entries,
             selected = algorithm,
             onSelect = { chosen ->
@@ -266,13 +265,14 @@ private fun GenerateKeyDialog(onUpsertKey: suspend (SshKeyRecord) -> Unit, onDis
             label = { it.choiceLabel },
             enabled = !isBusy,
         )
-        SettingsPageField(
+        AkaTextField(
+            label = "Passphrase (optional)",
             value = passphrase,
             onValueChange = { passphrase = it },
-            label = "Passphrase (optional)",
             hint = "Kept in the vault, so connecting doesn't ask for it",
             enabled = !isBusy,
             secret = true,
+            imeAction = ImeAction.Done,
         )
         if (isBusy) {
             BusyLine(if (algorithm == KeyAlgorithm.RSA) "Generating. RSA can take a while." else "Generating")
@@ -309,7 +309,10 @@ private fun ImportKeyDialog(onUpsertKey: suspend (SshKeyRecord) -> Unit, onDismi
         if (uri == null) return@rememberLauncherForActivityResult
         isBusy = true
         scope.launch {
-            val (text, fileName) = withContext(Dispatchers.IO) { readKeyFile(context, uri) to fileName(context, uri) }
+            val (text, fileName) = withContext(Dispatchers.IO) {
+                SafFileHelper.readBoundedUtf8Text(context, uri, SafFileHelper.MAX_PRIVATE_KEY_BYTES) to
+                    SafFileHelper.queryDisplayName(context, uri)
+            }
             isBusy = false
             passphraseError = null
             if (text == null) {
@@ -352,59 +355,64 @@ private fun ImportKeyDialog(onUpsertKey: suspend (SshKeyRecord) -> Unit, onDismi
         }
     }
 
-    SettingsPageDialog(
+    AkaDialog(
         title = "Import private key",
         onDismiss = { if (!isBusy) onDismiss() },
         confirmButton = {
             AkaButton("Import", onClick = import, enabled = !isBusy && name.isNotBlank() && keyText.isNotBlank())
         },
         dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
+        dismissOnClickOutside = false,
     ) {
         AkaButton(
             "Choose file",
             icon = Icons.Sharp.FileUpload,
             onClick = {
-                try {
-                    picker.launch(arrayOf("*/*"))
-                } catch (_: ActivityNotFoundException) {
-                    failure = "No app can open files on this device. Paste the key instead."
-                }
+                SafFileHelper.launchSafPicker(
+                    launch = { picker.launch(arrayOf("*/*")) },
+                    onActivityNotFound = {
+                        failure = "No app can open files on this device. Paste the key instead."
+                    },
+                )
             },
             enabled = !isBusy,
             kind = AkaButtonKind.SECONDARY,
             modifier = Modifier.fillMaxWidth(),
         )
-        SettingsPageField(
+        AkaTextField(
+            label = "Or paste the key",
             value = keyText,
             onValueChange = {
                 keyText = it
                 keyError = null
             },
-            label = "Or paste the key",
             error = keyError,
             hint = "OpenSSH, PEM or PuTTY, starting with its BEGIN line",
             enabled = !isBusy,
-            code = true,
-            lines = 4,
+            mono = true,
+            minLines = 4,
+            maxLines = 4,
             keyboardType = KeyboardType.Ascii,
+            imeAction = ImeAction.Default,
         )
-        SettingsPageField(
+        AkaTextField(
+            label = "Name",
             value = name,
             onValueChange = { name = it },
-            label = "Name",
             enabled = !isBusy,
         )
-        SettingsPageField(
+        AkaTextField(
+            label = "Passphrase, if it has one",
             value = passphrase,
             onValueChange = {
                 passphrase = it
                 passphraseError = null
             },
-            label = "Passphrase, if it has one",
-            modifier = Modifier.focusRequester(passphraseFocus),
+            focusRequester = passphraseFocus,
             error = passphraseError,
             enabled = !isBusy,
             secret = true,
+            imeAction = ImeAction.Done,
         )
         if (isBusy) BusyLine("Reading the key")
         failure?.let { FailureLine(it) }
@@ -431,29 +439,4 @@ private fun FailureLine(text: String) {
         StatusMark(MarkState.FAILED)
         Text(text, style = MaterialTheme.typography.bodyMedium, color = AkaTheme.inks.failed)
     }
-}
-
-/** Null when the file can't be read, is too big for a key, or isn't text. */
-private fun readKeyFile(context: Context, uri: Uri): String? = try {
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val buffer = ByteArray(MAX_KEY_FILE_BYTES + 1)
-        var size = 0
-        while (size < buffer.size) {
-            val read = input.read(buffer, size, buffer.size - size)
-            if (read < 0) break
-            size += read
-        }
-        if (size > MAX_KEY_FILE_BYTES) null else buffer.decodeToString(0, size).takeUnless { '\u0000' in it }
-    }
-} catch (_: Exception) {
-    // Whatever the other app's provider throws.
-    null
-}
-
-private fun fileName(context: Context, uri: Uri): String? = try {
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-        if (it.moveToFirst()) it.getString(0) else null
-    }
-} catch (_: Exception) {
-    null
 }
