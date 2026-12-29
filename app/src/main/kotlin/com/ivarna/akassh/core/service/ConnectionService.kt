@@ -45,8 +45,15 @@ class ConnectionService : Service() {
         }
 
         override fun showForeground(sessions: Int, tunnels: Int, transfers: Int) {
-            state.markForeground()
-            startAsForeground(createNotification(sessions, tunnels, transfers))
+            val stillNeeded = state.prepareForeground(
+                isStillNeeded = { liveSessionCount() + liveTunnelCount() + liveTransferCount() > 0 },
+                releaseWakeLock = ::releaseWakeLock,
+            )
+            if (stillNeeded) {
+                startAsForeground(createNotification(sessions, tunnels, transfers))
+            } else {
+                stop()
+            }
         }
     }
 
@@ -236,20 +243,22 @@ internal object ConnectionServiceCommands {
             ConnectionService.ACTION_TOGGLE_WAKELOCK -> {
                 // The live counts: if the start was refused in the background, connections are open
                 // without the service, and the toggle is what starts it.
-                val sessions = actions.liveSessionCount()
-                val tunnels = actions.liveTunnelCount()
-                val transfers = actions.liveTransferCount()
-                if (sessions + tunnels + transfers > 0) actions.toggleWakeLock()
-                show(sessions, tunnels, transfers, actions)
+                if (actions.liveSessionCount() + actions.liveTunnelCount() + actions.liveTransferCount() > 0) {
+                    actions.toggleWakeLock()
+                }
+                // Re-read after toggling: the last connection may have closed concurrently.
+                showLive(actions)
             }
-            else -> show(
-                actions.liveSessionCount(),
-                actions.liveTunnelCount(),
-                actions.liveTransferCount(),
-                actions,
-            )
+            else -> showLive(actions)
         }
     }
+
+    private fun showLive(actions: Actions) = show(
+        actions.liveSessionCount(),
+        actions.liveTunnelCount(),
+        actions.liveTransferCount(),
+        actions,
+    )
 
     private fun show(sessions: Int, tunnels: Int, transfers: Int, actions: Actions) {
         if (sessions + tunnels + transfers > 0) {
@@ -318,10 +327,22 @@ internal class ConnectionServiceState {
         }
     }
 
-    fun markForeground() {
-        synchronized(lock) {
+    /**
+     * Marks the service as started under [lock] only if connections are still open.
+     * If connections dropped to 0 concurrently while `isStarted` was false, releases the wake
+     * lock and returns `false` so the caller stops instead of leaking the service and wake lock.
+     */
+    fun prepareForeground(
+        isStillNeeded: () -> Boolean,
+        releaseWakeLock: () -> Unit,
+    ): Boolean = synchronized(lock) {
+        if (!isStillNeeded()) {
+            releaseWakeLock()
+            false
+        } else {
             isStarted = true
             pendingForegroundStart = false
+            true
         }
     }
 

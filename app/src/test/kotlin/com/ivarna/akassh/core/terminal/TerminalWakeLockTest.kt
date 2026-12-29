@@ -2,6 +2,8 @@ package com.ivarna.akassh.core.terminal
 
 import android.content.Context
 import android.content.ContextWrapper
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -91,5 +93,42 @@ class TerminalWakeLockTest {
         install(FakeLock(failAcquire = true))
         TerminalWakeLock.acquire(ctx)
         assertFalse(TerminalWakeLock.held.value)
+    }
+
+    @Test
+    fun toggle_isSynchronizedWithAcquire_soItObservesUpdatedHeldState() {
+        val enteredAcquire = CountDownLatch(1)
+        val allowFinishAcquire = CountDownLatch(1)
+        val blockingLock = object : TerminalWakeLock.Lock {
+            override var isHeld = false
+            override fun acquire() {
+                enteredAcquire.countDown()
+                assertTrue(allowFinishAcquire.await(5, TimeUnit.SECONDS))
+                isHeld = true
+            }
+            override fun release() {
+                isHeld = false
+            }
+        }
+        TerminalWakeLock.lockFactory = { blockingLock }
+
+        val acquireThread = Thread { TerminalWakeLock.acquire(ctx) }
+        acquireThread.start()
+        assertTrue(enteredAcquire.await(5, TimeUnit.SECONDS))
+
+        val toggleThread = Thread { TerminalWakeLock.toggle(ctx) }
+        toggleThread.start()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (toggleThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, toggleThread.state)
+
+        allowFinishAcquire.countDown()
+        acquireThread.join(5_000)
+        toggleThread.join(5_000)
+
+        assertFalse(TerminalWakeLock.held.value)
+        assertFalse(blockingLock.isHeld)
     }
 }

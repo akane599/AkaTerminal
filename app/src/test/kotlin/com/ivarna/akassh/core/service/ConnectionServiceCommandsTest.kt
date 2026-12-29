@@ -169,4 +169,69 @@ class ConnectionServiceCommandsTest {
         assertFalse(state.isStartedForTest)
         assertEquals(listOf("destroyRelease"), events)
     }
+
+    @Test
+    fun `toggle wakelock releases wakelock and stops if last connection closes during toggle`() {
+        var liveSessions = 1
+        val calls = mutableListOf<String>()
+        val actions = object : ConnectionServiceCommands.Actions {
+            override fun liveSessionCount(): Int = liveSessions
+            override fun liveTunnelCount(): Int = 0
+            override fun liveTransferCount(): Int = 0
+            override fun exitAll() { calls += "exitAll" }
+            override fun toggleWakeLock() {
+                calls += "toggle"
+                // Simulate the last session disconnecting concurrently while toggling.
+                liveSessions = 0
+            }
+            override fun releaseWakeLock() { calls += "release" }
+            override fun stop() { calls += "stop" }
+            override fun showForeground(sessions: Int, tunnels: Int, transfers: Int) {
+                calls += "show $sessions+$tunnels"
+            }
+        }
+
+        ConnectionServiceCommands.onStartCommand(ACTION_TOGGLE_WAKELOCK, 0, 0, 0, actions)
+
+        assertEquals(listOf("toggle", "release", "stop"), calls)
+    }
+
+    @Test
+    fun `prepareForeground releases wakelock and refuses foreground when connections closed while not started`() {
+        val state = ConnectionServiceState()
+        val events = mutableListOf<String>()
+
+        // sync(false) while isStarted == false sends no stop intent.
+        state.sync(
+            isNeeded = false,
+            releaseWakeLock = { events += "syncRelease" },
+            startService = { events += "startService" },
+            startForegroundService = { events += "startForegroundService" },
+            stopService = { events += "stopService" },
+        )
+        assertEquals(listOf("syncRelease"), events)
+        events.clear()
+
+        // Concurrent toggle enters prepareForeground after live counts dropped to 0.
+        val shouldShow = state.prepareForeground(
+            isStillNeeded = { false },
+            releaseWakeLock = { events += "prepareRelease" },
+        )
+        assertFalse(shouldShow)
+        assertFalse(state.isStartedForTest)
+        assertEquals(listOf("prepareRelease"), events)
+
+        // When connections ARE still live, prepareForeground sets isStarted so a later sync(false) stops it.
+        events.clear()
+        assertTrue(state.prepareForeground(isStillNeeded = { true }, releaseWakeLock = { events += "prepareRelease" }))
+        assertTrue(state.isStartedForTest)
+        state.sync(
+            isNeeded = false,
+            releaseWakeLock = { events += "syncRelease" },
+            startService = { events += "startService" },
+            startForegroundService = { events += "startForegroundService" },
+            stopService = { events += "stopService" },
+        )
+        assertEquals(listOf("syncRelease", "startService"), events)
+    }
 }
