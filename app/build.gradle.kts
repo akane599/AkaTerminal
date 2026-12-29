@@ -22,6 +22,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -93,6 +94,7 @@ android {
         unitTests {
             // android.util.Log etc. are stubs in JVM tests: return defaults instead of throwing
             isReturnDefaultValues = true
+            isIncludeAndroidResources = true
         }
     }
     buildFeatures {
@@ -117,12 +119,14 @@ android {
                 // Baseline profiles are off for F-Droid reproducible builds.
                 "**.prof",
                 "assets/dexopt/baseline.prof",
+                // Coroutines debug agent probes are never used in release builds.
+                "DebugProbesKt.bin",
             )
         }
     }
     lint {
-        checkReleaseBuilds = false
-        abortOnError = false
+        checkReleaseBuilds = true
+        abortOnError = true
     }
 }
 
@@ -130,6 +134,12 @@ android {
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+}
+
+configurations.configureEach {
+    // Baseline profiles are disabled in fix-baseline-profiles.gradle for F-Droid reproducible builds,
+    // so omit ProfileInstallerInitializer and exported ProfileInstallReceiver from the merged APK.
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
 }
 
 dependencies {
@@ -162,6 +172,11 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core.ktx)
+    testImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.core.ktx)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }

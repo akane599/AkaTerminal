@@ -40,6 +40,11 @@ internal class FakeKnownHosts(vararg entries: KnownHostEntry) : KnownHostsStore 
         entries += entry
     }
 
+    override suspend fun replaceForHost(entry: KnownHostEntry) {
+        entries.removeAll { it.hostKeyId == entry.hostKeyId }
+        entries += entry
+    }
+
     override suspend fun remove(hostKeyId: String, algorithm: String?) {
         entries.removeAll { it.hostKeyId == hostKeyId && (algorithm == null || it.algorithm == algorithm) }
     }

@@ -1,0 +1,850 @@
+package com.ivarna.akassh.core.sftp
+
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.FakeLease
+import com.ivarna.akassh.core.ssh.FakeLookup
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.utils.FakePrefsContext
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.ui.screens.SftpBrowser
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SftpTransferManagerTest {
+
+    @Test
+    fun `download completes, tracks active transfer count, reports progress, and emits completion event`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val payload = "hello sftp download".toByteArray()
+            val activeTransfers = AtomicInteger(0)
+            val activeDuringRead = AtomicInteger(-1)
+            val clock = AtomicLong(1_000L)
+            val channel = FakeSftpChannel(
+                files = mutableMapOf("report.txt" to payload),
+                onRead = { activeDuringRead.set(activeTransfers.get()) },
+            )
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { clock.addAndGet(200L) },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+            val observedStates = mutableListOf<SftpTransferState?>()
+            val stateCollector = launch(dispatcher) { manager.transferState.collect { observedStates += it } }
+            val output = ByteArrayOutputStream()
+            var targetDeleted = false
+
+            val started = manager.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/report.txt",
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                openOutput = { output },
+                deleteTarget = { targetDeleted = true },
+            )
+            assertTrue(started)
+            advanceUntilIdle()
+
+            assertArrayEquals(payload, output.toByteArray())
+            assertFalse(targetDeleted)
+            assertEquals(1, activeDuringRead.get())
+            assertEquals(0, activeTransfers.get())
+            assertNull(manager.transferState.value)
+            assertTrue(observedStates.any { it != null && !it.isUpload && it.name == "report.txt" })
+            assertEquals(
+                listOf(
+                    SftpTransferEvent.Completed(
+                        hostId = "web",
+                        isUpload = false,
+                        uploadDir = null,
+                        message = "Downloaded report.txt",
+                    ),
+                ),
+                events,
+            )
+            assertTrue(channel.closed.get())
+            collector.cancel()
+            stateCollector.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `upload completes with multiple deduplicated files and emits completion event`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            val channel = FakeSftpChannel()
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+
+            val started = manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                resolveSources = {
+                    listOf(
+                        SftpUploadSource(null, "note.txt", 3L),
+                        SftpUploadSource(null, "note.txt", 4L),
+                    )
+                },
+                openInput = { source ->
+                    if (source.name == "note.txt") ByteArrayInputStream("one".toByteArray())
+                    else ByteArrayInputStream("two!".toByteArray())
+                },
+            )
+            assertTrue(started)
+            advanceUntilIdle()
+
+            assertEquals("one", channel.files["note.txt"]?.decodeToString())
+            assertEquals("two!", channel.files["note (1).txt"]?.decodeToString())
+            assertEquals(0, activeTransfers.get())
+            assertNull(manager.transferState.value)
+            assertEquals(
+                listOf(
+                    SftpTransferEvent.Completed(
+                        hostId = "web",
+                        isUpload = true,
+                        uploadDir = "/remote",
+                        message = "Uploaded 2 files",
+                    ),
+                ),
+                events,
+            )
+            collector.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `active transfer survives UI detach, browser close, and reattach`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        val uiScope1 = CoroutineScope(dispatcher + SupervisorJob())
+        val uiScope2 = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            val sessionGate = CompletableDeferred<Unit>()
+            val payload = "survives navigation and rotation".toByteArray()
+            val channel = FakeSftpChannel(files = mutableMapOf("archive.tar" to payload))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+            val profile = host("web")
+            val openSession: suspend () -> SftpSession = {
+                sessionGate.await()
+                openFakeSession(dispatcher, runtimeScope, channel)
+            }
+            val browser1 = SftpBrowser(
+                context = FakePrefsContext(),
+                host = profile,
+                openSession = openSession,
+                scope = uiScope1,
+                initialPath = "/remote",
+                transferManager = manager,
+            )
+            val output = ByteArrayOutputStream()
+
+            manager.downloadToStream(
+                hostId = profile.id,
+                hostTitle = profile.displayTitle,
+                remotePath = "/remote/archive.tar",
+                openSession = openSession,
+                openOutput = { output },
+            )
+            advanceUntilIdle()
+
+            // Active transfer is in flight and counted.
+            assertEquals(1, activeTransfers.get())
+            assertEquals("archive.tar", browser1.transferState.value?.name)
+
+            // Simulate navigating away from SftpScreen or an unhandled config change recreating Activity.
+            browser1.close()
+            uiScope1.cancel()
+            advanceUntilIdle()
+
+            // Transfer MUST remain alive in process-scoped SftpTransferManager.
+            assertEquals(1, activeTransfers.get())
+            assertNotNull(manager.transferState.value)
+            assertEquals("archive.tar", manager.transferState.value?.name)
+
+            // Reattach a fresh SftpBrowser on a new UI scope and observe completion.
+            val browser2 = SftpBrowser(
+                context = FakePrefsContext(),
+                host = profile,
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                scope = uiScope2,
+                initialPath = "/remote",
+                transferManager = manager,
+            )
+            assertEquals("archive.tar", browser2.transferState.value?.name)
+
+            val reattachedEvents = mutableListOf<SftpTransferEvent>()
+            val collector = uiScope2.launch { manager.events.collect { reattachedEvents += it } }
+
+            sessionGate.complete(Unit)
+            advanceUntilIdle()
+
+            assertArrayEquals(payload, output.toByteArray())
+            assertNull(browser2.transferState.value)
+            assertEquals(0, activeTransfers.get())
+            assertEquals(1, reattachedEvents.size)
+            assertTrue(reattachedEvents.single() is SftpTransferEvent.Completed)
+            collector.cancel()
+        } finally {
+            uiScope1.cancel()
+            uiScope2.cancel()
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `cancelling active download closes session, deletes partial target, resets active count, and emits event`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val activeTransfers = AtomicInteger(0)
+                var deletedPartial = false
+                lateinit var manager: SftpTransferManager
+                val channel = FakeSftpChannel(
+                    files = mutableMapOf("movie.bin" to ByteArray(128 * 1024) { 0x42 }),
+                    customReadStream = {
+                        object : InputStream() {
+                            private var chunks = 0
+                            override fun read(): Int = -1
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                chunks++
+                                if (chunks == 1) {
+                                    b[off] = 1
+                                    return 1
+                                }
+                                manager.cancelTransfer()
+                                b[off] = 2
+                                return 1
+                            }
+                        }
+                    },
+                )
+                manager = SftpTransferManager(
+                    scope = runtimeScope,
+                    ioDispatcher = dispatcher,
+                    beginTransfer = { activeTransfers.incrementAndGet() },
+                    endTransfer = { activeTransfers.decrementAndGet() },
+                    elapsedRealtimeMs = { 0L },
+                )
+                val events = mutableListOf<SftpTransferEvent>()
+                val collector = launch(dispatcher) { manager.events.collect { events += it } }
+
+                manager.downloadToStream(
+                    hostId = "web",
+                    hostTitle = "web",
+                    remotePath = "/remote/movie.bin",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                    openOutput = { ByteArrayOutputStream() },
+                    isTargetEmpty = { false },
+                    deleteTarget = { deletedPartial = true },
+                )
+                advanceUntilIdle()
+
+                assertTrue("Partial downloaded file must be deleted on cancel", deletedPartial)
+                assertTrue("Transfer session channel must be closed on cancel", channel.closed.get())
+                assertNull(manager.transferState.value)
+                assertEquals(0, activeTransfers.get())
+                assertEquals(
+                    listOf(
+                        SftpTransferEvent.Cancelled(
+                            hostId = "web",
+                            isUpload = false,
+                            uploadDir = null,
+                            message = "Download cancelled",
+                        ),
+                    ),
+                    events,
+                )
+                collector.cancel()
+            } finally {
+                runtimeScope.cancel()
+            }
+        }
+
+    @Test
+    fun `cancelling active upload mid-stream closes session, resets active count, and emits event`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            lateinit var manager: SftpTransferManager
+            val channel = FakeSftpChannel()
+            manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+
+            manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                resolveSources = { listOf(SftpUploadSource(null, "huge.bin", 200_000L)) },
+                openInput = {
+                    object : InputStream() {
+                        private var reads = 0
+                        override fun read(): Int = -1
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            reads++
+                            if (reads == 1) {
+                                assertEquals(1, activeTransfers.get())
+                                b[off] = 7
+                                return 1
+                            }
+                            manager.cancelTransfer()
+                            b[off] = 8
+                            return 1
+                        }
+                    }
+                },
+            )
+            advanceUntilIdle()
+
+            assertTrue(channel.closed.get())
+            assertNull(manager.transferState.value)
+            assertEquals(0, activeTransfers.get())
+            assertEquals(
+                listOf(
+                    SftpTransferEvent.Cancelled(
+                        hostId = "web",
+                        isUpload = true,
+                        uploadDir = "/remote",
+                        message = "Upload cancelled. A new file may be incomplete on the server.",
+                    ),
+                ),
+                events,
+            )
+            collector.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `overwrite prompt does not hold activeSftpTransfers prior to confirmation`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            val activeDuringWrite = AtomicInteger(-1)
+            val channel = FakeSftpChannel(
+                files = mutableMapOf("config.yml" to "old".toByteArray()),
+                onWrite = { activeDuringWrite.set(activeTransfers.get()) },
+            )
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+
+            manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                resolveSources = { listOf(SftpUploadSource(null, "config.yml", 3L)) },
+                openInput = { ByteArrayInputStream("new".toByteArray()) },
+            )
+            advanceUntilIdle()
+
+            val prompt = manager.overwritePrompt.value
+            assertNotNull(prompt)
+            assertEquals(listOf("config.yml"), prompt!!.names)
+            assertFalse(prompt.canSkip)
+            assertEquals(0, activeTransfers.get())
+
+            // Skip must be rejected when canSkip is false.
+            assertFalse(manager.respondToOverwrite(replace = false))
+            assertNotNull(manager.overwritePrompt.value)
+
+            assertTrue(manager.respondToOverwrite(replace = true))
+            advanceUntilIdle()
+
+            assertNull(manager.overwritePrompt.value)
+            assertNull(manager.transferState.value)
+            assertEquals(1, activeDuringWrite.get())
+            assertEquals(0, activeTransfers.get())
+            assertEquals("new", channel.files["config.yml"]?.decodeToString())
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `cancelPendingOverwrite cancels waiting prompt on vault lock or cover without affecting active IO`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val begins = AtomicInteger(0)
+            val ends = AtomicInteger(0)
+            val channel = FakeSftpChannel(files = mutableMapOf("secret.env" to "old".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { begins.incrementAndGet() },
+                endTransfer = { ends.incrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+
+            // 1. Upload paused at overwrite prompt: vault lock/cover must cancel it without touching active count.
+            manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                resolveSources = { listOf(SftpUploadSource(null, "secret.env", 3L)) },
+                openInput = { ByteArrayInputStream("new".toByteArray()) },
+            )
+            advanceUntilIdle()
+
+            assertNotNull(manager.overwritePrompt.value)
+            assertEquals(0, begins.get())
+
+            assertTrue(manager.cancelPendingOverwrite())
+            advanceUntilIdle()
+
+            assertNull(manager.overwritePrompt.value)
+            assertNull(manager.transferState.value)
+            assertEquals(0, begins.get())
+            assertEquals(0, ends.get())
+            assertEquals("old", channel.files["secret.env"]?.decodeToString())
+
+            // 2. Active download running with no overwrite prompt: vault cover must NOT cancel it.
+            val sessionGate = CompletableDeferred<Unit>()
+            val downloadChannel = FakeSftpChannel(files = mutableMapOf("backup.bin" to "ok".toByteArray()))
+            val out = ByteArrayOutputStream()
+            manager.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/backup.bin",
+                openSession = {
+                    sessionGate.await()
+                    openFakeSession(dispatcher, runtimeScope, downloadChannel)
+                },
+                openOutput = { out },
+            )
+            advanceUntilIdle()
+
+            assertEquals(1, begins.get())
+            assertEquals(0, ends.get())
+            assertFalse("Active I/O transfer must survive vault cover", manager.cancelPendingOverwrite())
+            assertNotNull(manager.transferState.value)
+
+            sessionGate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals("ok", out.toByteArray().decodeToString())
+            assertEquals(1, begins.get())
+            assertEquals(1, ends.get())
+            assertNull(manager.transferState.value)
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `overwrite prompt is rejected immediately if vault locked before directory list completed`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val begins = AtomicInteger(0)
+            val ends = AtomicInteger(0)
+            val overwriteAllowed = AtomicBoolean(true)
+            val listGate = CompletableDeferred<Unit>()
+            val channel = FakeSftpChannel(files = mutableMapOf("clash.txt" to "old".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { begins.incrementAndGet() },
+                endTransfer = { ends.incrementAndGet() },
+                isOverwriteAllowed = { overwriteAllowed.get() },
+                elapsedRealtimeMs = { 0L },
+            )
+
+            manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = {
+                    listGate.await()
+                    openFakeSession(dispatcher, runtimeScope, channel)
+                },
+                resolveSources = { listOf(SftpUploadSource(null, "clash.txt", 3L)) },
+                openInput = { ByteArrayInputStream("new".toByteArray()) },
+            )
+            advanceUntilIdle()
+
+            // Vault locks while session is opening / listing.
+            overwriteAllowed.set(false)
+            listGate.complete(Unit)
+            advanceUntilIdle()
+
+            assertNull(manager.overwritePrompt.value)
+            assertNull(manager.transferState.value)
+            assertEquals(0, begins.get())
+            assertEquals(0, ends.get())
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `cancelAll aborts active transfer for AppExit and resets active count`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            val gate = CompletableDeferred<Unit>()
+            val channel = FakeSftpChannel(files = mutableMapOf("dump.sql" to "select 1".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+
+            manager.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/dump.sql",
+                openSession = {
+                    gate.await()
+                    openFakeSession(dispatcher, runtimeScope, channel)
+                },
+                openOutput = { ByteArrayOutputStream() },
+            )
+            advanceUntilIdle()
+            assertEquals(1, activeTransfers.get())
+
+            manager.cancelAll()
+            advanceUntilIdle()
+
+            assertNull(manager.transferState.value)
+            assertEquals(0, activeTransfers.get())
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `error during download or upload cleans up state, resets active count, preserves untouched target, and allows next transfer`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val activeTransfers = AtomicInteger(0)
+                val manager = SftpTransferManager(
+                    scope = runtimeScope,
+                    ioDispatcher = dispatcher,
+                    beginTransfer = { activeTransfers.incrementAndGet() },
+                    endTransfer = { activeTransfers.decrementAndGet() },
+                    elapsedRealtimeMs = { 0L },
+                )
+                val events = mutableListOf<SftpTransferEvent>()
+                val collector = launch(dispatcher) { manager.events.collect { events += it } }
+
+                // 1. Download fails before opening output stream on a non-empty pre-existing target -> must NOT delete target.
+                var deletedUntouched = false
+                manager.downloadToStream(
+                    hostId = "web",
+                    hostTitle = "web",
+                    remotePath = "/remote/missing.txt",
+                    openSession = { throw IOException("Connection refused") },
+                    openOutput = { ByteArrayOutputStream() },
+                    isTargetEmpty = { false },
+                    deleteTarget = { deletedUntouched = true },
+                )
+                advanceUntilIdle()
+
+                assertFalse("Pre-existing non-empty file must not be deleted if never written", deletedUntouched)
+                assertNull(manager.transferState.value)
+                assertEquals(0, activeTransfers.get())
+                assertEquals(
+                    SftpTransferEvent.Failed("web", isUpload = false, uploadDir = null, message = "Connection refused"),
+                    events.last(),
+                )
+
+                // 2. Upload fails when source InputStream cannot be opened -> cleans up and emits Failed.
+                val channel = FakeSftpChannel()
+                manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                    resolveSources = { listOf(SftpUploadSource(null, "broken.bin", 10L)) },
+                    openInput = { null },
+                )
+                advanceUntilIdle()
+
+                assertNull(manager.transferState.value)
+                assertEquals(0, activeTransfers.get())
+                assertTrue(events.last() is SftpTransferEvent.Failed)
+                assertEquals("Couldn't read broken.bin", events.last().message)
+
+                // 3. Manager remains healthy for subsequent transfers.
+                val nextChannel = FakeSftpChannel()
+                val nextStarted = manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, nextChannel) },
+                    resolveSources = { listOf(SftpUploadSource(null, "ok.txt", 2L)) },
+                    openInput = { ByteArrayInputStream("ok".toByteArray()) },
+                )
+                assertTrue(nextStarted)
+                advanceUntilIdle()
+
+                assertEquals("ok", nextChannel.files["ok.txt"]?.decodeToString())
+                assertEquals(0, activeTransfers.get())
+                assertNull(manager.transferState.value)
+                collector.cancel()
+            } finally {
+                runtimeScope.cancel()
+            }
+        }
+
+    @Test
+    fun `starting a second transfer while one is active is rejected without disrupting active transfer`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            val gate = CompletableDeferred<Unit>()
+            val channel = FakeSftpChannel(files = mutableMapOf("first.bin" to "1234".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                elapsedRealtimeMs = { 0L },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+            val out = ByteArrayOutputStream()
+
+            assertTrue(
+                manager.downloadToStream(
+                    hostId = "web",
+                    hostTitle = "web",
+                    remotePath = "/remote/first.bin",
+                    openSession = {
+                        gate.await()
+                        openFakeSession(dispatcher, runtimeScope, channel)
+                    },
+                    openOutput = { out },
+                ),
+            )
+            advanceUntilIdle()
+
+            val secondStarted = manager.uploadSources(
+                hostId = "db",
+                hostTitle = "db",
+                dir = "/tmp",
+                openSession = { error("Should not open session for rejected transfer") },
+                resolveSources = { listOf(SftpUploadSource(null, "second.bin", 1L)) },
+                openInput = { ByteArrayInputStream(byteArrayOf(1)) },
+            )
+            assertFalse(secondStarted)
+            advanceUntilIdle()
+
+            assertEquals("first.bin", manager.transferState.value?.name)
+            assertEquals(1, activeTransfers.get())
+            assertEquals(
+                listOf(SftpTransferEvent.Rejected("db", "Wait for the current transfer to finish")),
+                events,
+            )
+
+            gate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals("1234", out.toByteArray().decodeToString())
+            assertEquals(0, activeTransfers.get())
+            assertNull(manager.transferState.value)
+            collector.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    private suspend fun openFakeSession(
+        dispatcher: CoroutineDispatcher,
+        cleanupScope: CoroutineScope,
+        channel: SftpChannelApi,
+    ): SftpSession {
+        val connector = object : SshConnector {
+            override suspend fun acquire(
+                profile: HostProfile,
+                lookup: HostLookup,
+                interaction: SshInteraction,
+                options: SshConnectOptions,
+            ): SshSessionLease = FakeLease(profile)
+
+            override suspend fun execCommand(
+                profile: HostProfile,
+                lookup: HostLookup,
+                interaction: SshInteraction,
+                command: String,
+                timeoutMs: Long,
+                options: SshConnectOptions,
+            ): SshExecResult = error("Not used by SFTP")
+        }
+        val repo = SftpRepository(connector, dispatcher, cleanupScope) { _, _ -> channel }
+        return repo.open(host("web"), FakeLookup(), FakeInteraction())
+    }
+
+    private class FakeSftpChannel(
+        val files: MutableMap<String, ByteArray> = mutableMapOf(),
+        private val onRead: (String) -> Unit = {},
+        private val onWrite: (String) -> Unit = {},
+        private val customReadStream: (() -> InputStream)? = null,
+    ) : SftpChannelApi {
+        val closed = AtomicBoolean(false)
+
+        private val dirAttrs = SftpAttributes(
+            isDirectory = true,
+            isSymlink = false,
+            sizeBytes = 0,
+            modifiedEpochSec = 1000,
+            permissionsString = "drwxr-xr-x",
+            mode = 0x1ed,
+            uid = 1000,
+            gid = 1000,
+        )
+
+        private fun fileAttrs(size: Long) = SftpAttributes(
+            isDirectory = false,
+            isSymlink = false,
+            sizeBytes = size,
+            modifiedEpochSec = 1000,
+            permissionsString = "-rw-r--r--",
+            mode = 0x1a4,
+            uid = 1000,
+            gid = 1000,
+        )
+
+        override fun pwd(): String = "/remote"
+
+        override fun list(path: String): List<SftpItem> =
+            listOf(SftpItem(".", dirAttrs), SftpItem("..", dirAttrs)) +
+                files.map { (name, bytes) -> SftpItem(name, fileAttrs(bytes.size.toLong())) }
+
+        override fun stat(path: String): SftpAttributes {
+            if (path == "/remote") return dirAttrs
+            val name = path.removePrefix("/remote/")
+            val content = files[name] ?: throw FileNotFoundException(path)
+            return fileAttrs(content.size.toLong())
+        }
+
+        override fun lstat(path: String): SftpAttributes = stat(path)
+
+        override fun realpath(path: String): String = path
+
+        override fun openRead(path: String): InputStream {
+            onRead(path)
+            customReadStream?.let { return it() }
+            val name = path.removePrefix("/remote/")
+            val content = files[name] ?: throw FileNotFoundException(path)
+            return ByteArrayInputStream(content)
+        }
+
+        override fun openWrite(path: String): OutputStream {
+            onWrite(path)
+            val name = path.removePrefix("/remote/")
+            return object : ByteArrayOutputStream() {
+                override fun close() {
+                    super.close()
+                    files[name] = toByteArray()
+                }
+            }
+        }
+
+        override fun mkdir(path: String) {
+            // Throw so SftpSession falls back to direct write in tests without staging directories.
+            throw IOException("Staging disabled in unit test")
+        }
+
+        override fun rename(oldPath: String, newPath: String) {
+            val oldName = oldPath.removePrefix("/remote/")
+            val newName = newPath.removePrefix("/remote/")
+            val content = files.remove(oldName) ?: throw FileNotFoundException(oldPath)
+            files[newName] = content
+        }
+
+        override fun chmod(path: String, mode: Int) = Unit
+        override fun chown(path: String, uid: Int, gid: Int) = Unit
+        override fun rm(path: String) {
+            files.remove(path.removePrefix("/remote/"))
+        }
+
+        override fun rmdir(path: String) = Unit
+        override fun close() {
+            closed.set(true)
+        }
+    }
+}

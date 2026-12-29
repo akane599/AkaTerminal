@@ -7,6 +7,7 @@ import com.ivarna.akassh.core.vault.canonicalHostKeyId
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.ServerSocketFactory
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
 import com.jcraft.jsch.UIKeyboardInteractive
@@ -26,7 +27,11 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** The user dismissed a password, passphrase or keyboard-interactive prompt. */
 class SshAuthCancelledException : JSchException("Authentication was cancelled")
@@ -41,7 +46,18 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         options: SshConnectOptions,
         via: SshSessionLease?,
     ): SshLink {
-        val sockets = TrackingSocketFactory(options.connectTimeoutMs)
+        val expectedClientPort = AtomicInteger(0)
+        val sockets = TrackingSocketFactory(
+            connectTimeoutMs = options.connectTimeoutMs,
+            onBeforeConnect = if (via != null) {
+                { socket, address ->
+                    socket.bind(InetSocketAddress(address, 0))
+                    expectedClientPort.set(socket.localPort)
+                }
+            } else {
+                null
+            },
+        )
         var opened: Session? = null
         try {
             return withContext(Dispatchers.IO) {
@@ -49,7 +65,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
                 val jsch = JSch()
                 try {
                     if (profile.authMethod == AuthMethod.KEY) addKey(jsch, profile, lookup, interaction)
-                    withRoute(profile, options, via) { host, port ->
+                    withRoute(profile, options, via, expectedClientPort) { host, port ->
                         val session = jsch.getSession(profile.username, host, port)
                         opened = session
                         val prompts = AuthPrompts(profile, interaction)
@@ -83,18 +99,35 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         profile: HostProfile,
         options: SshConnectOptions,
         via: SshSessionLease?,
+        expectedClientPort: AtomicInteger,
         connect: suspend (host: String, port: Int) -> SshLink,
     ): SshLink {
         if (via == null) return connect(connectName(profile), profile.port)
-        val tunnelPort = via.session.setPortForwardingL(
-            LOOPBACK, 0, connectName(profile), profile.port, null, options.connectTimeoutMs,
+        val tunnelPort = AtomicInteger(0)
+        val listenerClosed = AtomicBoolean(false)
+        val stopListening = {
+            if (listenerClosed.compareAndSet(false, true)) {
+                val port = tunnelPort.get()
+                if (port > 0) runCatching { via.session.delPortForwardingL(LOOPBACK, port) }
+            }
+        }
+        val serverSockets = ServerSocketFactory { port, _, bindAddr ->
+            OneShotServerSocket(
+                port = port,
+                bindAddr = bindAddr ?: InetAddress.getByName(LOOPBACK),
+                expectedClientPort = expectedClientPort::get,
+                onAccepted = stopListening,
+            )
+        }
+        val boundPort = via.session.setPortForwardingL(
+            LOOPBACK, 0, connectName(profile), profile.port, serverSockets, options.connectTimeoutMs,
         )
+        tunnelPort.set(boundPort)
         try {
-            return connect(LOOPBACK, tunnelPort)
+            return connect(LOOPBACK, boundPort)
         } finally {
-            // Stops listening, as any app could connect to the port. The open connection stays.
-            // Throws if the jump session is gone, and the port with it.
-            runCatching { via.session.delPortForwardingL(LOOPBACK, tunnelPort) }
+            // Fallback teardown if dialing failed before the single expected client connected.
+            stopListening()
         }
     }
 
@@ -241,7 +274,13 @@ private class JschLink(
  * Opens the connection's TCP socket, with the kernel's keepalive on: it is all that watches the
  * connection while SSH keepalives are off in the background. Also watches what arrives on it.
  */
-internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : SocketFactory {
+internal class TrackingSocketFactory(
+    private val connectTimeoutMs: Int,
+    private val onBeforeConnect: ((Socket, InetAddress) -> Unit)? = null,
+    private val resolveAddresses: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    private val openSocket: () -> Socket = ::Socket,
+    private val nanoTime: () -> Long = System::nanoTime,
+) : SocketFactory {
 
     private var current: Socket? = null
     private var isAborted = false
@@ -262,13 +301,33 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
         private set
 
     override fun createSocket(host: String, port: Int): Socket {
+        val addresses = resolveAddresses(host)
+        if (addresses.isEmpty()) throw IOException("$host has no address")
+        val hasDeadline = connectTimeoutMs > 0
+        val deadlineNanos = if (hasDeadline) nanoTime() + connectTimeoutMs * 1_000_000L else 0L
         var failure: IOException? = null
-        for (address in InetAddress.getAllByName(host)) {
-            val socket = track(Socket())
+        for (index in addresses.indices) {
+            val attemptTimeoutMs = if (hasDeadline) {
+                val remainingMs = (deadlineNanos - nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    val timeout = SocketTimeoutException("Connection to $host:$port timed out")
+                    failure?.let(timeout::addSuppressed)
+                    throw timeout
+                }
+                val remainingAddresses = addresses.size - index
+                ((remainingMs + remainingAddresses - 1) / remainingAddresses)
+                    .coerceIn(1L, remainingMs)
+                    .toInt()
+            } else {
+                0
+            }
+            val address = addresses[index]
+            val socket = track(openSocket())
             try {
                 socket.keepAlive = true
                 socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(address, port), connectTimeoutMs)
+                onBeforeConnect?.invoke(socket, address)
+                socket.connect(InetSocketAddress(address, port), attemptTimeoutMs)
                 remoteAddress = socket.inetAddress.hostAddress
                 return socket
             } catch (e: IOException) {
@@ -315,8 +374,40 @@ internal class TrackingSocketFactory(private val connectTimeoutMs: Int) : Socket
     }
 }
 
+/**
+ * Accepts only the single loopback socket opened by our own [TrackingSocketFactory], then closes
+ * the listening socket and triggers [onAccepted] immediately so no other local app can use the
+ * ephemeral ProxyJump forward while SSH KEX or interactive prompts wait.
+ */
+internal class OneShotServerSocket(
+    port: Int,
+    bindAddr: InetAddress,
+    private val expectedClientPort: () -> Int,
+    private val onAccepted: () -> Unit,
+) : ServerSocket(port, 1, bindAddr) {
+
+    private val accepted = AtomicBoolean(false)
+
+    override fun accept(): Socket {
+        while (true) {
+            if (accepted.get()) {
+                runCatching { close() }
+                throw IOException("One-shot jump forward already used")
+            }
+            val client = super.accept()
+            val expected = expectedClientPort()
+            if (expected != 0 && client.port == expected && accepted.compareAndSet(false, true)) {
+                runCatching { close() }
+                onAccepted()
+                return client
+            }
+            runCatching { client.close() }
+        }
+    }
+}
+
 /** Passes JSch's login prompts on to the user. Called on the connecting thread, which waits. */
-private class AuthPrompts(
+internal class AuthPrompts(
     private val profile: HostProfile,
     private val interaction: SshInteraction,
 ) : UserInfo, UIKeyboardInteractive {
@@ -344,9 +435,33 @@ private class AuthPrompts(
     ): Array<String>? {
         // A message without questions, which still has to be answered.
         if (prompt.isEmpty()) return emptyArray()
-        val fields = prompt.mapIndexed { index, text -> KeyboardInteractiveField(text, echo[index]) }
-        return ask { interaction.promptKeyboardInteractive(name.orEmpty(), instruction.orEmpty(), fields) }
-            ?.toTypedArray()
+        if (prompt.size > MAX_KBI_PROMPTS) {
+            isCancelled = true
+            return null
+        }
+        val fields = prompt.mapIndexed { index, text ->
+            KeyboardInteractiveField(
+                prompt = sanitizeServerPromptText(text, MAX_KBI_LABEL_CHARS),
+                echo = echo.getOrElse(index) { false },
+            )
+        }
+        val safeName = sanitizeServerPromptText(name, MAX_KBI_LABEL_CHARS)
+        val safeInstruction = sanitizeServerPromptText(instruction, MAX_KBI_INSTRUCTION_CHARS, allowNewlines = true)
+        return ask {
+            interaction.promptKeyboardInteractive(
+                hostLabel = profile.displayTitle,
+                username = profile.username,
+                name = safeName,
+                instruction = safeInstruction,
+                fields = fields,
+            )
+        }?.toTypedArray()
+    }
+
+    internal companion object {
+        const val MAX_KBI_PROMPTS = 16
+        const val MAX_KBI_LABEL_CHARS = 256
+        const val MAX_KBI_INSTRUCTION_CHARS = 2048
     }
 
     private fun <T : Any> ask(question: suspend () -> T?): T? {
@@ -363,4 +478,27 @@ private class AuthPrompts(
     override fun promptYesNo(message: String?): Boolean = false
 
     override fun showMessage(message: String?) = Unit
+}
+
+/** Bounds server-supplied prompt text and strips control and BiDi override/isolate characters. */
+internal fun sanitizeServerPromptText(raw: String?, maxChars: Int, allowNewlines: Boolean = false): String {
+    if (raw.isNullOrEmpty() || maxChars <= 0) return ""
+    val scanLimit = minOf(raw.length, maxChars * 4)
+    val out = StringBuilder(minOf(raw.length, maxChars))
+    for (index in 0 until scanLimit) {
+        if (out.length >= maxChars) break
+        val ch = raw[index]
+        if (isDisallowedPromptChar(ch, allowNewlines)) continue
+        out.append(ch)
+    }
+    return out.toString()
+}
+
+private fun isDisallowedPromptChar(ch: Char, allowNewlines: Boolean): Boolean {
+    val code = ch.code
+    if (ch == '\n') return !allowNewlines
+    if (ch == '\t') return false
+    if (code < 0x20 || code in 0x7F..0x9F) return true
+    return code == 0x061C || code == 0x200E || code == 0x200F ||
+        code in 0x202A..0x202E || code in 0x2066..0x2069
 }

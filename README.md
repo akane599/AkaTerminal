@@ -1,156 +1,64 @@
-# AkaTerminal
+# AkaSSH
 
-Ubuntu 26.04 in your pocket. AkaTerminal opens straight into a terminal with a full Ubuntu
-userland behind it, with no root needed. On a rooted phone you can switch to a faster chroot
-runtime, and an XFCE desktop is one switch away when a keyboard isn't enough.
+A standalone, pure-JVM Android client for **SSH**, **Mosh**, **SFTP**, and **TCP port forwarding**, built with Jetpack Compose and a Termux-derived terminal emulator.
 
-By [akane599](https://github.com/akane599) · GPLv3 · Android 8.0+ (arm64-v8a)
+By [akane599](https://github.com/akane599) · GPL-3.0-only · Android 8.0+ (`minSdk 26`, `targetSdk 36`) · `com.ivarna.akassh`
 
 ---
 
-## What it does
+## Features
 
-- **Terminal first.** Opening the app shows its terminal. You get tabs, extra keys (Esc, Ctrl,
-  Alt, arrows and more) and tappable links. The ongoing notification keeps sessions alive and
-  has two actions: **Hold wakelock** keeps the phone awake with the screen off, and **Exit**
-  closes the terminals and the desktop.
-- **Two runtimes.** PRoot works on any phone. Chroot (root via Magisk, KernelSU or APatch) runs
-  a full system and is noticeably faster. You can switch between them in Settings.
-- **Optional desktop.** XFCE over the bundled X11 display and PulseAudio audio. Install it
-  during setup or add it later from the Ubuntu page. GPU acceleration uses Turnip + Zink on
-  Adreno, PanVK + Zink on MediaTek phones with a recent Mali GPU (Valhall v10 or newer) and
-  VirGL elsewhere.
-- **Your files, both ways:**
-  - Ubuntu's home and its whole filesystem show up as roots in the Android Files app and any
-    file picker.
-  - Inside Ubuntu, Termux-style links point at your phone's storage:
+- **SSH & roaming Mosh terminal.** Up to 12 concurrent terminal tabs (4,000-row scrollback each) with a two-row extra-keys bar, configurable key repeat, active-tab OSC 52 clipboard copy, bracketed paste, tappable `http://`/`https://` links, and built-in JetBrainsMono Nerd Font (or any user-imported monospace `.ttf`/`.otf` font).
+- **Pure-Kotlin Mosh SSP v2.** Bootstraps `mosh-server` over SSH and runs AES-128-OCB3 UDP transport in pure Kotlin/JVM with seamless Wi-Fi/cellular roaming and configurable background power modes (`BACKGROUND_ECO`, `BACKGROUND_NAT_60S`, `BACKGROUND_ALWAYS`).
+- **Multi-hop ProxyJump & OpenSSH config import.** Connect through jump hosts, import `~/.ssh/config` via Android's document picker or clipboard, or quick-connect using `[ssh://][user@]host[:port]`.
+- **SFTP file manager.** Browse remote directories, preview text files (up to 512 KB), upload/download via Android's Storage Access Framework (no broad storage permission required), perform staged atomic overwrites, and run symlink-safe recursive deletes.
+- **TCP port forwarding.** Local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`, RFC 1928 `CONNECT`) forwards, each running on an isolated SSH session with optional auto-start on connect.
+- **Encrypted local vault & TOFU host keys.**
+  - Saved hosts, Ed25519 / RSA-4096 / ECDSA-256 private keys, passphrases, passwords, startup commands, tunnel rules, and `known_hosts` are stored in `filesDir/vault/vault.enc`, encrypted with **AES-256-GCM** using a non-exportable `AndroidKeyStore` master key.
+  - Strict Trust-On-First-Use (`StrictHostKeyChecking=yes`) host-key verification bound to canonical `host:port` targets.
+  - Optional biometric / device-credential app lock with a 30-second background grace period and `FLAG_SECURE` screenshot/recents protection.
+  - Local-only operation with zero telemetry, zero cloud sync, and strict Android backup / device-to-device transfer exclusion (`allowBackup="false"`, allowlist limited to terminal UI preferences).
+- **Background session control.** Non-exported `specialUse` foreground service displays live session, tunnel, and transfer counts with **Hold wakelock** and **Exit** notification actions.
 
-  | Link | Target |
-  |------|--------|
-  | `~/storage/shared` | `/storage/emulated/0` |
-  | `~/storage/downloads` | `Download` |
-  | `~/storage/documents` | `Documents` |
-  | `~/storage/dcim` | `DCIM` |
-  | `~/storage/pictures` | `Pictures` |
-  | `~/storage/music` | `Music` |
-  | `~/storage/movies` | `Movies` |
+## Architecture
 
-- **Self-contained.** The host shell, PRoot, X11 and PulseAudio ship inside the APK. You don't
-  need a separate Termux or Termux:X11 install.
-- **Safe with your data.** File operations never follow symlinks, so removing or measuring
-  Ubuntu can't reach your shared storage through `~/storage`. Upgrades keep your installed
-  system and home folder.
+AkaSSH is a two-module pure-JVM Gradle project with no NDK, no JNI/C++ code, no git submodules, and no SQLite/Room database:
 
-## How it differs from FluxLinux
+- **`:app` (`com.ivarna.akassh`)** — Kotlin + Jetpack Compose (Material 3 dark-only Akane-iro theme), `mwiede/jsch` + BouncyCastle (`bcprov-jdk18on`) for SSH/SFTP/Mosh cryptography, `kotlinx.serialization` for vault storage, and `AndroidKeyStore` + `androidx.biometric` for vault security.
+- **`:terminal-emulator` (`com.termux.terminal`)** — Vendored pure-Java `termux-app` v0.118.0 terminal emulator stripped of PTY/JNI code and adapted to AkaSSH's `TerminalTransport` interface, paired with `termux-app:terminal-view`.
 
-AkaTerminal started as a fork of [FluxLinux](https://github.com/abhay-byte/fluxlinux) v2.0.1
-and has since gone its own way.
+## Build & Test
 
-### What changed
-
-- **Ubuntu only.** FluxLinux offers 12 distros. AkaTerminal sets up Ubuntu 26.04 only. The other
-  distros' code is still there, and an existing install of one is left alone, but they aren't
-  in the main UI.
-- **Terminal instead of desktop.** FluxLinux is built around the desktop. AkaTerminal opens on
-  its terminal, installs a terminal-only Ubuntu by default and never starts the desktop on its
-  own.
-- **Chroot as a first-class runtime.** On a rooted phone you choose PRoot or chroot during setup
-  and can switch later in Settings. Both installs are kept.
-- **Own signing key and identity.** Releases are signed with this project's key. The package
-  name is still `com.ivarna.fluxlinux`, so AkaTerminal and FluxLinux's F-Droid/GitHub build
-  can't be installed side by side.
-
-### Improvements
-
-- Session drawer instead of a top bar and tabs, so the terminal gets the full height.
-- Termux's extra-keys layout, with key repeat at Termux's steady speed (or accelerating, in
-  Settings), a Paste key and a clipboard menu.
-- Tap a link in the terminal to open it, also in full-screen apps and in the scrollback.
-- **Hold wakelock** and **Exit** in the notification.
-- The XFCE desktop as an optional add-on, with an "unfinished install" state and a retry
-  instead of a half-installed desktop.
-- Ubuntu's home and filesystem in the Android Files app, and Termux-style `~/storage` links.
-- Oh My Zsh comes with a curated plugin set (fzf, zoxide, fzf-tab, autosuggestions, syntax
-  highlighting, sudo and more). Only plugins that are actually installed get loaded.
-- A smaller APK (about 60 MB instead of 177 MB) and a new design and launcher icon.
-
-### Bug fixes
-
-- **The desktop on Android 17:** the X server's library loads from the read-only app
-  directory, because Android 17 refuses to load it from a writable copy.
-- **Ubuntu commands after `apt upgrade`:** Ubuntu 26.04's Rust coreutils broke under PRoot
-  (`Security violation …` on every command). Broken installs are repaired on start, and setup
-  switches to GNU coreutils.
-- **Termux helpers in the host shell:** the built-in host environment had no `sh`, so about 30
-  helpers (`am`, `su`, `getprop`, `termux-open` …) failed.
-- **Installs:**
-  - Rotating the screen or pressing Back no longer cancels an install.
-  - Cancel stops `tar` and `apt` too.
-  - A partly extracted Ubuntu isn't treated as installed.
-  - Theme archives no longer stall setup on phones whose `tar` can't unpack `.xz`.
-- **Desktop:**
-  - The desktop is reported ready only once it's running.
-  - Stop followed quickly by Start no longer starts two desktops.
-  - GPU acceleration no longer resets the XFCE theme.
-- **Full-screen CLIs on chroot:** programs like codex no longer freeze, and kitty keyboard
-  sequences no longer leave stray characters behind.
-- **Security and robustness, from a full code audit (57 fixes), among them:**
-  - Root helpers live in a root-only directory and are checksum-verified before they run.
-  - PulseAudio uses a private socket instead of TCP port 4713.
-  - File operations never follow symlinks, so deleting Ubuntu can't reach your shared storage.
-  - Chroot mounts are locked against concurrent starts.
-
-## Install
-
-Download the APK from [GitHub Releases](https://github.com/akane599/AkaTerminal/releases).
-Open it, finish the short setup (optional desktop, storage access, and PRoot or chroot when
-the phone is rooted) and the terminal opens when Ubuntu is ready.
-
-Releases are signed with this project's own key, and the package name is
-`com.ivarna.fluxlinux`. If you have upstream FluxLinux from F-Droid or its GitHub releases
-installed, it uses the same package name, so uninstall it first. **Uninstalling deletes its
-data.** Upstream's Play build (`com.zenithblue.fluxlinux`) can stay installed alongside.
-
-Coming from "FluxLinux Ubuntu edition" v2.1.x? From v2.2.0 on, releases are signed with a
-new key, so Android won't update a v2.1.x install in place: uninstall it first (this deletes
-its Ubuntu install and home folder, so copy out anything you need), then install AkaTerminal.
-Later updates install over it as usual.
-
-## Build
+Prerequisites: **JDK 17** and the **Android SDK** (`compileSdk 36`, `buildToolsVersion 36.0.0`) configured via `ANDROID_HOME`.
 
 ```sh
-git submodule update --init --depth 1 -- $(git config -f .gitmodules --get-regexp 'submodule\.termux-x11.*\.path' | awk '{print $2}')
-python3 scripts/assemble_bootstrap.py --package-name com.ivarna.fluxlinux --mode full
-bash scripts/verify_bootstrap.sh com.ivarna.fluxlinux
-./gradlew :app:assembleIvarnaDebug
+# Run JVM unit tests (and real-server SSH/Mosh integration tests if sshd & mosh-server are installed)
+./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest
+
+# Run Android Lint
+./gradlew :app:lintDebug :terminal-emulator:lintDebug
+
+# Assemble debug and release APKs
+./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
 ```
 
-You need JDK 17 and the Android SDK (compileSdk 36) in `ANDROID_HOME`.
+Release signing reads an optional, gitignored `keystore.properties` file at the repository root (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). Without it, `:app:assembleRelease` produces an unsigned, R8-minified reproducible APK compatible with the F-Droid recipe in [com.ivarna.akassh.yml](com.ivarna.akassh.yml).
 
 ## Documentation
 
-| Document | About |
-|----------|-------|
-| [Hardware acceleration](docs/hardware_acceleration.md) | GPU drivers (Turnip, VirGL) |
-| [Scripts reference](docs/scripts_reference.md) | Installation and setup scripts |
-| [Script execution](docs/script_execution_workflow.md) | How scripts run inside the guest |
-| [Assets reference](docs/assets_reference.md) | Themes, icons, wallpapers, rootfs |
-| [Architecture](docs/architecture.md) | System design overview |
-| [Privacy policy](docs/privacy_policy.md) | No accounts, no analytics, no tracking |
+| Document | Description |
+|----------|-------------|
+| [Privacy policy](docs/privacy_policy.md) | Permissions, local AES-256-GCM vault, backup exclusion, and zero telemetry |
+| [Product](PRODUCT.md) | Product scope, UX principles, and platform constraints |
+| [Release guide](RELEASE.md) | v0.1.0 release summary and reproducible build verification |
 
-## Problems
+## Issues
 
-Open an issue at [github.com/akane599/AkaTerminal/issues](https://github.com/akane599/AkaTerminal/issues).
-**Troubleshooting** on the Ubuntu page covers the common ones.
+Report bugs or request features at [github.com/akane599/AkaSSH/issues](https://github.com/akane599/AkaSSH/issues).
 
 ## License
 
-GNU General Public License v3.0. See [LICENSE](LICENSE).
+GNU General Public License v3.0 (`GPL-3.0-only`). See [LICENSE](LICENSE).
 
-The terminal stack bundles [termux-app](https://github.com/termux/termux-app) v0.118.0 (GPLv3)
-for `TerminalSession` and `TerminalView`. The display is a fork of
-[termux-x11](https://github.com/termux/termux-x11). Host packages are rebuilt from the Termux
-package repository (`native/`). The UI typefaces are Archivo and JetBrains Mono, both under the
-SIL Open Font License (see [third_party/fonts](third_party/fonts/README.md)).
-
-<sub>AkaTerminal is a fork of [FluxLinux](https://github.com/abhay-byte/fluxlinux).</sub>
+AkaSSH bundles [termux-app](https://github.com/termux/termux-app) v0.118.0 (GPLv3) for `TerminalEmulator` (`:terminal-emulator`) and `TerminalView`. UI and terminal typefaces (Archivo and JetBrains Mono) are licensed under the SIL Open Font License 1.1; see [third_party/fonts/README.md](third_party/fonts/README.md).

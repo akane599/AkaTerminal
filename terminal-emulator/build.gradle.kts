@@ -1,12 +1,7 @@
-// termux-app terminal-emulator v0.118.0 (GPLv3), vendored from
-// https://github.com/termux/termux-app/tree/v0.118.0/terminal-emulator.
-// Pure Java: upstream's JNI pty and subprocess are gone. Local changes:
-// TerminalSession.java (runs over a TerminalTransport such as SSH or Mosh; resizes coalesced by
-// PtySizeCoalescer.java),
-// TerminalEmulator.java (CSI < / CSI = consumed, not printed),
-// TerminalBuffer.java (the word at a tap spans wrapped rows in the transcript, in
-// linear time) and
-// TerminalColorScheme.java (default text, background and cursor are the app's tokens).
+// termux-app terminal-emulator v0.118.3 (GPLv3, commit 5b657c6adf4304e5198951ce815fe0205dcac29c),
+// vendored from https://github.com/termux/termux-app/tree/v0.118.3/terminal-emulator.
+// Pure Java: upstream's JNI pty and subprocess are removed; see UPSTREAM.md for provenance and
+// the full list of AkaSSH and security/correctness patches maintained on top.
 plugins {
     id("com.android.library")
 }

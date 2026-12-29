@@ -6,6 +6,7 @@ import com.ivarna.akassh.core.vault.KnownHostsStore
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.Session
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +23,6 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.SocketTimeoutException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -104,6 +104,7 @@ class SshConnectionManager internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val onDeadSessionDetected: () -> Unit = {},
     private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
+    private val closeTimeoutMs: Long = CLOSE_TIMEOUT_MS,
 ) : SshConnector {
 
     constructor(knownHosts: KnownHostsStore, onDeadSessionDetected: () -> Unit = {}) :
@@ -112,7 +113,8 @@ class SshConnectionManager internal constructor(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /** Per host: held while connecting, so that a second user waits for the first one's connection. */
-    private val connectLocks = ConcurrentHashMap<String, Mutex>()
+    private val connectLocksLock = Any()
+    private val connectLocks = HashMap<String, RefCountedMutex>()
 
     // A plain monitor, as closing a lease can't suspend. Only ever held for a few field accesses.
     private val stateLock = Any()
@@ -137,7 +139,7 @@ class SshConnectionManager internal constructor(
         val chain = resolveJumpChain(profile, lookup)
         val hops = chain.mapIndexed { index, host ->
             Hop(
-                profile = host,
+                profile = host.withoutSecrets(),
                 poolKey = host.id.takeIf { !options.isolated && it.isNotBlank() && lookup.findHost(it) != null },
                 route = chain.take(index + 1).map { "${it.username}@${canonicalHostKeyId(it.hostname, it.port)}" },
             )
@@ -153,8 +155,8 @@ class SshConnectionManager internal constructor(
             if (lease != null) break
             connected--
         }
-        for (hop in hops.drop(connected)) {
-            lease = connect(hop, lease, started, lookup, interaction, options)
+        for (index in connected until hops.size) {
+            lease = connect(hops[index], chain[index], lease, started, lookup, interaction, options)
         }
         return checkNotNull(lease)
     }
@@ -182,12 +184,14 @@ class SshConnectionManager internal constructor(
             backgroundKeepAliveSeconds = backgroundSeconds,
             isInBackground = isInBackground,
         )
-        val connections = synchronized(stateLock) {
+        val (policyCount, connections) = synchronized(stateLock) {
             keepAlivePolicy = policy
             keepAlivePolicyCount++
-            live.toList()
+            keepAlivePolicyCount to live.toList()
         }
-        connections.forEach { setKeepAlive(it, policy.effectiveKeepAliveSeconds(it.profile.keepAliveSeconds)) }
+        connections.forEach {
+            applyKeepAlivePolicy(it, policyCount, policy.effectiveKeepAliveSeconds(it.profile.keepAliveSeconds))
+        }
     }
 
     /** Disconnects everything; attempts that are still connecting fail once they get through. */
@@ -200,12 +204,47 @@ class SshConnectionManager internal constructor(
                 live.clear()
             }
         }
-        // Targets first, while the hosts they run through can still carry the goodbye.
-        scope.launch { connections.asReversed().forEach { it.tearDown() } }
+        if (connections.isEmpty()) return
+
+        // Fan out independent teardowns concurrently so one stalled socket cannot block the rest,
+        // while still letting targets disconnect before their jump host within a bounded timeout.
+        val done = connections.associateWith { CompletableDeferred<Unit>() }
+        val children = HashMap<PooledConnection, MutableList<CompletableDeferred<Unit>>>()
+        for (connection in connections) {
+            val parentConnection = (connection.parent as? Lease)?.connection ?: continue
+            done[connection]?.let { children.getOrPut(parentConnection) { mutableListOf() } += it }
+        }
+        for (connection in connections.asReversed()) {
+            val myDone = done.getValue(connection)
+            val myChildren = children[connection].orEmpty()
+            scope.launch {
+                try {
+                    if (myChildren.isNotEmpty()) {
+                        withTimeoutOrNull(closeTimeoutMs) { myChildren.forEach { it.await() } }
+                    }
+                    tearDownBounded(connection)
+                } finally {
+                    myDone.complete(Unit)
+                }
+            }
+        }
+    }
+
+    private suspend fun tearDownBounded(connection: PooledConnection) {
+        val tearDownJob = scope.launch { connection.tearDown() }
+        if (tearDownJob.isCompleted) return
+        val finished = withTimeoutOrNull(closeTimeoutMs) {
+            tearDownJob.join()
+            true
+        }
+        if (finished == null) {
+            runCatching { connection.link.abort() }
+        }
     }
 
     private suspend fun connect(
         hop: Hop,
+        dialProfile: HostProfile,
         via: SshSessionLease?,
         started: Snapshot,
         lookup: HostLookup,
@@ -216,7 +255,7 @@ class SshConnectionManager internal constructor(
         try {
             return withConnectLock(hop.poolKey) {
                 reuse(hop) ?: run {
-                    val link = dialer.dial(hop.profile, lookup, interaction, options, via)
+                    val link = dialer.dial(dialProfile, lookup, interaction, options, via)
                     // Nothing below suspends, so a cancellation can't lose the connection.
                     val connection = PooledConnection(hop, link, via)
                     val lease = register(connection, started)
@@ -236,7 +275,18 @@ class SshConnectionManager internal constructor(
 
     private suspend fun <T> withConnectLock(poolKey: String?, block: suspend () -> T): T {
         if (poolKey == null) return block()
-        return connectLocks.getOrPut(poolKey) { Mutex() }.withLock { block() }
+        val entry = synchronized(connectLocksLock) {
+            connectLocks.getOrPut(poolKey) { RefCountedMutex() }.also { it.waiters++ }
+        }
+        return try {
+            entry.mutex.withLock { block() }
+        } finally {
+            synchronized(connectLocksLock) {
+                if (--entry.waiters == 0 && connectLocks[poolKey] === entry) {
+                    connectLocks.remove(poolKey)
+                }
+            }
+        }
     }
 
     /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
@@ -259,10 +309,17 @@ class SshConnectionManager internal constructor(
             connection.leases++
             live += connection
             connection.hop.poolKey?.let { pool[it] = connection }
-            keepAlivePolicy.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
+            keepAlivePolicy
+                ?.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
+                ?.let { keepAlivePolicyCount to it }
         }
         if (changedPolicy != null) {
-            setKeepAlive(connection, changedPolicy.effectiveKeepAliveSeconds(connection.profile.keepAliveSeconds))
+            val (policyCount, policy) = changedPolicy
+            applyKeepAlivePolicy(
+                connection,
+                policyCount,
+                policy.effectiveKeepAliveSeconds(connection.profile.keepAliveSeconds),
+            )
         }
         return Lease(connection, connection.profile)
     }
@@ -276,6 +333,14 @@ class SshConnectionManager internal constructor(
             if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
         }
         scope.launch { connection.tearDown() }
+    }
+
+    private fun applyKeepAlivePolicy(connection: PooledConnection, policyCount: Int, seconds: Int) {
+        synchronized(connection.keepAliveLock) {
+            if (policyCount < connection.appliedPolicyCount) return
+            connection.appliedPolicyCount = policyCount
+            setKeepAlive(connection, seconds)
+        }
     }
 
     private fun setKeepAlive(connection: PooledConnection, seconds: Int) {
@@ -332,15 +397,22 @@ class SshConnectionManager internal constructor(
         }
     }
 
+    private class RefCountedMutex {
+        val mutex = Mutex()
+        var waiters = 0
+    }
+
     private class Snapshot(val closeCount: Int, val keepAlivePolicyCount: Int)
 
     /** @property poolKey null for a connection that isn't shared */
     private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
 
-    /** The mutable fields are guarded by [stateLock]. */
-    private class PooledConnection(val hop: Hop, val link: SshLink, private val parent: SshSessionLease?) {
+    /** The mutable fields are guarded by [stateLock] (except [appliedPolicyCount], guarded by [keepAliveLock]). */
+    private class PooledConnection(val hop: Hop, val link: SshLink, val parent: SshSessionLease?) {
         var leases = 0
         var isClosed = false
+        val keepAliveLock = Any()
+        var appliedPolicyCount = 0
 
         private val probe = AtomicReference<Job?>()
 
@@ -361,7 +433,7 @@ class SshConnectionManager internal constructor(
     }
 
     private inner class Lease(
-        private val connection: PooledConnection,
+        val connection: PooledConnection,
         override val hostProfile: HostProfile,
     ) : SshSessionLease {
         private val isReleased = AtomicBoolean()
@@ -371,7 +443,7 @@ class SshConnectionManager internal constructor(
         override val isConnected: Boolean get() = !isReleased.get() && connection.link.isConnected
 
         override fun setKeepAliveSeconds(seconds: Int) {
-            if (!isReleased.get()) setKeepAlive(connection, seconds)
+            if (!isReleased.get()) synchronized(connection.keepAliveLock) { setKeepAlive(connection, seconds) }
         }
 
         override fun close() {
@@ -383,6 +455,7 @@ class SshConnectionManager internal constructor(
         const val MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
         const val EXEC_POLL_MS = 20L
         const val PROBE_TIMEOUT_MS = 10_000L
+        const val CLOSE_TIMEOUT_MS = 2_000L
     }
 }
 

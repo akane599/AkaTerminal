@@ -15,6 +15,7 @@ import com.ivarna.akassh.core.ssh.SshTransportState
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.utils.FakePrefsContext
+import com.ivarna.akassh.core.vault.AuthMethod
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostLookup
@@ -22,7 +23,10 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.VaultCipher
 import com.ivarna.akassh.core.vault.VaultRepository
+import com.termux.terminal.TerminalEmulator
+import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -54,12 +58,14 @@ class SessionRegistryTest {
     private val sshProfiles = mutableListOf<HostProfile>()
     private val moshPowerStates = mutableListOf<MoshPowerState>()
     private val startedTunnels = mutableListOf<String>()
+    private val startedTunnelHosts = mutableListOf<HostProfile>()
     private var countChanges = 0
     private var disconnects = 0
 
     /** The live sessions at each count change. */
     private val liveCounts = mutableListOf<Int>()
     private val copied = mutableListOf<String>()
+    private var appForeground = true
 
     private lateinit var vault: VaultRepository
     private lateinit var registry: SessionRegistry
@@ -90,13 +96,17 @@ class SessionRegistryTest {
                 moshPowerStates += power
                 MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
             },
-            startTunnels = { _, rules -> startedTunnels += rules.map { it.id } },
+            startTunnels = { host, rules ->
+                startedTunnelHosts += host
+                startedTunnels += rules.map { it.id }
+            },
             onCountChanged = {
                 countChanges++
                 liveCounts += registry.liveSessionCount
             },
             onDisconnected = { disconnects++ },
             copyText = { _, text -> copied += text },
+            isAppForeground = { appForeground },
         )
     }
 
@@ -259,9 +269,16 @@ class SessionRegistryTest {
         assertEquals(1, liveCounts.last())
     }
 
+    private class FakeTerminalHost : TerminalHost {
+        var shown: TerminalSession? = null
+        override fun show(session: TerminalSession) { shown = session }
+        override fun onScreenUpdated() = Unit
+    }
+
     @Test
     fun `only the tab in view may write to the clipboard`() {
         val (a, b) = List(2) { open() }
+        registry.attachHost(FakeTerminalHost())
         tab(a).session.onCopyTextToClipboard("from the background")
         tab(b).session.onCopyTextToClipboard("in view")
         assertEquals(listOf("in view"), copied)
@@ -272,6 +289,102 @@ class SessionRegistryTest {
         registry.closeSession(ctx, 1)
         closed.onCopyTextToClipboard("closed")
         assertEquals(listOf("in view", "now in view"), copied)
+    }
+
+    @Test
+    fun `OSC 52 clipboard writes require attached view, unlocked vault, and foreground app`() {
+        val id = open()
+        // 1. Detached view (e.g., user switched to Hosts/Settings) -> blocked.
+        tab(id).session.onCopyTextToClipboard("while detached")
+        assertEquals(emptyList<String>(), copied)
+
+        // 2. Attached + unlocked + foreground -> allowed.
+        val host = FakeTerminalHost()
+        registry.attachHost(host)
+        tab(id).session.onCopyTextToClipboard("visible and unlocked")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 3. Attached + vault locked (e.g., VaultLockScreen) -> blocked.
+        vault.lock()
+        tab(id).session.onCopyTextToClipboard("while locked")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 4. Unlocked again, but app backgrounded / covered -> blocked.
+        runBlocking { vault.unlock() }
+        appForeground = false
+        tab(id).session.onCopyTextToClipboard("while backgrounded")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 5. Foreground again, then view detached -> blocked.
+        appForeground = true
+        registry.detachView()
+        tab(id).session.onCopyTextToClipboard("after detach")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 6. Re-attached while unlocked and foreground -> allowed again.
+        registry.attachHost(host)
+        tab(id).session.onCopyTextToClipboard("visible again")
+        assertEquals(listOf("visible and unlocked", "visible again"), copied)
+    }
+
+    @Test
+    fun `release builds suppress terminal-emulator logs and debug builds redact raw OSC 52 payloads`() {
+        val logged = mutableListOf<Triple<Int, String?, String?>>()
+        fun makeRegistry(isDebug: Boolean): Pair<SessionRegistry, TerminalSessionClient> {
+            val reg = SessionRegistry(
+                vault = vault,
+                scope = CoroutineScope(Dispatchers.Unconfined),
+                createSsh = { profile, _ -> SshShellTransport(NoConnector, profile, vault, FakeInteraction()) },
+                createMosh = { _, power -> MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power) },
+                startTunnels = { _, _ -> },
+                onCountChanged = {},
+                isAppForeground = { true },
+                isDebug = isDebug,
+                writeLog = { priority, tag, message, _ -> logged += Triple(priority, tag, message) },
+            )
+            val id = (reg.openSession(ctx, web) as OpenSessionResult.Opened).sessionId
+            val session = reg.sessions.value.single { it.id == id }.session
+            val clientField = TerminalSession::class.java.getDeclaredField("mClient").apply { isAccessible = true }
+            return reg to (clientField.get(session) as TerminalSessionClient)
+        }
+
+        val sink = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) = Unit
+            override fun titleChanged(oldTitle: String?, newTitle: String?) = Unit
+            override fun onCopyTextToClipboard(text: String?) = Unit
+            override fun onPasteTextFromClipboard() = Unit
+            override fun onBell() = Unit
+            override fun onColorsChanged() = Unit
+        }
+        val malformedOsc52 = "\u001b]52;c;RAW_SECRET_PAYLOAD_NOT_BASE64!!!\u0007".toByteArray(Charsets.UTF_8)
+
+        // Release mode: all terminal-emulator log levels + malformed OSC 52 must be dropped.
+        val (_, releaseClient) = makeRegistry(isDebug = false)
+        releaseClient.logVerbose("Tag", "v")
+        releaseClient.logDebug("Tag", "d")
+        releaseClient.logInfo("Tag", "i")
+        releaseClient.logWarn("Tag", "w")
+        releaseClient.logError("Tag", "e")
+        releaseClient.logStackTraceWithMessage("Tag", "boom", RuntimeException("x"))
+        releaseClient.logStackTrace("Tag", RuntimeException("y"))
+        val releaseEmulator = TerminalEmulator(sink, 80, 24, 100, releaseClient)
+        releaseEmulator.append(malformedOsc52, malformedOsc52.size)
+        assertEquals(emptyList<Triple<Int, String?, String?>>(), logged)
+
+        // Debug mode: normal logs pass through, but raw malformed OSC 52 payloads are redacted.
+        val (_, debugClient) = makeRegistry(isDebug = true)
+        debugClient.logWarn("Tag", "harmless warning")
+        val debugEmulator = TerminalEmulator(sink, 80, 24, 100, debugClient)
+        debugEmulator.append(malformedOsc52, malformedOsc52.size)
+        assertTrue(logged.any { it.third == "harmless warning" })
+        assertTrue(
+            "Expected redacted OSC 52 error log in debug build: $logged",
+            logged.any { it.third == "OSC Manipulate selection, invalid string (redacted)" },
+        )
+        assertTrue(
+            "Raw OSC 52 payload must never be logged even in debug builds: $logged",
+            logged.none { it.third?.contains("RAW_SECRET_PAYLOAD_NOT_BASE64") == true },
+        )
     }
 
     @Test
@@ -475,5 +588,118 @@ class SessionRegistryTest {
             SessionStatus(SessionConnectionState.DISCONNECTED, "Killed", needsAttention = true, rttMs = 42),
             text(MoshConnectionState.DISCONNECTED, error = "Killed"),
         )
+    }
+
+    @Test
+    fun `deleted saved host does not retain secrets or reconnect with deleted password`() {
+        val secretHost = host("secret", name = "Secret host").copy(
+            authMethod = AuthMethod.PASSWORD,
+            password = "deleted-plaintext-password",
+            startupCommand = "export API_TOKEN=secret123",
+        )
+        val secretRule = PortForwardRule(
+            "secret-auto", "secret-auto", "secret", ForwardDirection.DYNAMIC, localPort = 1081, autoStartWithSession = true,
+        )
+        runBlocking {
+            vault.upsertHost(secretHost)
+            vault.upsertTunnel(secretRule)
+        }
+
+        val id = open(secretHost)
+        // ManagedSession metadata must never retain plaintext secrets.
+        assertNull(tab(id).hostProfile.password)
+        assertEquals("", tab(id).hostProfile.startupCommand)
+
+        // First connect still resolves the live vault profile for auto-start tunnels.
+        sshStates.last()(SshTransportState.Connected)
+        assertEquals(listOf("secret-auto"), startedTunnels)
+        assertEquals("deleted-plaintext-password", startedTunnelHosts.last().password)
+
+        // Locking the vault must scrub any pending credentials even on unstarted tabs.
+        val unstartedId = open(secretHost)
+        vault.lock()
+        assertNull(tab(unstartedId).hostProfile.password)
+        assertEquals("", tab(unstartedId).hostProfile.startupCommand)
+        val retainedProfiles = collectHostProfiles(tab(unstartedId).sshTransport)
+        assertTrue(
+            "Unstarted transport must not retain plaintext secrets after vault lock: $retainedProfiles",
+            retainedProfiles.all { it.password == null && it.startupCommand.isEmpty() },
+        )
+
+        runBlocking { vault.unlock() }
+        disconnect(id, exitStatus = -1, reason = "Lost")
+        assertNull("Disconnected SSH tab must drop sshTransport reference", tab(id).sshTransport)
+
+        // Delete the host from the vault: neither manual reconnect nor foreground auto-reconnect may dial it.
+        runBlocking { vault.deleteHost(secretHost.id) }
+        assertNull(vault.findHost(secretHost.id))
+
+        val dialsBeforeDelete = sshProfiles.size
+        registry.reconnectSession(ctx, id)
+        assertEquals(dialsBeforeDelete, sshProfiles.size)
+        assertEquals("Host was deleted", tab(id).statusNote)
+        assertTrue(tab(id).needsAttention)
+
+        registry.onForegroundReturn(ctx)
+        assertEquals(dialsBeforeDelete, sshProfiles.size)
+    }
+
+    @Test
+    fun `quick connect tab strips secrets and reconnects without cached password`() {
+        val quick = host("quick-ephemeral", name = "Quick").copy(
+            authMethod = AuthMethod.PASSWORD,
+            password = "ephemeral-password",
+            startupCommand = "export QUICK_SECRET=1",
+        )
+        val id = open(quick)
+        assertNull(tab(id).hostProfile.password)
+        assertEquals("", tab(id).hostProfile.startupCommand)
+        assertEquals("ephemeral-password", sshProfiles.last().password)
+
+        disconnect(id, exitStatus = -1, reason = "Lost")
+        assertNull(tab(id).sshTransport)
+
+        registry.reconnectSession(ctx, id)
+        assertEquals(2, sshProfiles.size)
+        assertNull(sshProfiles.last().password)
+        assertEquals("", sshProfiles.last().startupCommand)
+    }
+
+    @Test
+    fun `disconnected mosh tab clears moshTransport reference`() {
+        val id = open(web.copy(protocol = ConnectionProtocol.MOSH))
+        assertTrue(tab(id).moshTransport != null)
+
+        finish(tab(id).session, 0)
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+        assertNull("Disconnected Mosh tab must drop moshTransport reference", tab(id).moshTransport)
+    }
+
+    private fun collectHostProfiles(root: Any?): List<HostProfile> {
+        if (root == null) return emptyList()
+        val found = mutableListOf<HostProfile>()
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Any>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (visited.put(current, true) != null) continue
+            if (current is HostProfile) {
+                found += current
+                continue
+            }
+            val name = current.javaClass.name
+            if (!name.startsWith("com.ivarna.akassh.")) continue
+            var cls: Class<*>? = current.javaClass
+            while (cls != null && cls.name.startsWith("com.ivarna.akassh.")) {
+                for (field in cls.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                    field.isAccessible = true
+                    field.get(current)?.let(queue::add)
+                }
+                cls = cls.superclass
+            }
+        }
+        return found
     }
 }

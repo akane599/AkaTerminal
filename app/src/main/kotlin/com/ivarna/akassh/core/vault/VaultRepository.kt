@@ -1,6 +1,5 @@
 package com.ivarna.akassh.core.vault
 
-import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -10,14 +9,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 sealed interface VaultState {
     data object Locked : VaultState
@@ -46,6 +50,8 @@ class VaultRepository(
     private val json: Json = defaultJson,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : KnownHostsStore, HostLookup {
+
+    private val versionJson = Json(json) { ignoreUnknownKeys = true }
 
     private val mutableState = MutableStateFlow<VaultState>(VaultState.Locked)
     val state: StateFlow<VaultState> = mutableState.asStateFlow()
@@ -120,8 +126,8 @@ class VaultRepository(
     /** Adds everything in one write, replacing entries that have the same id. */
     suspend fun importHostsAndTunnels(hosts: List<HostProfile>, tunnels: List<PortForwardRule>) = update { data ->
         data.copy(
-            hosts = hosts.fold(data.hosts) { all, host -> all.upsert(host) { it.id } },
-            tunnels = tunnels.fold(data.tunnels) { all, rule -> all.upsert(rule) { it.id } },
+            hosts = data.hosts.upsertAll(hosts) { it.id },
+            tunnels = data.tunnels.upsertAll(tunnels) { it.id },
         )
     }
 
@@ -144,6 +150,16 @@ class VaultRepository(
         data.copy(knownHosts = data.knownHosts.upsert(entry) { it.hostKeyId to it.algorithm })
     }
 
+    /**
+     * Atomically replaces every stored entry for [entry.hostKeyId] across all algorithms with
+     * [entry] in a single vault write.
+     */
+    override suspend fun replaceForHost(entry: KnownHostEntry) = update { data ->
+        data.copy(
+            knownHosts = data.knownHosts.filterNot { it.hostKeyId == entry.hostKeyId } + entry,
+        )
+    }
+
     /** A null [algorithm] removes every key of the host. */
     override suspend fun remove(hostKeyId: String, algorithm: String?) = update { data ->
         data.copy(
@@ -151,6 +167,11 @@ class VaultRepository(
                 it.hostKeyId == hostKeyId && (algorithm == null || it.algorithm == algorithm)
             },
         )
+    }
+
+    /** Removes every trusted host key in a single atomic vault write. */
+    suspend fun clearKnownHosts() = update { data ->
+        data.copy(knownHosts = emptyList())
     }
 
     override val isUnlocked: Boolean get() = state.value is VaultState.Unlocked
@@ -168,8 +189,9 @@ class VaultRepository(
     private suspend fun update(transform: (VaultData) -> VaultData) {
         fileMutex.withLock {
             val (seenLockCount, current) = synchronized(stateGuard) { lockCount to requireData() }
-            val changed = transform(current)
-            if (changed == current) return
+            val changed = withContext(ioDispatcher) {
+                transform(current).takeUnless { it == current }
+            } ?: return
             // Not cancellable in between: memory must not fall behind the file, or the next
             // change would write the old data back.
             withContext(ioDispatcher + NonCancellable) {
@@ -191,11 +213,12 @@ class VaultRepository(
         tempFile().delete()
         if (!vaultFile.exists()) return VaultState.Unlocked(VaultData())
         return try {
-            val data = json.decodeFromString<VaultData>(cipher.decrypt(vaultFile.readBytes()).decodeToString())
-            if (data.version > VaultData.CURRENT_VERSION) {
+            val plaintext = cipher.decrypt(vaultFile.readBytes()).decodeToString()
+            val header = versionJson.decodeFromString<VaultVersionHeader>(plaintext)
+            if (header.version > VaultData.CURRENT_VERSION) {
                 VaultState.Error("The vault was written by a newer version of the app")
             } else {
-                VaultState.Unlocked(data)
+                VaultState.Unlocked(json.decodeFromString<VaultData>(plaintext))
             }
         } catch (e: IOException) {
             VaultState.Error("Couldn't read the vault file: ${e.message}")
@@ -216,16 +239,7 @@ class VaultRepository(
                 out.write(encrypted)
                 out.fd.sync()
             }
-            try {
-                Files.move(
-                    temp.toPath(),
-                    vaultFile.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.copy(temp.toPath(), vaultFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
+            replaceVaultFile(temp.toPath(), vaultFile.toPath())
         } finally {
             // Already gone after a move.
             temp.delete()
@@ -245,19 +259,44 @@ class VaultRepository(
             val index = indexOfFirst { key(it) == key(item) }
             return if (index < 0) this + item else toMutableList().also { it[index] = item }
         }
+
+        /** Replaces items with the same key in place (last wins on duplicates), or appends. */
+        inline fun <T, K> List<T>.upsertAll(items: List<T>, key: (T) -> K): List<T> {
+            if (items.isEmpty()) return this
+            val merged = LinkedHashMap<K, T>(size + items.size)
+            for (existing in this) merged[key(existing)] = existing
+            for (item in items) merged[key(item)] = item
+            return merged.values.toList()
+        }
     }
 }
 
-/** The app's one vault, `filesDir/vault/vault.enc`, encrypted under the Android Keystore. */
-object VaultHolder {
-    @Volatile
-    private var instance: VaultRepository? = null
+@Serializable
+private data class VaultVersionHeader(val version: Int = VaultData.CURRENT_VERSION)
 
-    /** Cheap enough for the main thread: nothing is read before [VaultRepository.unlock]. */
-    fun get(context: Context): VaultRepository = instance ?: synchronized(this) {
-        instance ?: VaultRepository(
-            vaultFile = File(context.applicationContext.filesDir, "vault/vault.enc"),
-            cipher = AndroidKeystoreVaultCipher(),
-        ).also { instance = it }
+/**
+ * Replaces [target] with already-synced [temp] and best-effort fsyncs the parent directory.
+ * On filesystems without `ATOMIC_MOVE`, falls back to `Files.move(..., REPLACE_EXISTING)` +
+ * target fsync rather than a non-atomic `Files.copy`.
+ */
+internal fun replaceVaultFile(
+    temp: Path,
+    target: Path,
+    move: (Path, Path, Array<out CopyOption>) -> Unit = { src, dst, options -> Files.move(src, dst, *options) },
+    syncFile: (Path) -> Unit = { path ->
+        FileChannel.open(path, StandardOpenOption.WRITE).use { it.force(true) }
+    },
+    syncDirectory: (Path) -> Unit = { dir ->
+        runCatching {
+            FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) }
+        }
+    },
+) {
+    try {
+        move(temp, target, arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING))
+    } catch (_: AtomicMoveNotSupportedException) {
+        move(temp, target, arrayOf(StandardCopyOption.REPLACE_EXISTING))
+        syncFile(target)
     }
+    target.toAbsolutePath().parent?.let(syncDirectory)
 }

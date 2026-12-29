@@ -1,10 +1,8 @@
 package com.ivarna.akassh.ui.theme
 
 import android.app.Activity
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -15,7 +13,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
-import com.ivarna.akassh.core.utils.ThemeMode
 
 /**
  * Night (the scene: a phone at night, long sessions): sumi ground, the indigo dyes stepping up
@@ -59,46 +56,6 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainer = Iro.Kachi2,
     surfaceContainerHigh = Iro.Kon,
     surfaceContainerHighest = Iro.Konjo,
-)
-
-/** Dawn: cool paper, the same dyes deepened where they carry text. */
-private val LightColorScheme = lightColorScheme(
-    primary = Iro.AkaneDeep,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFF8CDCB),
-    onPrimaryContainer = Color(0xFF4A0D12),
-    inversePrimary = Iro.Akane,
-    secondary = Color(0xFF2B4177),
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD6DFF4),
-    onSecondaryContainer = Color(0xFF0B1636),
-    tertiary = Color(0xFF6B5200),
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFFFE08A),
-    onTertiaryContainer = Color(0xFF2E2300),
-    background = Iro.Dawn,
-    onBackground = Iro.InkText,
-    surface = Iro.Dawn,
-    onSurface = Iro.InkText,
-    surfaceVariant = Color(0xFFE0E5F0),
-    onSurfaceVariant = Color(0xFF424A63),
-    surfaceTint = Iro.Dawn,
-    inverseSurface = Color(0xFF1B2242),
-    inverseOnSurface = Iro.Shironeri,
-    error = Iro.TsutsujiDeep,
-    onError = Color.White,
-    errorContainer = Color(0xFFFFD6E6),
-    onErrorContainer = Color(0xFF4A0628),
-    outline = Color(0xFF4A66AA),
-    outlineVariant = Color(0xFFC3CADB),
-    scrim = Color(0xFF000000),
-    surfaceBright = Color.White,
-    surfaceDim = Color(0xFFD8DDE9),
-    surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFF7F8FB),
-    surfaceContainer = Color(0xFFEAEDF4),
-    surfaceContainerHigh = Color(0xFFE2E6F0),
-    surfaceContainerHighest = Color(0xFFD8DDE9),
 )
 
 /**
@@ -156,24 +113,6 @@ private val DarkInks = AkaInks(
     failed = Iro.Tsutsuji,
 )
 
-private val LightInks = AkaInks(
-    chrome = Color(0xFFE6EAF3),
-    onChrome = Iro.InkText,
-    onChromeMuted = Color(0xFF424A63),
-    tile = Color.White,
-    tilePressed = Color(0xFFDCE3F3),
-    tileEdge = Color(0xFFC3CADB),
-    controlLine = Color(0xFF4A66AA),
-    primaryFill = Iro.AkaneDeep,
-    primaryPressed = Color(0xFF8E1E24),
-    onPrimaryFill = Color.White,
-    horizon = Iro.AkaneDeep,
-    horizonGlow = Color(0xFFD9541C),
-    running = Color(0xFF007A45),
-    held = Color(0xFF8A6A00),
-    failed = Iro.TsutsujiDeep,
-)
-
 val LocalAkaInks = staticCompositionLocalOf { DarkInks }
 
 /** Entry point for the inks that have no Material role. */
@@ -183,38 +122,29 @@ object AkaTheme {
 }
 
 /**
- * App theme. There is no dynamic (wallpaper) colour: AkaSSH has one fixed set of traditional
+ * App theme. There is no dynamic (wallpaper) colour: AkaSSH has one fixed dark set of traditional
  * colours, and wallpaper hues leaking into the shell made it drift per phone. The system bars
  * are transparent (MainActivity draws edge to edge); the theme only picks their icon colour.
  */
 @Composable
 fun AkaSshTheme(
-    themeMode: ThemeMode = ThemeMode.SYSTEM,
     content: @Composable () -> Unit,
 ) {
-    val darkTheme = when (themeMode) {
-        ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> true
-        ThemeMode.SYSTEM -> isSystemInDarkTheme()
-    }
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-    val inks = if (darkTheme) DarkInks else LightInks
-
     val view = LocalView.current
     if (LocalInspectionMode.current) usePreviewFontFiles()
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !darkTheme
-                isAppearanceLightNavigationBars = !darkTheme
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
             }
         }
     }
 
-    CompositionLocalProvider(LocalAkaInks provides inks) {
+    CompositionLocalProvider(LocalAkaInks provides DarkInks) {
         MaterialTheme(
-            colorScheme = colorScheme,
+            colorScheme = DarkColorScheme,
             typography = Typography,
             shapes = AkaShapes,
             content = content,

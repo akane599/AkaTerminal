@@ -7,11 +7,15 @@ import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.annotation.MainThread
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import com.ivarna.akassh.BuildConfig
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.mosh.MoshConnectionState
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.mosh.MoshStatus
+import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.ssh.SshShellTransport
 import com.ivarna.akassh.core.ssh.SshTransportState
 import com.ivarna.akassh.core.utils.BatteryPreferences
@@ -101,6 +105,8 @@ data class ManagedSession(
     internal val moshTransport: MoshSspTransport? = null,
     internal val statusJob: Job? = null,
     internal val startAutoTunnels: Boolean = false,
+    /** Whether this tab was opened for a host saved in the vault (not an ephemeral quick connect). */
+    internal val isSavedHost: Boolean = false,
     /** Automatic reconnects since the tab was last connected. */
     internal val autoReconnects: Int = 0,
     /** The user is back and waiting, but the terminal has yet to process the end of the session. */
@@ -116,6 +122,8 @@ data class ManagedSession(
         needsAttention = status.needsAttention,
         rttMs = status.rttMs,
         autoReconnects = if (status.state == SessionConnectionState.CONNECTED) 0 else autoReconnects,
+        sshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else sshTransport,
+        moshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else moshTransport,
     )
 }
 
@@ -147,6 +155,9 @@ class SessionRegistry internal constructor(
     private val onCountChanged: (Context) -> Unit,
     private val onDisconnected: () -> Unit = {},
     private val copyText: (Context, String) -> Unit = ::copyToClipboard,
+    private val isAppForeground: () -> Boolean = ::isProcessInForeground,
+    private val isDebug: Boolean = BuildConfig.DEBUG,
+    private val writeLog: (Int, String?, String?, Throwable?) -> Unit = ::logToAndroid,
 ) {
     // Transports report from their own threads, so every change is one atomic update that finds its tab
     // by session. That also keeps late news of a replaced connection away from its successor.
@@ -166,11 +177,40 @@ class SessionRegistry internal constructor(
     /** The tabs with a connection to keep alive. */
     val liveSessionCount: Int get() = sessions.value.count { !it.isDisconnected }
 
-    private var attachedView: TerminalView? = null
+    private var attachedHost: TerminalHost? = null
     @Volatile private var appContext: Context? = null
     private var moshPowerState = MoshPowerState.FOREGROUND
 
     private val client = Client()
+
+    init {
+        scope.launch {
+            vault.state.collect { state ->
+                when (state) {
+                    is VaultState.Unlocked -> scrubDeletedSavedHostCredentials(state.data.hosts)
+                    is VaultState.Locked, is VaultState.Error -> onVaultLocked()
+                }
+            }
+        }
+    }
+
+    /** Scrubs any pending plaintext credentials retained by unstarted transports. Thread-safe. */
+    fun onVaultLocked() {
+        for (managed in sessions.value) {
+            managed.sshTransport?.scrubCredentials()
+            managed.moshTransport?.scrubCredentials()
+        }
+    }
+
+    private fun scrubDeletedSavedHostCredentials(savedHosts: List<HostProfile>) {
+        val savedIds = savedHosts.mapTo(HashSet(savedHosts.size)) { it.id }
+        for (managed in sessions.value) {
+            if (managed.isSavedHost && managed.hostProfile.id !in savedIds) {
+                managed.sshTransport?.scrubCredentials()
+                managed.moshTransport?.scrubCredentials()
+            }
+        }
+    }
 
     /** Opens a tab and switches to it. */
     fun openSession(ctx: Context, profile: HostProfile, startAutoTunnels: Boolean = true): OpenSessionResult {
@@ -179,7 +219,8 @@ class SessionRegistry internal constructor(
         if (!isVaultUnlocked()) return OpenSessionResult.VaultLocked
         appContext = ctx.applicationContext
 
-        val opened = create(UUID.randomUUID().toString(), profile, startAutoTunnels)
+        val isSavedHost = vault.findHost(profile.id) != null
+        val opened = create(UUID.randomUUID().toString(), profile, startAutoTunnels, isSavedHost)
         _sessions.update { it + opened }
         opened.statusJob?.start()
         activate(sessionCount - 1)
@@ -193,11 +234,15 @@ class SessionRegistry internal constructor(
      */
     fun reconnectSession(ctx: Context, sessionId: String) {
         val old = sessions.value.firstOrNull { it.id == sessionId } ?: return
-        if (isVaultUnlocked()) {
-            reconnect(ctx, old, autoReconnects = 0)
-        } else {
+        if (!isVaultUnlocked()) {
             change(old.session) { it.copy(statusNote = "Unlock the vault to reconnect") }
+            return
         }
+        if (old.isSavedHost && vault.findHost(old.hostProfile.id) == null) {
+            change(old.session) { it.copy(statusNote = "Host was deleted", needsAttention = true) }
+            return
+        }
+        reconnect(ctx, old, autoReconnects = 0)
     }
 
     fun switchSession(index: Int) {
@@ -228,13 +273,15 @@ class SessionRegistry internal constructor(
     }
 
     /** Shows the active session in [view], now and whenever it changes, until [detachView]. */
-    fun attachView(view: TerminalView) {
-        attachedView = view
+    fun attachView(view: TerminalView) = attachHost(AndroidTerminalHost(view))
+
+    internal fun attachHost(host: TerminalHost) {
+        attachedHost = host
         showActiveSession()
     }
 
     fun detachView() {
-        attachedView = null
+        attachedHost = null
     }
 
     /** Applies to open and future Mosh sessions. */
@@ -252,6 +299,7 @@ class SessionRegistry internal constructor(
     fun onForegroundReturn(ctx: Context) {
         if (!BatteryPreferences.isAutoReconnectForeground(ctx) || !isVaultUnlocked()) return
         for (managed in sessions.value) {
+            if (managed.isSavedHost && vault.findHost(managed.hostProfile.id) == null) continue
             if (managed.session.isRunning) {
                 // Until the terminal has processed the end too, a clean exit isn't known to be one.
                 if (managed.isDisconnected || managed.sshTransport?.isConnectionLost == true) {
@@ -270,12 +318,20 @@ class SessionRegistry internal constructor(
             // Only real drops (negative exit status) reconnect automatically: a shell that ended
             // with status 1 or 130 (e.g. Ctrl-C then exit) was closed by the user.
             managed.session.exitStatus < 0 &&
-            managed.autoReconnects < MAX_AUTO_RECONNECTS
+            managed.autoReconnects < MAX_AUTO_RECONNECTS &&
+            (!managed.isSavedHost || vault.findHost(managed.hostProfile.id) != null)
 
     private fun reconnect(ctx: Context, old: ManagedSession, autoReconnects: Int) {
         appContext = ctx.applicationContext
-        val profile = vault.findHost(old.hostProfile.id) ?: old.hostProfile
-        val fresh = create(old.id, profile, old.startAutoTunnels).copy(autoReconnects = autoReconnects)
+        val profile = if (old.isSavedHost) {
+            vault.findHost(old.hostProfile.id) ?: run {
+                change(old.session) { it.copy(statusNote = "Host was deleted", needsAttention = true) }
+                return
+            }
+        } else {
+            old.hostProfile.withoutSecrets()
+        }
+        val fresh = create(old.id, profile, old.startAutoTunnels, old.isSavedHost).copy(autoReconnects = autoReconnects)
         _sessions.update { all -> all.map { if (it.id == old.id) fresh else it } }
         release(old)
         fresh.statusJob?.start()
@@ -289,17 +345,24 @@ class SessionRegistry internal constructor(
     }
 
     /** The status job is returned unstarted: what it reports is lost until the tab is listed. */
-    private fun create(id: String, profile: HostProfile, startAutoTunnels: Boolean): ManagedSession {
+    private fun create(
+        id: String,
+        profile: HostProfile,
+        startAutoTunnels: Boolean,
+        isSavedHost: Boolean,
+    ): ManagedSession {
+        val redactedProfile = profile.withoutSecrets()
         val unconnected = { session: TerminalSession ->
             ManagedSession(
                 id = id,
                 session = session,
-                hostProfile = profile,
-                title = profile.displayTitle,
-                protocol = profile.protocol,
+                hostProfile = redactedProfile,
+                title = redactedProfile.displayTitle,
+                protocol = redactedProfile.protocol,
                 connectionState = SessionConnectionState.CONNECTING,
                 statusNote = "Connecting…",
                 startAutoTunnels = startAutoTunnels,
+                isSavedHost = isSavedHost,
             )
         }
         return when (profile.protocol) {
@@ -332,8 +395,7 @@ class SessionRegistry internal constructor(
     }
 
     private fun onFirstConnected(managed: ManagedSession) {
-        val profile = managed.hostProfile
-        if (vault.findHost(profile.id) == null) return
+        val profile = vault.findHost(managed.hostProfile.id) ?: return
         scope.launch {
             try {
                 vault.markHostConnected(profile.id, System.currentTimeMillis())
@@ -359,6 +421,9 @@ class SessionRegistry internal constructor(
                 statusNote = if (it.isDisconnected) it.statusNote else endReason(it, isClean),
                 needsAttention = !isClean,
                 cleanExit = isClean,
+                sshTransport = null,
+                moshTransport = null,
+                statusJob = null,
             )
         } ?: return
         before.statusJob?.cancel()
@@ -397,18 +462,9 @@ class SessionRegistry internal constructor(
     }
 
     private fun showActiveSession() {
-        val view = attachedView ?: return
+        val host = attachedHost ?: return
         val session = activeSession?.session ?: return
-        try {
-            view.attachSession(session)
-            view.onScreenUpdated()
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Couldn't show the session", e)
-        }
-        // Without the focus the view gets neither touches nor the keyboard.
-        view.isFocusable = true
-        view.isFocusableInTouchMode = true
-        view.requestFocus()
+        host.show(session)
     }
 
     private inline fun forEachLiveMosh(action: (MoshSspTransport) -> Unit) {
@@ -421,14 +477,16 @@ class SessionRegistry internal constructor(
     private inner class Client : TerminalSessionClient {
 
         override fun onTextChanged(changedSession: TerminalSession) {
-            if (changedSession === activeSession?.session) attachedView?.onScreenUpdated()
+            if (changedSession === activeSession?.session) attachedHost?.onScreenUpdated()
         }
 
         override fun onSessionFinished(finishedSession: TerminalSession) = onFinished(finishedSession)
 
         override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
-            // Servers can ask for it as well (OSC 52): not from a tab that nobody is looking at.
+            // Servers can ask for it as well (OSC 52): only from the active tab while a terminal
+            // view is attached in an unlocked foreground app (never behind VaultLockScreen or hidden).
             if (session !== activeSession?.session) return
+            if (attachedHost == null || !isVaultUnlocked() || !isAppForeground()) return
             appContext?.let { copyText(it, text) }
         }
 
@@ -464,13 +522,15 @@ class SessionRegistry internal constructor(
         override fun logVerbose(tag: String?, message: String?) = log(Log.VERBOSE, tag, message)
 
         override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {
-            Log.e(tag, message, e)
+            if (!isDebug) return
+            writeLog(Log.ERROR, tag, sanitizeEmulatorLog(message), e)
         }
 
         override fun logStackTrace(tag: String?, e: Exception?) = logStackTraceWithMessage(tag, "Stacktrace", e)
 
         private fun log(priority: Int, tag: String?, message: String?) {
-            Log.println(priority, tag, message.orEmpty())
+            if (!isDebug) return
+            writeLog(priority, tag, sanitizeEmulatorLog(message), null)
         }
     }
 
@@ -489,6 +549,59 @@ class SessionRegistry internal constructor(
             active > closed -> active - 1
             else -> active
         }
+    }
+}
+
+internal interface TerminalHost {
+    fun show(session: TerminalSession)
+    fun onScreenUpdated()
+}
+
+private class AndroidTerminalHost(private val view: TerminalView) : TerminalHost {
+    override fun show(session: TerminalSession) {
+        try {
+            view.attachSession(session)
+            view.onScreenUpdated()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Couldn't show the session", e)
+        }
+        // Without the focus the view gets neither touches nor the keyboard.
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.requestFocus()
+    }
+
+    override fun onScreenUpdated() {
+        view.onScreenUpdated()
+    }
+}
+
+private fun isProcessInForeground(): Boolean {
+    val started = runCatching {
+        ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }.getOrDefault(false)
+    if (!started) return false
+    val coveredByLock = runCatching { AppRuntime.vaultAutoLock.isUnlockDue.value }.getOrDefault(false)
+    if (coveredByLock) return false
+    return runCatching { AppRuntime.powerMonitor.isEffectivelyForeground.value }.getOrDefault(true)
+}
+
+private const val OSC52_INVALID_LOG_PREFIX = "OSC Manipulate selection, invalid string"
+
+private fun sanitizeEmulatorLog(message: String?): String {
+    val text = message.orEmpty()
+    return if (text.startsWith(OSC52_INVALID_LOG_PREFIX)) {
+        "$OSC52_INVALID_LOG_PREFIX (redacted)"
+    } else {
+        text
+    }
+}
+
+private fun logToAndroid(priority: Int, tag: String?, message: String?, error: Throwable?) {
+    if (error != null) {
+        Log.e(tag, message, error)
+    } else {
+        Log.println(priority, tag, message.orEmpty())
     }
 }
 

@@ -16,8 +16,10 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.AssumptionViolatedException
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -37,7 +39,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-/** Talks to an sshd that it starts for itself on the machine that runs the tests; skipped where there is none. */
+/** Talks to an sshd that it starts for itself; skips locally when absent, fails in CI. */
 class SshRealServerIntegrationTest {
 
     @get:Rule
@@ -52,7 +54,10 @@ class SshRealServerIntegrationTest {
 
     @Before
     fun startServer() {
-        assumeTrue(File(SSHD).canExecute() && File(SFTP_SERVER).canExecute())
+        checkSshServerPrerequisite(
+            File(SSHD).canExecute() && File(SFTP_SERVER).canExecute(),
+            "Missing executable $SSHD or $SFTP_SERVER",
+        )
         val hostKey = temp.newFile("host_key").apply {
             writeText(SshKeyManager.generateKey("host", KeyAlgorithm.ED25519).privateKeyPem)
             Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-------"))
@@ -73,10 +78,14 @@ class SshRealServerIntegrationTest {
                 """.trimIndent() + "\n",
             )
         }
+        val sshdLog = temp.newFile("sshd.log")
         server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
-            .redirectErrorStream(true).redirectOutput(temp.newFile("sshd.log")).start()
+            .redirectErrorStream(true).redirectOutput(sshdLog).start()
         awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !server.isAlive }
-        assumeTrue("sshd doesn't run without root here", server.isAlive)
+        checkSshServerPrerequisite(
+            server.isAlive,
+            if (server.isAlive) "" else "sshd doesn't run without root here: ${sshdLog.readText().trim()}",
+        )
 
         network = Network(port)
         profile = HostProfile(
@@ -260,9 +269,64 @@ class SshRealServerIntegrationTest {
         }
     }
 
-    private companion object {
+    internal companion object {
         const val SSHD = "/usr/sbin/sshd"
         const val SFTP_SERVER = "/usr/lib/openssh/sftp-server"
+        const val REQUIRE_REAL_SERVER_PROP = "akassh.requireRealServerTests"
         const val TIMEOUT_MS = 30_000L
+
+        internal fun checkSshServerPrerequisite(
+            available: Boolean,
+            message: String,
+            ciEnv: String? = System.getenv("CI"),
+            requireProp: String? = System.getProperty(REQUIRE_REAL_SERVER_PROP),
+        ) {
+            val required = ciEnv.equals("true", ignoreCase = true) ||
+                requireProp.equals("true", ignoreCase = true)
+            if (required) {
+                assertTrue(message, available)
+            } else {
+                assumeTrue(message, available)
+            }
+        }
+    }
+}
+
+class SshRealServerGateTest {
+
+    @Test
+    fun missingServer_failsInCi() {
+        assertThrows(AssertionError::class.java) {
+            SshRealServerIntegrationTest.checkSshServerPrerequisite(
+                available = false,
+                message = "sshd missing",
+                ciEnv = "true",
+                requireProp = null,
+            )
+        }
+    }
+
+    @Test
+    fun missingServer_failsWhenExplicitlyRequired() {
+        assertThrows(AssertionError::class.java) {
+            SshRealServerIntegrationTest.checkSshServerPrerequisite(
+                available = false,
+                message = "sshd missing",
+                ciEnv = null,
+                requireProp = "true",
+            )
+        }
+    }
+
+    @Test
+    fun missingServer_skipsLocallyWhenNotInCi() {
+        assertThrows(AssumptionViolatedException::class.java) {
+            SshRealServerIntegrationTest.checkSshServerPrerequisite(
+                available = false,
+                message = "sshd missing",
+                ciEnv = null,
+                requireProp = null,
+            )
+        }
     }
 }

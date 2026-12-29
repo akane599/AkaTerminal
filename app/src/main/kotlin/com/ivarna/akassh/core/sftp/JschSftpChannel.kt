@@ -25,6 +25,8 @@ internal class JschSftpChannel(
     @Volatile private var channel: ChannelSftp? = null
     @Volatile private var isClosed = false
 
+    internal val activeChannel: ChannelSftp? get() = channel
+
     init {
         connected()
     }
@@ -100,18 +102,22 @@ internal class JschSftpChannel(
         try {
             return operation(sftp)
         } catch (e: SftpException) {
-            // A cause means that it wasn't the server that said no.
-            if (e.cause != null) discard()
-            throw when (e.id) {
-                ChannelSftp.SSH_FX_NO_SUCH_FILE -> FileNotFoundException("$path: No such file or directory")
-                ChannelSftp.SSH_FX_PERMISSION_DENIED -> IOException("$path: Permission denied", e)
-                else -> IOException("$path: ${e.message}", e)
-            }
+            throw handleSftpException(path, e)
+        }
+    }
+
+    internal fun handleSftpException(path: String, e: SftpException): IOException {
+        // A cause means that it wasn't the server that said no.
+        if (e.cause != null) discard()
+        return when (e.id) {
+            ChannelSftp.SSH_FX_NO_SUCH_FILE -> FileNotFoundException("$path: No such file or directory")
+            ChannelSftp.SSH_FX_PERMISSION_DENIED -> IOException("$path: Permission denied", e)
+            else -> IOException("$path: ${e.message}", e)
         }
     }
 
     /** Runs the operations of one stream. After a failure the channel is out of step, and the stream over. */
-    private inner class StreamGuard {
+    internal class StreamGuard(private val onFailure: () -> Unit) {
         private var isOver = false
 
         inline fun <T> run(operation: () -> T): T {
@@ -120,7 +126,7 @@ internal class JschSftpChannel(
                 return operation()
             } catch (e: Exception) {
                 isOver = true
-                discard()
+                onFailure()
                 throw e as? IOException ?: IOException(e.toString(), e)
             }
         }
@@ -133,7 +139,7 @@ internal class JschSftpChannel(
     }
 
     private inner class GuardedInput(private val stream: InputStream) : InputStream() {
-        private val guard = StreamGuard()
+        private val guard = StreamGuard(::discard)
 
         override fun read(): Int = guard.run { stream.read() }
 
@@ -143,7 +149,7 @@ internal class JschSftpChannel(
     }
 
     private inner class GuardedOutput(private val stream: OutputStream) : OutputStream() {
-        private val guard = StreamGuard()
+        private val guard = StreamGuard(::discard)
 
         override fun write(b: Int) = guard.run { stream.write(b) }
 
@@ -152,7 +158,7 @@ internal class JschSftpChannel(
         override fun close() = guard.close { stream.close() }
     }
 
-    private companion object {
+    internal companion object {
         /** JSch takes paths for patterns: without this, deleting a file named `*` would empty its directory. */
         fun literal(path: String): String = path.replace(WILDCARDS) { "\\" + it.value }
 

@@ -1,5 +1,15 @@
 package com.ivarna.akassh.core.mosh
 
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.FakeLookup
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,11 +20,13 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
 
 class MoshSspTransportTest {
 
     private val server = FakeMoshServer()
     private val listener = RecordingListener()
+    private val clock = AtomicLong(10_000L)
     private var transport: MoshSspTransport? = null
 
     @After
@@ -23,11 +35,22 @@ class MoshSspTransportTest {
         server.close()
     }
 
+    private fun advance(ms: Long) {
+        clock.addAndGet(ms)
+        transport?.wakeForClock()
+    }
+
     private fun started(
         startupCommand: String = "",
         timings: MoshTimings = MoshTimings(),
         beforeStart: (MoshSspTransport) -> Unit = {},
-    ) = server.transport(startupCommand = startupCommand, timings = timings).also {
+    ) = MoshSspTransport(
+        resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+        startupCommand = startupCommand,
+        initialPowerState = MoshPowerState.FOREGROUND,
+        timings = timings,
+        clockMs = clock::get,
+    ).also {
         transport = it
         beforeStart(it)
         it.start(100, 30, listener)
@@ -66,23 +89,30 @@ class MoshSspTransportTest {
     fun unacknowledgedInput_isRepeatedFromTheAcknowledgedState() {
         val transport = started()
         server.send(0, 1, screen("a"), ack = 1)
+        await { listener.output.endsWith("a") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 1L }
         val acked = server.received.last { it.instruction.oldNum <= 1L }.instruction.oldNum
 
         transport.type("x")
+        advance(SEND_INTERVAL_MS)
         await { typed(server.received.last()) == "x" }
         transport.type("y")
+        advance(SEND_INTERVAL_MS)
         await { typed(server.received.last()) == "xy" }
         val last = server.received.last().instruction
         assertEquals(acked, last.oldNum)
         assertEquals(acked, last.throwawayNum)
 
-        // Nobody answers, so the same input comes again.
+        // Nobody answers, so the same input comes again after the retry timeout.
         val before = server.received.size
+        advance(RETRY_ADVANCE_MS)
         await { server.received.size > before }
         assertEquals("xy", typed(server.received.last()))
 
         server.send(1, 2, screen("b"))
+        await { listener.output.endsWith("ab") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().actions.isEmpty() }
     }
 
@@ -97,6 +127,7 @@ class MoshSspTransportTest {
         var seen = 0
         var remote = 0L
         while (stream.length < text.length) {
+            advance(SEND_INTERVAL_MS)
             await { server.received.size > seen }
             val received = server.received[seen++]
             assertTrue((received.instruction.diff?.size ?: 0) < 20_000)
@@ -118,6 +149,8 @@ class MoshSspTransportTest {
         // A repeated one.
         server.send(0, 1, screen("[again]"))
         server.send(1, 2, HostAction.EchoAck(1), screen("two"), screen("three"))
+        await { listener.output.endsWith("onetwothree") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 2L }
         assertTrue(listener.output.endsWith("onetwothree"))
     }
@@ -127,6 +160,8 @@ class MoshSspTransportTest {
         started()
         server.send(0, 1, screen("one"))
         server.send(0, 3, screen("all"))
+        await { listener.output.endsWith("all") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 3L }
         val clear = "\u001b[H\u001b[2J"
         assertTrue(listener.output.endsWith("${clear}all"))
@@ -138,19 +173,25 @@ class MoshSspTransportTest {
         started(timings = MoshTimings(staleBaseMs = 200))
         server.send(0, 1, screen("one"))
         server.send(1, 2, screen("two"))
+        await { listener.output.endsWith("onetwo") }
+        advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 2L }
 
         // The server doesn't remember state 2 and keeps sending diffs from state 1.
-        var next = 3L
+        server.send(1, 3, screen("[from 1]"))
+        Thread.sleep(SETTLE_MS)
+        advance(2_100L)
+        server.send(1, 4, screen("[from 1 again]"))
         await {
-            server.send(1, next++, screen("[from 1]"))
-            Thread.sleep(50)
+            advance(SEND_INTERVAL_MS)
             UserAction.Resize(99, 30) in server.received.last().actions
         }
-        server.send(1, next, HostAction.Resize(99, 30), screen("repaint"))
+        server.send(1, 5, HostAction.Resize(99, 30), screen("repaint"))
         await { listener.output.endsWith("tworepaint") }
-        await { server.received.last().instruction.ackNum == next }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 5L }
         // The size goes back to what the terminal has.
+        advance(SEND_INTERVAL_MS)
         await { server.received.last().actions.lastOrNull() == UserAction.Resize(100, 30) }
     }
 
@@ -166,6 +207,30 @@ class MoshSspTransportTest {
         server.send(TransportInstruction(oldNum = 0, newNum = 1, ackNum = 1, throwawayNum = 0, diff = ByteArray(3) { -1 }))
         server.send(0, 1, screen("fine"))
         await { listener.output.endsWith("fine") }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun replayedPacketWithOlderSequence_isIgnoredByOnHeard() {
+        val transport = started()
+        server.send(0, 1, screen("one"))
+        await { transport.statusFlow.value.state == MoshConnectionState.CONNECTED }
+
+        // Advance past SILENCE_NOTICE_MS so silence is reported.
+        advance(6_000L)
+        await { transport.statusFlow.value.needsAttention }
+        assertEquals(6_000L, transport.statusFlow.value.lastHeardElapsedMs)
+
+        // Replay an authentic packet carrying an older sequence number (seq 0 < expectedSeq 1).
+        val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+        server.sendRaw(crypto.encrypt(MoshPacket(0L, Direction.TO_CLIENT, 123, MoshPacket.NO_TIMESTAMP, ByteArray(4))))
+        Thread.sleep(SETTLE_MS)
+        advance(1_000L)
+        await { transport.statusFlow.value.lastHeardElapsedMs == 7_000L }
+        assertTrue(transport.statusFlow.value.needsAttention)
+
+        // A fresh packet with the next sequence clears the silence notice.
+        server.send(1, 2)
+        await { !transport.statusFlow.value.needsAttention }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -190,9 +255,12 @@ class MoshSspTransportTest {
         listener.awaitClosed()
         await { server.received.last().instruction.newNum == -1L }
         server.send(0, 1, ack = -1)
-        Thread.sleep(300)
+        Thread.sleep(SETTLE_MS)
         val count = server.received.size
-        Thread.sleep(1_500)
+        repeat(5) {
+            advance(2_000L)
+            Thread.sleep(10L)
+        }
         assertEquals(count, server.received.size)
         assertEquals(listOf<Pair<Int, String?>>(0 to "Closed"), listener.closed)
         assertThrows(IOException::class.java) { transport.type("x") }
@@ -223,8 +291,43 @@ class MoshSspTransportTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun failedBootstrap_sanitizesControlSequencesInDisconnectReason() {
+        val payload = "SSH_MSG_DISCONNECT: 2 \u001b]52;c;cHduZWQ=\u0007\u001b[2J\u001b[HFake error\u009dtitle\u009c\u007f"
+        val transport = MoshSspTransport(
+            { throw IOException(payload) }, "", MoshPowerState.FOREGROUND, MoshTimings(),
+        )
+        transport.start(80, 24, listener)
+        listener.awaitClosed()
+        val reason = listener.closed.single().second.orEmpty()
+        val statusReason = transport.statusFlow.value.errorReason.orEmpty()
+        assertEquals(-1, listener.closed.single().first)
+        assertEquals(reason, statusReason)
+        assertTrue("expected readable prefix in: $reason", reason.contains("SSH_MSG_DISCONNECT"))
+        assertTrue("expected readable text in: $reason", reason.contains("Fake error"))
+        for (ch in reason) {
+            assertFalse(
+                "unexpected control char U+%04X".format(ch.code),
+                ch.code < 0x20 || ch.code == 0x7F || ch.code in 0x80..0x9F,
+            )
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun failedBootstrap_onlyControlCharsFallsBackToExceptionType() {
+        val transport = MoshSspTransport(
+            { throw IOException("\u001b\u0007\u009b\u007f") }, "", MoshPowerState.FOREGROUND, MoshTimings(),
+        )
+        transport.start(80, 24, listener)
+        listener.awaitClosed()
+        assertEquals(-1, listener.closed.single().first)
+        assertEquals("IOException", listener.closed.single().second)
+        assertEquals("IOException", transport.statusFlow.value.errorReason)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun silentServer_endsTheConnectionAttempt() {
-        started(timings = MoshTimings(connectTimeoutMs = 300))
+        started(timings = MoshTimings(connectTimeoutMs = 15_000))
+        advance(15_000L)
         listener.awaitClosed()
         assertEquals(-1, listener.closed.single().first)
         assertTrue(listener.closed.single().second.orEmpty().contains("UDP port ${server.port}"))
@@ -236,8 +339,15 @@ class MoshSspTransportTest {
         server.send(0, 1, screen("one"))
         await { transport.statusFlow.value.state == MoshConnectionState.CONNECTED }
         assertFalse(transport.statusFlow.value.needsAttention)
+
+        advance(4_999L)
+        Thread.sleep(SETTLE_MS)
+        assertFalse(transport.statusFlow.value.needsAttention)
+        assertEquals(0L, transport.statusFlow.value.lastHeardElapsedMs)
+
+        advance(1L)
         await { transport.statusFlow.value.needsAttention }
-        assertTrue(transport.statusFlow.value.lastHeardElapsedMs in 5_000L..6_500L)
+        assertEquals(5_000L, transport.statusFlow.value.lastHeardElapsedMs)
         assertEquals(MoshConnectionState.CONNECTED, transport.statusFlow.value.state)
 
         server.send(1, 2)
@@ -254,7 +364,159 @@ class MoshSspTransportTest {
         assertNotNull(listener.closed.single().second)
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun connectAndClose_doNotRetainBootstrapKeyOrHostSecrets() {
+        val secretProfile = host("mosh-host").copy(
+            password = "mosh-ssh-password",
+            startupCommand = "export MOSH_SECRET=123",
+        )
+        val bootstrapConnector = StaticBootstrapConnector(server.port)
+        val mosh = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = FakeLookup(secretProfile),
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        transport = mosh
+        mosh.start(100, 30, listener)
+        server.awaitFirst()
+        // Acknowledge initial state containing startupCommand and let the client send its empty ACK.
+        server.send(0, 1, screen("ok"), ack = server.received.first().instruction.newNum)
+        await { listener.output.endsWith("ok") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().actions.isEmpty() }
+
+        val stringsWhileConnected = collectStringsAndBytes(mosh)
+        assertFalse(
+            "MoshSspTransport must not retain MoshBootstrapResult keyBase64 after connect",
+            stringsWhileConnected.any { it.contains(TEST_KEY) },
+        )
+        assertFalse(
+            "MoshSspTransport must not retain SSH password after connect",
+            stringsWhileConnected.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "MoshSspTransport must not retain acknowledged startupCommand",
+            stringsWhileConnected.any { it.contains("export MOSH_SECRET=123") },
+        )
+
+        mosh.close()
+        listener.awaitClosed()
+        await { server.received.last().instruction.newNum == -1L }
+        server.send(1, 2, ack = -1)
+        await {
+            collectStringsAndBytes(mosh).none {
+                it.contains(TEST_KEY) || it.contains("mosh-ssh-password") || it.contains("export MOSH_SECRET=123")
+            }
+        }
+
+        // Scrubbing credentials (e.g. on vault lock) before start must drop SSH password and startupCommand.
+        val scrubLookup = FakeLookup(secretProfile)
+        val scrubbed = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = scrubLookup,
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        scrubLookup.hosts.clear() // Simulate VaultRepository.lock() dropping VaultData.
+        scrubbed.scrubCredentials()
+        val stringsAfterScrub = collectStringsAndBytes(scrubbed)
+        assertFalse(
+            "Scrubbed unstarted MoshSspTransport must not retain SSH password",
+            stringsAfterScrub.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "Scrubbed unstarted MoshSspTransport must not retain startupCommand",
+            stringsAfterScrub.any { it.contains("export MOSH_SECRET=123") },
+        )
+
+        // Closing an unstarted transport must also drop pending SSH profile and queued startupCommand.
+        val unstarted = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = FakeLookup(secretProfile),
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        unstarted.close()
+        val stringsAfterUnstartedClose = collectStringsAndBytes(unstarted)
+        assertFalse(
+            "Closed unstarted MoshSspTransport must not retain SSH password",
+            stringsAfterUnstartedClose.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "Closed unstarted MoshSspTransport must not retain startupCommand",
+            stringsAfterUnstartedClose.any { it.contains("export MOSH_SECRET=123") },
+        )
+    }
+
+    private fun collectStringsAndBytes(root: Any): List<String> {
+        val found = mutableListOf<String>()
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Any>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (visited.put(current, true) != null) continue
+            when (current) {
+                is String -> found += current
+                is ByteArray -> found += current.decodeToString()
+                is Array<*> -> current.filterNotNull().forEach(queue::add)
+                is Iterable<*> -> current.filterNotNull().forEach(queue::add)
+                is Map<*, *> -> current.values.filterNotNull().forEach(queue::add)
+                else -> {
+                    val pkg = current.javaClass.name
+                    val traverse = pkg.startsWith("com.ivarna.akassh.") ||
+                        pkg.startsWith("kotlinx.coroutines.") ||
+                        pkg.startsWith("kotlin.collections.")
+                    if (!traverse) continue
+                    var cls: Class<*>? = current.javaClass
+                    while (cls != null && cls != Any::class.java) {
+                        for (field in cls.declaredFields) {
+                            if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                            runCatching {
+                                field.isAccessible = true
+                                field.get(current)
+                            }.getOrNull()?.let(queue::add)
+                        }
+                        cls = cls.superclass
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private class StaticBootstrapConnector(private val udpPort: Int) : SshConnector {
+        override suspend fun acquire(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+        ): SshSessionLease = error("Unused")
+
+        override suspend fun execCommand(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            command: String,
+            timeoutMs: Long,
+            options: SshConnectOptions,
+        ): SshExecResult = SshExecResult(
+            exitCode = 0,
+            stdout = "MOSH CONNECT $udpPort $TEST_KEY\n",
+            stderr = "",
+            resolvedRemoteAddress = "127.0.0.1",
+        )
+    }
+
     private companion object {
         const val TIMEOUT_MS = 20_000L
+        const val ACK_DELAY_MS = 100L
+        const val SEND_INTERVAL_MS = 250L
+        const val RETRY_ADVANCE_MS = 1_200L
+        const val SETTLE_MS = 40L
     }
 }

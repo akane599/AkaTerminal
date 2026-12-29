@@ -12,9 +12,12 @@ import com.ivarna.akassh.ui.screens.matching
 import com.ivarna.akassh.ui.screens.sortedHosts
 import com.ivarna.akassh.ui.screens.vaultAuthenticators
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** The logic behind the screens that needs no Compose. */
 class UiHelpersTest {
@@ -86,6 +89,23 @@ class UiHelpersTest {
         assertEquals(
             setOf(HostField.MOSH_PORTS),
             hostProblems(host.copy(protocol = ConnectionProtocol.MOSH), emptyList()).keys,
+        )
+    }
+
+    @Test
+    fun `secret-bearing host editor fields are not persisted in rememberSaveable`() {
+        val src = File("src/main/kotlin/com/ivarna/akassh/ui/screens/HostEditorSheet.kt").readText()
+        assertFalse(
+            "password must not use rememberSaveable",
+            Regex("""var\s+password\s+by\s+rememberSaveable\b""").containsMatchIn(src),
+        )
+        assertFalse(
+            "startupCommand can hold secrets and must not use rememberSaveable",
+            Regex("""var\s+startupCommand\s+by\s+rememberSaveable\b""").containsMatchIn(src),
+        )
+        assertTrue(
+            "startupCommand must be kept in non-saveable remember state",
+            Regex("""var\s+startupCommand\s+by\s+remember\s*\{""").containsMatchIn(src),
         )
     }
 

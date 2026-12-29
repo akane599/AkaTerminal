@@ -8,11 +8,17 @@ import com.jcraft.jsch.JSchException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class JschDialerTest {
@@ -70,5 +76,276 @@ class JschDialerTest {
             assertEquals(readAt, sockets.lastReadAtNanos)
             peer.close()
         }
+    }
+
+    @Test
+    fun `keyboard interactive prompt carries app-trusted host label and username`() {
+        var capturedHost = ""
+        var capturedUser = ""
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? = listOf("ok")
+
+            override suspend fun promptKeyboardInteractive(
+                hostLabel: String,
+                username: String,
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                capturedHost = hostLabel
+                capturedUser = username
+                return listOf("ok")
+            }
+        }
+        val profile = host("bastion", name = "Bastion Jump").copy(username = "jumpuser")
+        val prompts = AuthPrompts(profile, interaction)
+
+        val result = prompts.promptKeyboardInteractive(
+            destination = "root@prod",
+            name = "Prod Server",
+            instruction = "Password for root",
+            prompt = arrayOf("Password:"),
+            echo = booleanArrayOf(false),
+        )
+
+        assertEquals(listOf("ok"), result?.toList())
+        assertEquals("Bastion Jump", capturedHost)
+        assertEquals("jumpuser", capturedUser)
+    }
+
+    @Test
+    fun `keyboard interactive rejects excessive prompt count without calling UI`() {
+        var called = false
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                called = true
+                return List(fields.size) { "" }
+            }
+        }
+        val prompts = AuthPrompts(host("a"), interaction)
+        val many = Array(100) { "Prompt $it:" }
+        val echoes = BooleanArray(100) { false }
+
+        val result = prompts.promptKeyboardInteractive(null, "name", "instr", many, echoes)
+
+        assertNull(result)
+        assertFalse(called)
+        assertTrue(prompts.isCancelled)
+    }
+
+    @Test
+    fun `keyboard interactive bounds text lengths and strips control and bidi characters`() {
+        var capturedName = ""
+        var capturedInstruction = ""
+        var capturedFields = emptyList<KeyboardInteractiveField>()
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = null
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                capturedName = name
+                capturedInstruction = instruction
+                capturedFields = fields
+                return List(fields.size) { "x" }
+            }
+        }
+        val prompts = AuthPrompts(host("a"), interaction)
+
+        val result = prompts.promptKeyboardInteractive(
+            destination = null,
+            name = "A\u001b\u202e" + "n".repeat(1_000),
+            instruction = "Line1\nLine2\u0007\u2066" + "i".repeat(20_000),
+            prompt = arrayOf("P\u202e\u0000" + "p".repeat(1_000), "Second:"),
+            echo = booleanArrayOf(true), // shorter than prompt array
+        )
+
+        assertEquals(listOf("x", "x"), result?.toList())
+        assertTrue("name must be bounded", capturedName.length <= 256)
+        assertFalse(capturedName.contains('\u001b'))
+        assertFalse(capturedName.contains('\u202e'))
+        assertTrue("instruction must be bounded", capturedInstruction.length <= 2048)
+        assertTrue(capturedInstruction.startsWith("Line1\nLine2"))
+        assertFalse(capturedInstruction.contains('\u0007'))
+        assertFalse(capturedInstruction.contains('\u2066'))
+        assertEquals(2, capturedFields.size)
+        assertTrue("prompt label must be bounded", capturedFields[0].prompt.length <= 256)
+        assertFalse(capturedFields[0].prompt.contains('\u202e'))
+        assertFalse(capturedFields[0].prompt.contains('\u0000'))
+        assertTrue(capturedFields[0].echo)
+        assertFalse(capturedFields[1].echo)
+    }
+
+    @Test(timeout = 10_000)
+    fun `one shot server socket rejects unexpected local client and closes immediately after accept`() {
+        val expectedPort = AtomicInteger(0)
+        var acceptedCalls = 0
+        val loopback = InetAddress.getLoopbackAddress()
+        OneShotServerSocket(0, loopback, expectedPort::get) { acceptedCalls++ }.use { server ->
+            var acceptedSocket: Socket? = null
+            val acceptor = thread { acceptedSocket = server.accept() }
+
+            // Rogue local client connects with an unexpected source port: must be closed, not accepted.
+            Socket(loopback, server.localPort).use { rogue ->
+                assertEquals(-1, rogue.getInputStream().read())
+            }
+            assertEquals(0, acceptedCalls)
+
+            // Expected client binds first, publishes its port, then connects.
+            Socket().use { client ->
+                client.bind(InetSocketAddress(loopback, 0))
+                expectedPort.set(client.localPort)
+                client.connect(InetSocketAddress(loopback, server.localPort), 2_000)
+                acceptor.join()
+
+                assertEquals(1, acceptedCalls)
+                assertTrue("listening socket must close on accept", server.isClosed)
+                assertEquals(client.localPort, acceptedSocket?.port)
+                acceptedSocket?.close()
+            }
+        }
+    }
+
+    @Test
+    fun `multi record DNS connect stays within single overall connectTimeoutMs deadline`() {
+        val addresses = arrayOf(
+            InetAddress.getByName("192.0.2.1"),
+            InetAddress.getByName("192.0.2.2"),
+            InetAddress.getByName("192.0.2.3"),
+            InetAddress.getByName("192.0.2.4"),
+        )
+        var nowNanos = 0L
+        val recordedTimeouts = mutableListOf<Int>()
+        val factory = TrackingSocketFactory(
+            connectTimeoutMs = 10_000,
+            resolveAddresses = { addresses },
+            openSocket = {
+                object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        recordedTimeouts += timeout
+                        nowNanos += timeout * 1_000_000L
+                        throw SocketTimeoutException("blackholed")
+                    }
+                }
+            },
+            nanoTime = { nowNanos },
+        )
+
+        val failure = runCatching { factory.createSocket("multi.example.com", 22) }.exceptionOrNull()
+
+        assertTrue("expected SocketTimeoutException, got $failure", failure is SocketTimeoutException)
+        assertTrue(
+            "total connect timeout ${recordedTimeouts.sum()} ms exceeded 10_000 ms budget ($recordedTimeouts)",
+            recordedTimeouts.sum() <= 10_000,
+        )
+        assertTrue("expected all addresses to get a share of the budget", recordedTimeouts.size == 4)
+    }
+
+    @Test
+    fun `blackholed first DNS record does not starve second record within connectTimeoutMs`() {
+        val first = InetAddress.getByName("192.0.2.1")
+        val second = InetAddress.getByName("192.0.2.2")
+        var nowNanos = 0L
+        val attempted = mutableListOf<Pair<InetAddress, Int>>()
+        val factory = TrackingSocketFactory(
+            connectTimeoutMs = 10_000,
+            resolveAddresses = { arrayOf(first, second) },
+            openSocket = {
+                object : Socket() {
+                    private var connectedAddr: InetAddress? = null
+
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        val addr = (endpoint as InetSocketAddress).address
+                        attempted += addr to timeout
+                        if (addr == first) {
+                            nowNanos += timeout * 1_000_000L
+                            throw SocketTimeoutException("AAAA blackholed")
+                        }
+                        connectedAddr = addr
+                    }
+
+                    override fun getInetAddress(): InetAddress? = connectedAddr
+                }
+            },
+            nanoTime = { nowNanos },
+        )
+
+        factory.createSocket("dualstack.example.com", 22)
+
+        assertEquals(listOf(first, second), attempted.map { it.first })
+        assertTrue("first attempt should leave budget for second: $attempted", attempted[0].second < 10_000)
+        assertTrue("second attempt should still have positive timeout: $attempted", attempted[1].second > 0)
+        assertEquals("192.0.2.2", factory.remoteAddress)
+    }
+
+    @Test
+    fun `auth prompts clears password on read, handles empty KBI, and suppresses prompts after cancel`() {
+        var passwordCalls = 0
+        var kbiCalls = 0
+        var nextPassword: String? = "s3cr3t"
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? {
+                passwordCalls++
+                return nextPassword
+            }
+
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                kbiCalls++
+                return fields.map { if (it.echo) "visible" else "hidden" }
+            }
+        }
+        val prompts = AuthPrompts(host("prod", name = "Prod"), interaction)
+
+        // Password prompt stores password once and clears it on getPassword().
+        assertTrue(prompts.promptPassword("Password:"))
+        assertEquals("s3cr3t", prompts.password)
+        assertNull("getPassword must clear stored secret after one read", prompts.password)
+        assertFalse(prompts.isCancelled)
+
+        // Empty keyboard-interactive challenge returns emptyArray without invoking UI.
+        val emptyReply = prompts.promptKeyboardInteractive(null, "Banner", "Welcome", emptyArray(), booleanArrayOf())
+        assertEquals(0, emptyReply?.size)
+        assertEquals(0, kbiCalls)
+
+        // Multi-field KBI preserves echo flags.
+        val kbiReply = prompts.promptKeyboardInteractive(
+            null, "2FA", "Verify", arrayOf("Code:", "PIN:"), booleanArrayOf(true, false),
+        )
+        assertEquals(listOf("visible", "hidden"), kbiReply?.toList())
+        assertEquals(1, kbiCalls)
+
+        // Cancelling once sets isCancelled and suppresses all subsequent password/KBI prompts.
+        nextPassword = null
+        assertFalse(prompts.promptPassword("Retry:"))
+        assertTrue(prompts.isCancelled)
+        assertEquals(2, passwordCalls)
+
+        assertFalse(prompts.promptPassword("Should not ask again:"))
+        assertNull(prompts.promptKeyboardInteractive(null, "2FA", "Verify", arrayOf("Code:"), booleanArrayOf(true)))
+        assertEquals(2, passwordCalls)
+        assertEquals(1, kbiCalls)
     }
 }

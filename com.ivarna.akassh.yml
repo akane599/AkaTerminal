@@ -1,0 +1,27 @@
+Categories:
+  - Connectivity
+  - Development
+  - System
+License: GPL-3.0-only
+AuthorName: akane599
+AuthorWebSite: https://github.com/akane599
+SourceCode: https://github.com/akane599/AkaSSH
+IssueTracker: https://github.com/akane599/AkaSSH/issues
+
+AutoName: AkaSSH
+
+RepoType: git
+Repo: https://github.com/akane599/AkaSSH
+
+Builds:
+  - versionName: '0.1.0'
+    versionCode: 1
+    commit: v0.1.0
+    subdir: app
+    gradle:
+      - yes
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: '0.1.0'
+CurrentVersionCode: 1

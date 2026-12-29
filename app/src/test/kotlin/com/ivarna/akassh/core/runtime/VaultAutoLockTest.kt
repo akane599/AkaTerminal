@@ -109,4 +109,37 @@ class VaultAutoLockTest {
         assertEquals(1, locks)
         assertFalse(autoLock.isUnlockDue.value)
     }
+
+    @Test
+    fun `backgrounding while unlock is already due locks immediately once transfer ends`() = runTest {
+        val autoLock = autoLock()
+        transfers.value = 1
+        autoLock.onBackground()
+        advanceTimeBy(30_000)
+        autoLock.onForeground()
+        assertTrue(autoLock.isUnlockDue.value)
+        assertEquals(0, locks)
+
+        // Pressing Back on the lock screen must not grant another 30s grace period.
+        autoLock.onBackground()
+        advanceTimeBy(1_000)
+        transfers.value = 0
+        runCurrent()
+
+        assertEquals(1, locks)
+        assertFalse(autoLock.isUnlockDue.value)
+    }
+
+    @Test
+    fun `authenticating before onForeground clears stale background timestamp`() = runTest {
+        val autoLock = autoLock()
+        autoLock.onBackground()
+        sleptMs = 35_000
+        // ConfirmDeviceCredentialActivity can deliver onAuthenticationSucceeded before onStart/onForeground.
+        autoLock.onAuthenticated()
+        autoLock.onForeground()
+
+        assertEquals(0, locks)
+        assertFalse(autoLock.isUnlockDue.value)
+    }
 }

@@ -1,6 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,12 +37,14 @@ import com.ivarna.akassh.core.terminal.TerminalFont
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.SectionLabel
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.CodeStyle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -135,16 +136,19 @@ private fun FontSizeTile() {
 @Composable
 private fun FontTile() {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
-    var customFont by remember { mutableStateOf(TerminalFont.customName(context)) }
+    var customFont by remember { mutableStateOf(TerminalFont.customName(appContext)) }
     var isBusy by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         isBusy = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) { TerminalFont.import(context, uri) }
+            val result = withContext(Dispatchers.IO) {
+                TerminalFont.import(appContext, uri) { !isActive }
+            }
             isBusy = false
-            customFont = TerminalFont.customName(context)
+            customFont = TerminalFont.customName(appContext)
             val message = when (result) {
                 TerminalFont.ImportResult.Ok -> R.string.terminal_settings_font_ok
                 TerminalFont.ImportResult.Unreadable -> R.string.terminal_settings_font_unreadable
@@ -169,11 +173,12 @@ private fun FontTile() {
         AkaButton(
             stringResource(R.string.terminal_settings_font_choose),
             onClick = {
-                try {
-                    picker.launch(FontMimeTypes)
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, "No app can open files on this device", Toast.LENGTH_SHORT).show()
-                }
+                SafFileHelper.launchSafPicker(
+                    launch = { picker.launch(FontMimeTypes) },
+                    onActivityNotFound = {
+                        Toast.makeText(context, "No app can open files on this device", Toast.LENGTH_SHORT).show()
+                    },
+                )
             },
             enabled = !isBusy,
             kind = AkaButtonKind.SECONDARY,
@@ -185,9 +190,9 @@ private fun FontTile() {
                 onClick = {
                     isBusy = true
                     scope.launch {
-                        withContext(Dispatchers.IO) { TerminalFont.reset(context) }
+                        withContext(Dispatchers.IO) { TerminalFont.reset(appContext) }
                         isBusy = false
-                        customFont = null
+                        customFont = TerminalFont.customName(appContext)
                     }
                 },
                 enabled = !isBusy,

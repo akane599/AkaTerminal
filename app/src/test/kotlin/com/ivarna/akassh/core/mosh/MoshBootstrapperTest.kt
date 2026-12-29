@@ -128,6 +128,41 @@ class MoshBootstrapperTest {
         assertTrue(failure(3, "hello", "").endsWith("exit status 3"))
     }
 
+    @Test
+    fun bootstrap_sanitizesControlSequencesAndBoundsRemoteStderr() {
+        fun failure(exitCode: Int, stderr: String): String =
+            assertThrows(MoshBootstrapException::class.java) {
+                bootstrap(FakeConnector(SshExecResult(exitCode, "", stderr, "192.0.2.7")))
+            }.message.orEmpty()
+
+        val payload = "\u001b]52;c;cHduZWQ=\u0007\u001b[2J\u001b[HFake error\u009dtitle\u009c\u0000\u007f"
+        val message = failure(1, payload)
+        assertTrue("expected readable text in: $message", message.contains("Fake error"))
+        assertNoControlChars(message)
+
+        val onlyControls = failure(42, "\u001b\u0007\u009b\u007f\r\n")
+        assertTrue("expected exit status fallback in: $onlyControls", onlyControls.endsWith("exit status 42"))
+        assertNoControlChars(onlyControls)
+
+        val longStderr = "x".repeat(2_000)
+        val bounded = failure(1, longStderr)
+        assertTrue("expected bounded message length, was ${bounded.length}", bounded.length <= 600)
+
+        val badCommandMessage = assertThrows(MoshBootstrapException::class.java) {
+            MoshBootstrapper.buildServerCommand(profile.copy(moshServerCommand = "mosh\u001b]52;c;cHduZWQ=\u0007"))
+        }.message.orEmpty()
+        assertNoControlChars(badCommandMessage)
+    }
+
+    private fun assertNoControlChars(text: String) {
+        for (ch in text) {
+            assertFalse(
+                "unexpected control char U+%04X in: %s".format(ch.code, text),
+                ch.code < 0x20 || ch.code == 0x7F || ch.code in 0x80..0x9F,
+            )
+        }
+    }
+
     private fun bootstrap(connector: SshConnector) = runBlocking {
         MoshBootstrapper.bootstrap(connector, profile, NoHosts, NoInteraction, SshConnectOptions())
     }

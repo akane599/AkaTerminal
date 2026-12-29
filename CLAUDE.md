@@ -1,45 +1,56 @@
-# CLAUDE.md — FluxLinux (ubuntufied fork)
+# CLAUDE.md — AkaSSH
 
-AkaTerminal (package com.ivarna.fluxlinux): runs Ubuntu 26.04 on Android (PRoot, no root; chroot with root): a terminal first, plus an optional XFCE desktop over Termux-X11 with PulseAudio. This fork is Ubuntu-first and terminal-first: setup installs a terminal-only Ubuntu by default (the desktop is a setup switch or a later add-on) and opening the app shows its terminal; other distros' code and existing installs remain but aren't in the main UI.
-Android, developed on Ubuntu from the CLI.
+AkaSSH (`com.ivarna.akassh`, `v0.1.0`, `versionCode = 1`) is a standalone, pure-JVM/Kotlin Android client for **SSH**, **Mosh**, **SFTP**, and **TCP port forwarding** (`-L`, `-R`, `-D`), paired with a vendored pure-Java Termux terminal emulator (`:terminal-emulator`) and Jetpack Compose UI.
 
-- Origin: fork of abhay-byte/fluxlinux (origin = akane599/AkaTerminal) @ 7f6e61d · Integration branch: main
-- Language: mixed — Kotlin (:app is all Kotlin; Java only in :termux-x11, :terminal-emulator, :stub) + C/CMake (:termux-x11 X server) · UI: Compose (+7 XML layouts) · screenshot tests: compose-preview (ivarna flavor)
-- JDK target 17 · Gradle 8.14 · AGP 8.7.3 · Kotlin 2.0.20 · compileSdk 36 · targetSdk 36 · minSdk 26
-- Modules: :app :termux-x11 :terminal-emulator :stub · Architecture: single-activity Compose, no DI framework · DI/DB/Net: none / none / okhttp
-- Flavors (dimension `store`): `ivarna` = com.ivarna.fluxlinux (F-Droid/GitHub, arm64-v8a only) · `zenithblue` = com.zenithblue.fluxlinux (Play) · Launcher: .MainActivity
-- Baseline: build ok (ivarnaDebug) · 961 unit tests, 0 failures (feat/terminal-first @ 1069821, 2026-11-05)
+## Stack & Structure
+- **Toolchain:** JDK 17 · Gradle `8.14` · AGP `8.7.3` · Kotlin `2.0.20` · `compileSdk = 36` · `buildToolsVersion = "36.0.0"` · `targetSdk = 36` · `minSdk = 26`
+- **Pure JVM:** No NDK, no JNI/C++, no git submodules, no product flavors (`debug` and `release` only), no DI framework, no Room/SQLite database, no analytics/HTTP backend.
+- **Modules (`settings.gradle.kts`):**
+  - `:app` (`app/src/main/kotlin/com/ivarna/akassh/`) — Kotlin + Jetpack Compose (Material 3 dark-only Akane-iro theme), single activity `MainActivity`, foreground service `ConnectionService`.
+  - `:terminal-emulator` (`terminal-emulator/src/main/java/com/termux/terminal/`) — Vendored `termux-app` v0.118.0 pure-Java terminal emulator adapted to `TerminalTransport`.
+- **Key dependencies (`gradle/libs.versions.toml`):** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.85`, `com.github.termux.termux-app:terminal-view:v0.118.0` (JitPack scoped to that group only), `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, `androidx.biometric:1.1.0`.
 
-## How work flows here
-- For ongoing multi-session work, read PROGRESS.md at the repo root before planning, and update it at milestones. Its decision log is append-only (one line each).
-- Big or multi-step changes: plan first (plan mode for anything architectural), split the work by file ownership, run independent parts as parallel subagents, then integrate, review and verify in the main session.
-- Reviews: an independent review (a fresh subagent given the diff, not your conclusions) for meaningful behaviour changes before merging; validate each finding by reading the code path before fixing. Checklist: `.claude/references/android-bug-checklist.md`.
-- Bug fixes start from a test that reproduces the bug where feasible.
-- Conventions live in `.claude/rules/` (some load only for matching paths). Project map: `.claude/.codebase-info/`; refresh it when flows or file locations change.
-- Skills here: `compose-design` (UI work), `full-repo-audit` then `audit-remediate` (whole-repo audit and fixes).
-- Personal preferences go to auto memory ("remember that …"); lasting repo facts go here or in `.claude/rules/`.
+## Architecture Map (`:app`)
+- `core/runtime/` — `AppRuntime` process-wide wiring, `SshInteractionBridge` (serialized UI prompt bridge), `VaultAutoLock` (30 s `elapsedRealtime` grace timer).
+- `core/vault/` — `VaultCrypto` (`AndroidKeyStore` AES-256-GCM alias `AkaSshVaultMasterKey`), `VaultRepository` (atomic `.tmp` + `fsync` + move to `filesDir/vault/vault.enc`), `VaultModels` (secret-redacting `toString()`), `SshKeyManager`, `SshConfigParser`.
+- `core/ssh/` — `CryptoBootstrap` (appends full `BouncyCastleProvider` last without shadowing Conscrypt/Keystore), `HostKeyVerifier` / `TofuHostKeyRepository` (`StrictHostKeyChecking=yes` bound to canonical `host:port`), `JschDialer` (single-hop + ProxyJump), `SshConnectionManager` (refcounted leases + `isolated = true` bypass), `SshShellTransport`.
+- `core/mosh/` — Pure-Kotlin Mosh SSP v2: `MoshBootstrapper`, `MoshCrypto` (AES-128-OCB3), `MoshFragmenter` (zlib 4 MB cap), `MoshProtobuf`, `MoshSspTransport` (roaming UDP + background Eco modes).
+- `core/tunnel/` — `TunnelManager`, `JschForwarder` (`-L`/`-R`/`-D` defaulting blank bind to `127.0.0.1`), `Socks5Server` (RFC 1928 CONNECT).
+- `core/sftp/` — `SftpClient` / `SftpSession` (symlink-safe delete, staged `0600` overwrite, 512 KB text preview), `JschSftpChannel` (glob escaping, discard-on-error), `SftpPaths`.
+- `core/terminal/`, `core/service/`, `core/power/` — `SessionRegistry` (up to 12 tabs), `TerminalFont`, `TerminalWakeLock`, `ConnectionService` (`specialUse`, `exported="false"`), `PowerAndNetworkMonitor`.
+- `ui/` — Compose screens (`Hosts`, `Tunnels`, `Keys`, `Settings`, `Terminal`, `SFTP`, `TerminalSettings`, `KnownHosts`, `VaultLockScreen`), `SshPromptDialogs`, terminal gesture/clipboard/link/extra-keys helpers, Akane-iro theme.
+
+## Security & Reliability Invariants
+- **Vault & backups:** Never weaken `allowBackup="false"` or add anything other than `akassh_terminal_prefs.xml` to `backup_rules.xml` / `data_extraction_rules.xml`. Never overwrite an unreadable/corrupt `vault.enc`.
+- **Fail-closed when locked:** `KnownHostsStore` throws `VaultLockedException` while locked; `SshPromptHost` stays suppressed when `VaultLockScreen` covers the UI.
+- **Provider precedence:** Always append `BouncyCastleProvider` last; never insert it ahead of Android's Conscrypt or `AndroidKeyStore`.
+- **Credential hygiene:** Zero transient key/passphrase byte arrays, remove JSch identities after dialing, never log secrets in `toString()` or exceptions, and never commit `keystore.properties`.
+- **Lint & tests:** `app/build.gradle.kts` enables `lint { checkReleaseBuilds = true; abortOnError = true }`. Do not suppress lint warnings or weaken tests to make checks pass.
 
 ## Commands
-- There is no plain `Debug` variant: always name a flavor. Build: `bash .claude/scripts/gradle-check.sh :app:assembleIvarnaDebug` · Unit: `:app:testIvarnaDebugUnitTest` · Lint: `:app:lintIvarnaDebug`
-- CI (GitHub Actions): `.github/workflows/ci.yml` runs on pushes to main and PRs (shell tests, unit tests, lint, screenshot validation, ivarna debug build); shared setup (NDK, CMake, termux-x11 submodules, host bootstrap) is `.github/actions/setup-build`. APKs on demand: Actions → Build APKs (`build-apk.yml`, debug and/or release as run artifacts). Its release APK is signed only when the `RELEASE_KEYSTORE_BASE64` / `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD` secrets exist (the user sets them); published releases are still cut locally per `.claude/rules/release.md`.
-- Screenshots: `:app:updateIvarnaDebugScreenshotTest` (write refs to `app/src/screenshotTestIvarnaDebug/reference`) · `:app:validateIvarnaDebugScreenshotTest` (diff). Previews live in `app/src/screenshotTest/` (`@PreviewTest`, fake state only); plugin `com.android.compose.screenshot` 0.0.1-alpha10 (alpha11+ need Kotlin ≥2.2). The update task only writes PNGs whose hash changed; when a preview's name or size params change, delete the old-hash PNG by hand (`git rm`) or validate keeps the stale one.
-- Shell tests: `for f in app/src/test/shell/*.sh; do sh "$f" app/src/main/assets; done` (each needs the assets dir argument).
-- Device: `./gradlew :app:installIvarnaDebug -q && adb shell am start -n com.ivarna.fluxlinux/.MainActivity` · logs: `adb logcat -d --pid=$(adb shell pidof -s com.ivarna.fluxlinux) | tail -80`
-- Emulator: `emulator -avd pixel-api35 -no-window -no-audio &` then `adb wait-for-device shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'` (ivarna ships arm64-v8a host binaries only; x86_64 emulators run them via native bridge)
-- No-KVM host (current VM, temporary): instead of the emulator, use the `redroid` Docker container (Android 15 x86_64, adb `emulator-5554` / `127.0.0.1:5555`, drive it through mobile-mcp (`.mcp.json`)). Its image sets `ro.dalvik.vm.native.bridge=libnb.so` but ships no libnb or arm64 linker, so the arm64 host binaries can't run there: host setup fails (`libbash.so: syntax error`) and the PRoot/desktop runtime can only be verified on a real arm64 device. Kotlin UI, the DocumentsProvider and `~/storage` links can be checked with a staged fake rootfs. If it's stopped, run `docker start redroid` then `adb connect 127.0.0.1:5555`
-- Real device: an arm64 phone (SM-S938B, Android 17, rooted with KernelSU) is sometimes attached, as adb serial `emulator-5554` or over the network through Tailscale (node `sm-s938b`, `100.69.93.78:5555`). Check `adb devices -l` for the model before assuming redroid. The user often drives Claude from that phone (Termux, or the Claude app), so don't drive its UI while one of those has focus; ask them to tap through and monitor via adb. The phone runs a release build signed with the user's key: send signed `assembleIvarnaRelease` APKs for tests. Release builds aren't debuggable, and a debug APK (for `run-as`) can't update the release install; uninstalling wipes app data, so ask first. The chroot Ubuntu is the user's daily runtime (KernelSU `su` sits in that session's path; PRoot has no su). Install with `adb -s 100.69.93.78:5555 install -r <apk>` (keeps data; it closes the app's open sessions, so check `ps -A` for the app's children first). Phone not on adb: Taildrop `tailscale file cp <apk> sm-s938b:` (untested since the phone moved to the `io.github.bropines.tailscaled` client); the user installs it and reports back. The phone's other tailnet node `haven-tail` is the Haven SSH app's own connection and refuses Taildrop; `akadroid` was the old official app's node.
-- Inspect the guest rootfs read-only from the host: push a script to `/data/local/tmp` and run `adb shell 'cat /data/local/tmp/x.sh | run-as com.ivarna.fluxlinux sh'` with relative paths (Ubuntu rootfs: `files/usr/var/lib/proot-distro/containers/ubuntu/rootfs`). Inline `$PWD`/`$VAR` would be expanded on the wrong side.
-  The Ubuntu chroot rootfs is `/data/local/tmp/chrootUbuntu` (root-owned, `run-as` can't read it). The Ubuntu guest user is `akane` in both runtimes.
-- The Bash tool runs zsh: unquoted `$VAR` isn't word-split and bare `=====` words fail. Wrap multi-step pipelines in `bash -c '…'`, or use scratchpad bash scripts. Quote globs meant for other tools (`--include='*.kt'`); unquoted, zsh fails with "no matches found".
-- Fresh checkout prerequisites (the build fails without them):
-  - termux-x11 C sources: `git submodule update --init --depth 1 -- $(git config -f .gitmodules --get-regexp 'submodule\.termux-x11.*\.path' | awk '{print $2}')`. Skip `native/termux-packages`, which is huge and only needed to rebuild debs.
-  - Host bootstrap (gitignored, ~124 MB, built from the tracked `native/output/<appId>/*.deb`): `python3 scripts/assemble_bootstrap.py --package-name <appId> --mode full && bash scripts/verify_bootstrap.sh <appId>`. `:app:packageHostAssets<Flavor>` fails closed without it.
-  - Repo-local git identity, or commits from worktrees fail: `git config user.name akane && git config user.email hackistek@gmail.com`
-- Worktrees don't get the gitignored host inputs (`app/src/ivarna/assets/bootstrap.tar`, and `native/bootstrap/<appId>/` with its `root/` tree, which `:app:packageHostAssets<Flavor>` reads even for unit tests) or the termux-x11 sources, so builds fail: run `bash .claude/scripts/setup-worktree.sh` inside the worktree (copies the first, inits the second as below). Each worktree build costs ~1–2 GB of disk. The Agent tool's `isolation: "worktree"` branches from `main`, not the current branch: tell the agent to `git reset --hard <commit>` first (nothing is lost, it's a fresh tree).
-- Manual worktrees: initialise termux-x11 submodules with per-command `git -c submodule.<name>.url=<main>/.git/modules/<name>`, never `git config submodule.*.url`, which rewrites the shared `.git/config`. Remove worktrees with `git worktree remove --force --force` once their branch is merged (git refuses worktrees with submodules). Their dirty submodule sources are the build's own patches, same as in the main checkout.
-- Release: follow `.claude/rules/release.md` (read it before starting). F-Droid metadata: `com.ivarna.fluxlinux.yml` (UpdateCheckMode: Tags).
+Set `ANDROID_HOME` to the Android SDK path (e.g. `ANDROID_HOME=/home/akane/Android/Sdk`) and run from the repository root:
 
-## Parallel execution
-- Run independent work (implementation, research, reviews, checks) concurrently; serialize only real dependencies and shared resources (same files, the git index, the device, build outputs).
-- Give each parallel agent explicit file ownership. Agents sharing one checkout (no worktree) must not run the full unit suite at the same time, because they collide on `app/build/test-results`. The main session runs the final verification alone and commits explicit paths, never `git commit -a`.
-- Gradle limits are in `.claude/rules/android-build.md` (2 commands, `--max-workers=4`).
+```sh
+# Unit & real-server integration tests (sshd + mosh-server run automatically when installed)
+./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest
+
+# Android Lint across both modules
+./gradlew :app:lintDebug :terminal-emulator:lintDebug
+
+# Debug and R8-minified release APKs
+./gradlew :app:assembleDebug :app:assembleRelease
+
+# Compact log wrapper (preserves exit code, saves full log to .claude/logs/)
+bash .claude/scripts/gradle-check.sh :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest
+```
+
+- **Install & launch debug build on device:**
+  `./gradlew :app:installDebug && adb shell am start -n com.ivarna.akassh/.MainActivity`
+- **CI (`.github/workflows/ci.yml`):** Runs `:app:testDebugUnitTest`, `:terminal-emulator:testDebugUnitTest`, `:app:lintDebug`, `:terminal-emulator:lintDebug`, `:app:assembleDebug`, and `:app:assembleRelease` with `openssh-server` and `mosh` installed. On-demand APK builds live in `.github/workflows/build-apk.yml`.
+- **Release & metadata:** F-Droid recipe is `com.ivarna.akassh.yml`, store metadata is in `fastlane/metadata/android/en-US/`, and launcher bitmap icons are regenerated via `python3 scripts/render_launcher_icon.py`.
+
+## Workflow Conventions
+- Write or update a reproducing unit test for every bug fix where feasible.
+- Give parallel agents explicit, disjoint file ownership; never run concurrent Gradle builds inside the same working directory.
+- Commit explicit file paths (never `git commit -a`).
+- Run the full unit test, lint, and build suite before finalizing changes.

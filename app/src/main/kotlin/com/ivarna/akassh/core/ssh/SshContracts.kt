@@ -46,6 +46,18 @@ interface SshInteraction {
         instruction: String,
         fields: List<KeyboardInteractiveField>,
     ): List<String>?
+
+    /**
+     * Return answers matching [fields] size, or null if cancelled, carrying the app-trusted
+     * [hostLabel] and [username] of the server that sent the challenge.
+     */
+    suspend fun promptKeyboardInteractive(
+        hostLabel: String,
+        username: String,
+        name: String,
+        instruction: String,
+        fields: List<KeyboardInteractiveField>,
+    ): List<String>? = promptKeyboardInteractive(name, instruction, fields)
 }
 
 /**

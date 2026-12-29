@@ -1,7 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.Context
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -44,15 +42,18 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.ImportedConfigEntry
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshConfigImport
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshConfigWarning
-import com.ivarna.akassh.ui.components.LabeledField
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaFormDialog
+import com.ivarna.akassh.ui.components.aka.AkaTextField
+import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.CodeStyle
@@ -111,10 +112,12 @@ private fun ConfigSource(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) load { readConfig(context, uri) }
+        if (uri != null) {
+            load { SafFileHelper.readBoundedUtf8Text(context, uri, SafFileHelper.MAX_SSH_CONFIG_BYTES) }
+        }
     }
 
-    FormDialog(title = "Import SSH config", onClose = onDismiss) { padding ->
+    AkaFormDialog(title = "Import SSH config", onClose = onDismiss) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -131,13 +134,18 @@ private fun ConfigSource(
             AkaButton(
                 "Choose file",
                 // The file has no extension, so providers report all kinds of types for it.
-                onClick = { filePicker.launch(arrayOf("*/*")) },
+                onClick = {
+                    launchConfigFilePicker(
+                        launch = { filePicker.launch(arrayOf("*/*")) },
+                        onNoFilePicker = { error = it },
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
                 icon = Icons.Sharp.FileUpload,
                 enabled = !isBusy,
                 kind = AkaButtonKind.SECONDARY,
             )
-            LabeledField(
+            AkaTextField(
                 label = "Config text",
                 value = pasted,
                 onValueChange = onPastedChange,
@@ -174,12 +182,16 @@ private fun ConfigPreview(
     val entries = import.entries
     var picked by remember(import) { mutableStateOf(entries.map { it.host.id }.toSet()) }
     var defaultUsername by remember(import) { mutableStateOf("") }
+    // Port forwards (especially -R or 0.0.0.0 from Host *) require explicit opt-in.
+    var importTunnels by remember(import) { mutableStateOf(false) }
 
     val included = withJumpHosts(entries, picked)
     val chosen = entries.filter { it.host.id in included }
     val hosts = chosen.map { it.host.withDefaultUsername(defaultUsername) }
+    val tunnelsToImport = selectImportedTunnels(chosen, importTunnels)
+    val availableTunnelCount = chosen.sumOf { it.tunnels.size }
 
-    FormDialog(
+    AkaFormDialog(
         title = "Choose hosts",
         onClose = onBack,
         closeIcon = Icons.AutoMirrored.Sharp.ArrowBack,
@@ -193,8 +205,8 @@ private fun ConfigPreview(
                     .padding(AkaSpacing.lg),
             ) {
                 AkaButton(
-                    "Import ${countLabel(hosts.size, "host")}",
-                    onClick = { onImport(hosts, chosen.flatMap { it.tunnels }) },
+                    importButtonLabel(hosts.size, tunnelsToImport.size),
+                    onClick = { onImport(hosts, tunnelsToImport) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = hosts.isNotEmpty() && hosts.none { it.username.isBlank() },
                 )
@@ -210,13 +222,58 @@ private fun ConfigPreview(
         ) {
             if (entries.any { it.host.username.isBlank() }) {
                 item(key = "username") {
-                    LabeledField(
+                    AkaTextField(
                         label = "Username for hosts without one",
                         value = defaultUsername,
                         onValueChange = { defaultUsername = it },
                         hint = "The config leaves it out where it's the same as on your computer.",
                         imeAction = ImeAction.Done,
                     )
+                }
+            }
+            if (entries.any { it.tunnels.isNotEmpty() }) {
+                item(key = "tunnels") {
+                    val colors = MaterialTheme.colorScheme
+                    val hasRiskyTunnels = chosen.any { entry -> entry.tunnels.any { tunnelWarnings(it).isNotEmpty() } }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .akaTile(selected = importTunnels)
+                            .toggleable(
+                                value = importTunnels,
+                                role = Role.Checkbox,
+                                onValueChange = { importTunnels = it },
+                            )
+                            .heightIn(min = AkaSpacing.touch)
+                            .padding(horizontal = AkaSpacing.lg, vertical = AkaSpacing.md),
+                        horizontalArrangement = Arrangement.spacedBy(AkaSpacing.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = importTunnels,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = colors.secondary,
+                                checkmarkColor = colors.onSecondary,
+                            ),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AkaSpacing.xxs)) {
+                            Text(
+                                "Import port forwards (${countLabel(availableTunnelCount, "tunnel")})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                if (hasRiskyTunnels) {
+                                    "Review reverse (-R) and network-exposed forwards below. Imported tunnels won't auto-start."
+                                } else {
+                                    "Off by default. Imported tunnels won't auto-start until you enable them in Tunnels."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (hasRiskyTunnels) colors.error else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
             item(key = "summary") {
@@ -288,7 +345,6 @@ private fun EntryRow(
     val colors = MaterialTheme.colorScheme
     val details = listOfNotNull(
         jumpAlias?.let { "via $it" },
-        entry.tunnels.size.takeIf { it > 0 }?.let { countLabel(it, "tunnel") },
         "needed as a jump host".takeIf { isRequired },
     )
     Row(
@@ -320,6 +376,14 @@ private fun EntryRow(
                     details.joinToString(", "),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.secondary,
+                )
+            }
+            entry.tunnels.forEach { rule ->
+                val hasWarnings = tunnelWarnings(rule).isNotEmpty()
+                Text(
+                    formatTunnelPreview(rule),
+                    style = CodeStyle,
+                    color = if (hasWarnings) colors.error else colors.onSurfaceVariant,
                 )
             }
             if (entry.identityFiles.isNotEmpty()) {
@@ -358,26 +422,58 @@ private fun SshConfigWarning.describe(): String {
 
 internal fun countLabel(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
 
-/** Far beyond any real config, but keeps a wrongly chosen video out of memory. */
-private const val MAX_CONFIG_BYTES = 1024 * 1024
+private val LOOPBACK_BIND_ADDRESSES = setOf("127.0.0.1", "localhost", "::1", "[::1]")
 
-/** The text of the file; null if it can't be opened, is too large or isn't text. */
-private fun readConfig(context: Context, uri: Uri): String? {
-    val buffer = ByteArray(MAX_CONFIG_BYTES + 1)
-    var size = 0
-    try {
-        val stream = context.contentResolver.openInputStream(uri) ?: return null
-        stream.use {
-            while (size < buffer.size) {
-                val count = it.read(buffer, size, buffer.size - size)
-                if (count < 0) break
-                size += count
-            }
-        }
-    } catch (_: Exception) {
-        // Besides I/O errors, whatever the app that provides the file throws.
-        return null
+/** True when [bindAddress] exposes the listener beyond loopback (e.g. `0.0.0.0`, `*`, `::`, LAN IP). */
+internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean {
+    val trimmed = bindAddress.trim().lowercase()
+    if (trimmed.isEmpty()) return direction == ForwardDirection.REMOTE
+    return trimmed !in LOOPBACK_BIND_ADDRESSES
+}
+
+/** Security warnings for an imported port-forward rule; empty for plain loopback -L/-D rules. */
+internal fun tunnelWarnings(rule: PortForwardRule): List<String> = buildList {
+    if (rule.direction == ForwardDirection.REMOTE) {
+        add("reverse forward: exposes device port")
     }
-    if (size > MAX_CONFIG_BYTES) return null
-    return buffer.decodeToString(0, size).takeIf { '\u0000' !in it }
+    if (isNonLoopbackBind(rule.bindAddress, rule.direction)) {
+        val target = rule.bindAddress.trim().ifEmpty { "server default" }
+        add("exposed on $target")
+    }
+}
+
+/** One-line preview of an imported tunnel showing direction, bind/target, and any security warnings. */
+internal fun formatTunnelPreview(rule: PortForwardRule): String {
+    val warnings = tunnelWarnings(rule)
+    return if (warnings.isEmpty()) {
+        rule.summary
+    } else {
+        "${rule.summary} [${warnings.joinToString("; ")}]"
+    }
+}
+
+/**
+ * Tunnels to persist for [chosen] hosts. Tunnels are omitted unless the user explicitly opts in
+ * via [importTunnels], and imported rules always have [PortForwardRule.autoStartWithSession]
+ * cleared so an imported config cannot silently start forwards on first connect.
+ */
+internal fun selectImportedTunnels(
+    chosen: List<ImportedConfigEntry>,
+    importTunnels: Boolean,
+): List<PortForwardRule> =
+    if (!importTunnels) emptyList() else chosen.flatMap { it.tunnels }.map { it.copy(autoStartWithSession = false) }
+
+internal fun importButtonLabel(hostCount: Int, tunnelCount: Int): String =
+    if (tunnelCount > 0) {
+        "Import ${countLabel(hostCount, "host")}, ${countLabel(tunnelCount, "tunnel")}"
+    } else {
+        "Import ${countLabel(hostCount, "host")}"
+    }
+
+/** Launches the SAF picker via [SafFileHelper.launchSafPicker], catching `ActivityNotFoundException`. */
+internal fun launchConfigFilePicker(launch: () -> Unit, onNoFilePicker: (String) -> Unit) {
+    SafFileHelper.launchSafPicker(
+        launch = launch,
+        onActivityNotFound = { onNoFilePicker("This device has no file picker") },
+    )
 }

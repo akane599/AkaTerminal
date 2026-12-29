@@ -83,6 +83,10 @@ data class HostProfile(
     val endpointLabel: String
         get() = if (port == 22) "$username@$hostname" else "$username@$hostname:$port"
 
+    /** Copy without plaintext secrets ([password] and [startupCommand]) for long-lived metadata. */
+    fun withoutSecrets(): HostProfile =
+        if (password == null && startupCommand.isEmpty()) this else copy(password = null, startupCommand = "")
+
     /** Without [password], and without [startupCommand], which can hold secrets too. */
     override fun toString(): String =
         "HostProfile(id=$id, name=$name, endpoint=$endpointLabel, protocol=$protocol, authMethod=$authMethod, " +
@@ -163,6 +167,7 @@ interface KnownHostsStore {
     fun find(hostKeyId: String, algorithm: String): KnownHostEntry?
     fun findAnyForHost(hostKeyId: String): List<KnownHostEntry>
     suspend fun save(entry: KnownHostEntry)
+    suspend fun replaceForHost(entry: KnownHostEntry)
     suspend fun remove(hostKeyId: String, algorithm: String? = null)
 }
 

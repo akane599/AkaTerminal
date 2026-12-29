@@ -135,6 +135,7 @@ import com.ivarna.akassh.ui.components.aka.akaSelection
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.terminal.TerminalClipboard
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeys
+import com.ivarna.akassh.ui.terminal.TerminalLinks
 import com.ivarna.akassh.ui.terminal.TerminalModifierState
 import com.ivarna.akassh.ui.terminal.hideIme
 import com.ivarna.akassh.ui.terminal.keepTerminalGestures
@@ -171,7 +172,7 @@ private val EDGE_ZONE_HEIGHT = 192.dp
 /** Lower-middle of the terminal area (centre at 75% of its height), above the extra keys. */
 private val EDGE_ZONE_ALIGNMENT = BiasAlignment(horizontalBias = -1f, verticalBias = 0.5f)
 
-/** A rightward drag this long in the edge zone opens the drawer if the drawer's own drag missed it. */
+/** A drag inward this long in the edge zone opens the drawer if the drawer's own drag missed it. */
 private val EDGE_OPEN_DISTANCE = 48.dp
 
 /**
@@ -180,7 +181,7 @@ private val EDGE_OPEN_DISTANCE = 48.dp
  * are in a Termux-style drawer, opened by a swipe towards it ([keepTerminalGestures],
  * [DrawerEdgeZone]) or by ☰ in the extra keys.
  *
- * Tapping a web link opens it; other taps raise the keyboard. Pasting: the Paste key, Ctrl+Shift+V or
+ * Tapping a web link asks before opening it; other taps raise the keyboard. Pasting: the Paste key, Ctrl+Shift+V or
  * the clipboard menu (long-press on Paste, or "More…" on a selection).
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -211,6 +212,8 @@ fun TerminalScreen(
     val style = remember { AppliedTerminalStyle() }
     // Links listed by the clipboard menu's "Open a link…"; null = dialog closed.
     var linkChoices by remember { mutableStateOf<List<String>?>(null) }
+    // Single link tapped in the terminal awaiting user confirmation; null = dialog closed.
+    var pendingLink by remember { mutableStateOf<String?>(null) }
 
     // Settings may have changed while the screen was away.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -348,6 +351,7 @@ fun TerminalScreen(
                                             TerminalPreferences.setFontSize(ctx, size)
                                             style.apply(this, size)
                                         },
+                                        onLinkTap = { url -> pendingLink = url },
                                     ),
                                 )
                                 TerminalClipboard.installContextMenu(this) { showLinks(this) }
@@ -368,6 +372,7 @@ fun TerminalScreen(
                     )
                     DrawerEdgeZone(
                         drawerState = drawerState,
+                        rtl = rtl,
                         onOpen = ::openDrawer,
                         onTap = { terminalViewRef?.let { showTerminalIme(it) } },
                         modifier = Modifier.align(EDGE_ZONE_ALIGNMENT),
@@ -417,6 +422,21 @@ fun TerminalScreen(
             onDismiss = { linkChoices = null },
         )
     }
+
+    pendingLink?.let { url ->
+        ConfirmOpenLinkDialog(
+            url = url,
+            onOpen = {
+                pendingLink = null
+                TerminalClipboard.openLink(context, url)
+            },
+            onCopy = {
+                pendingLink = null
+                TerminalClipboard.copy(context, url, R.string.terminal_link_copied)
+            },
+            onDismiss = { pendingLink = null },
+        )
+    }
 }
 
 /** What the view draws with. Both setters lay out the grid again, so they only run on a change. */
@@ -447,6 +467,7 @@ private class AkaTerminalViewClient(
     private val modState: TerminalModifierState,
     private val fontSize: () -> Int,
     private val onFontSize: (Int) -> Unit,
+    private val onLinkTap: (String) -> Unit,
 ) : TerminalViewClient {
 
     override fun onScale(scale: Float): Float {
@@ -456,10 +477,10 @@ private class AkaTerminalViewClient(
     }
 
     // Also in programs that track the mouse: TerminalView has already sent them the click, and a tap
-    // on a link (say, a login URL) means to open it.
+    // on a link prompts before leaving the app so hidden or untrusted URLs never open silently.
     override fun onSingleTapUp(e: MotionEvent) {
         val url = TerminalClipboard.linkAt(view, e)
-        if (url != null) TerminalClipboard.openLink(view.context, url) else showTerminalIme(view)
+        if (url != null) onLinkTap(url) else showTerminalIme(view)
     }
 
     override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession): Boolean {
@@ -637,17 +658,18 @@ private fun BannerButton(text: String, primary: Boolean, onClick: () -> Unit) {
 }
 
 /**
- * Thin strip on the terminal's left edge where an edge swipe opens the drawer instead of going
+ * Thin strip on the terminal's start edge where an edge swipe opens the drawer instead of going
  * Back: [systemGestureExclusion] keeps the system Back gesture out of this bounded band. Elsewhere
  * on the terminal the drawer's own drag (on its container, an ancestor) takes swipes towards it
  * ([keepTerminalGestures]). This strip is hit before the terminal and consumes nothing, so its
- * touches reach that drag too, which follows the finger. If a rightward swipe still leaves the
+ * touches reach that drag too, which follows the finger. If an inward swipe still leaves the
  * drawer unmoved, it opens the drawer itself; a plain tap is forwarded via [onTap] so the strip
  * doesn't leave a dead column.
  */
 @Composable
 private fun DrawerEdgeZone(
     drawerState: DrawerState,
+    rtl: Boolean,
     onOpen: () -> Unit,
     onTap: () -> Unit,
     modifier: Modifier = Modifier,
@@ -659,7 +681,7 @@ private fun DrawerEdgeZone(
             .width(EDGE_ZONE_WIDTH)
             .height(EDGE_ZONE_HEIGHT)
             .systemGestureExclusion()
-            .pointerInput(drawerState) {
+            .pointerInput(drawerState, rtl) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val startOffset = drawerState.currentOffset
@@ -678,11 +700,27 @@ private fun DrawerEdgeZone(
                         !moved && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis ->
                             currentOnTap()
                         moved && drawerUntouched && drawerState.isClosed &&
-                            last.position.x - down.position.x > EDGE_OPEN_DISTANCE.toPx() -> currentOnOpen()
+                            shouldOpenDrawerFromEdgeSwipe(
+                                downX = down.position.x,
+                                lastX = last.position.x,
+                                thresholdPx = EDGE_OPEN_DISTANCE.toPx(),
+                                rtl = rtl,
+                            ) -> currentOnOpen()
                     }
                 }
             },
     )
+}
+
+/** True when a fallback edge drag moved far enough inward toward opening the drawer. */
+internal fun shouldOpenDrawerFromEdgeSwipe(
+    downX: Float,
+    lastX: Float,
+    thresholdPx: Float,
+    rtl: Boolean,
+): Boolean {
+    val towardsOpen = if (rtl) downX - lastX else lastX - downX
+    return towardsOpen > thresholdPx
 }
 
 /**
@@ -1199,6 +1237,39 @@ internal fun TerminalLinksDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminal_links_close)) }
+        },
+    )
+}
+
+/** Confirms opening a URL tapped in the terminal, showing the full target before leaving the app. */
+@Composable
+internal fun ConfirmOpenLinkDialog(
+    url: String,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val target = TerminalLinks.toUri(url)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Open link?") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = target,
+                    style = CodeStyle,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOpen) { Text("Open") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onCopy) { Text(stringResource(R.string.terminal_link_copy)) }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
         },
     )
 }

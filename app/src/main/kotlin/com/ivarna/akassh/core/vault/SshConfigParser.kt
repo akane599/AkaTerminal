@@ -74,6 +74,7 @@ object SshConfigParser {
 }
 
 private const val DEFAULT_PORT = 22
+private const val MAX_JUMP_HOPS = 16
 private const val LOOPBACK = "127.0.0.1"
 private const val ALL_INTERFACES = "0.0.0.0"
 private const val URI_SCHEME = "ssh://"
@@ -91,14 +92,29 @@ private class Block(val patterns: List<String>) {
 }
 
 private fun globMatches(pattern: String, value: String): Boolean {
-    val regex = pattern.replace(Regex("\\*+"), "*").map {
-        when (it) {
-            '*' -> ".*"
-            '?' -> "."
-            else -> Regex.escape(it.toString())
+    var p = 0
+    var v = 0
+    var star = -1
+    var match = 0
+    while (v < value.length) {
+        when {
+            p < pattern.length && (pattern[p] == '?' || pattern[p] == value[v]) -> {
+                p++
+                v++
+            }
+            p < pattern.length && pattern[p] == '*' -> {
+                star = p++
+                match = v
+            }
+            star != -1 -> {
+                p = star + 1
+                v = ++match
+            }
+            else -> return false
         }
     }
-    return Regex(regex.joinToString("")).matches(value)
+    while (p < pattern.length && pattern[p] == '*') p++
+    return p == pattern.length
 }
 
 private val OPTION_LINE = Regex("""([^\s="]+)(?:\s*=\s*|\s+)(.*)""")
@@ -230,19 +246,34 @@ private class ConfigResolver(
         jump: Jump?,
     ): HostProfile {
         if (jump != null) jumpLines[id] = jump.option.line
-        return HostProfile(
-            id = id,
-            name = name,
-            hostname = endpoint.hostname,
-            port = endpoint.port,
-            username = endpoint.username,
-            jumpHostId = jump?.let(::jumpHostId),
-            keepAliveSeconds = options.first("serveraliveinterval", ::parseSeconds),
-        )
+        return buildProfile(id, name, endpoint, options, jump?.let(::jumpHostId))
     }
+
+    private fun buildProfile(
+        id: String,
+        name: String,
+        endpoint: Endpoint,
+        options: List<Option>,
+        jumpHostId: String?,
+    ): HostProfile = HostProfile(
+        id = id,
+        name = name,
+        hostname = endpoint.hostname,
+        port = endpoint.port,
+        username = endpoint.username,
+        jumpHostId = jumpHostId,
+        keepAliveSeconds = options.first("serveraliveinterval", ::parseSeconds),
+    )
 
     /** The hops of one `ProxyJump`, first to connect first. */
     private class Jump(val option: Option, val hops: List<String>)
+
+    private class PendingJump(
+        val id: String,
+        val alias: String,
+        val endpoint: Endpoint,
+        val options: List<Option>,
+    )
 
     private fun configuredJump(alias: String, options: List<Option>): Jump? {
         // The two share one slot in OpenSSH: whichever comes first turns the other off.
@@ -253,6 +284,10 @@ private class ConfigResolver(
             return null
         }
         val hops = option.args.joinToString("").split(',')
+        if (hops.size > MAX_JUMP_HOPS) {
+            warn(option, SshConfigWarning.Reason.INVALID_VALUE)
+            return null
+        }
         val targets = hops.map(::parseTarget)
         if (null in targets) {
             warn(option, SshConfigWarning.Reason.INVALID_VALUE)
@@ -264,31 +299,51 @@ private class ConfigResolver(
     }
 
     private fun jumpHostId(jump: Jump): String? {
-        val target = parseTarget(jump.hops.last()) ?: return null
-        val wanted = endpoint(target.hostname, target.username, target.port)
-        val earlierHops = jump.hops.dropLast(1)
-        if (earlierHops.isEmpty()) {
-            val sameEndpoint = aliasIds.keys.filter { endpoint(it) == wanted }
-            val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
-            if (alias != null) return aliasIds[alias]
+        val pending = mutableListOf<PendingJump>()
+        var current: Jump? = jump
+        var terminalId: String? = null
+        while (current != null) {
+            val target = parseTarget(current.hops.last()) ?: break
+            val wanted = endpoint(target.hostname, target.username, target.port)
+            val earlierHops = current.hops.dropLast(1)
+            if (earlierHops.isEmpty()) {
+                val sameEndpoint = aliasIds.keys.filter { endpoint(it) == wanted }
+                val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
+                if (alias != null) {
+                    terminalId = aliasIds[alias]
+                    break
+                }
+            }
+            val chain = current.hops.joinToString(",")
+            val existing = unnamedJumpIds[chain]
+            if (existing != null) {
+                terminalId = existing
+                break
+            }
+            // Known before its own jump host is looked up, so hosts that jump in a circle end here.
+            val id = newId().also { unnamedJumpIds[chain] = it }
+            val options = optionsFor(target.hostname)
+            val nextJump = if (earlierHops.isEmpty()) {
+                configuredJump(target.hostname, options)
+            } else {
+                Jump(current.option, earlierHops)
+            }
+            if (nextJump != null) jumpLines[id] = nextJump.option.line
+            pending += PendingJump(id = id, alias = current.hops.last(), endpoint = wanted, options = options)
+            current = nextJump
         }
-        val chain = jump.hops.joinToString(",")
-        unnamedJumpIds[chain]?.let { return it }
-        // Known before its own jump host is looked up, so hosts that jump in a circle end here.
-        val id = newId().also { unnamedJumpIds[chain] = it }
-        val options = optionsFor(target.hostname)
-        val nextJump = if (earlierHops.isEmpty()) {
-            configuredJump(target.hostname, options)
-        } else {
-            Jump(jump.option, earlierHops)
+        if (pending.isEmpty()) return terminalId
+        for (i in pending.lastIndex downTo 0) {
+            val hop = pending[i]
+            val hopJumpId = if (i + 1 < pending.size) pending[i + 1].id else terminalId
+            // No tunnels: OpenSSH doesn't open any on jump connections.
+            unnamedJumps += ImportedConfigEntry(
+                alias = hop.alias,
+                host = buildProfile(hop.id, name = hop.alias, hop.endpoint, hop.options, hopJumpId),
+                identityFiles = identityFiles(hop.options),
+            )
         }
-        // No tunnels: OpenSSH doesn't open any on jump connections.
-        unnamedJumps += ImportedConfigEntry(
-            alias = jump.hops.last(),
-            host = profile(id, name = jump.hops.last(), wanted, options, nextJump),
-            identityFiles = identityFiles(options),
-        )
-        return id
+        return pending.first().id
     }
 
     private fun withoutLoops(entries: List<ImportedConfigEntry>): List<ImportedConfigEntry> {
@@ -359,19 +414,34 @@ private fun parsePort(text: String): Int? =
 
 /** OpenSSH time: `45`, `90s`, `1m30s`, `1h`. */
 private fun parseSeconds(text: String): Int? {
-    val value = text.lowercase()
-    if (!Regex("([0-9]{1,9}[smhdw]?)+").matches(value)) return null
-    val total = Regex("([0-9]+)([smhdw]?)").findAll(value).sumOf { part ->
-        val (number, unit) = part.destructured
-        number.toLong() * when (unit) {
-            "m" -> 60L
-            "h" -> 3_600L
-            "d" -> 86_400L
-            "w" -> 604_800L
-            else -> 1L
+    if (text.isEmpty()) return null
+    var i = 0
+    var total = 0L
+    while (i < text.length) {
+        val start = i
+        var number = 0L
+        while (i < text.length && text[i] in '0'..'9') {
+            number = number * 10 + (text[i] - '0')
+            if (number > Int.MAX_VALUE) return null
+            i++
         }
+        if (i == start) return null
+        val multiplier = if (i < text.length) {
+            when (text[i++]) {
+                's', 'S' -> 1L
+                'm', 'M' -> 60L
+                'h', 'H' -> 3_600L
+                'd', 'D' -> 86_400L
+                'w', 'W' -> 604_800L
+                else -> return null
+            }
+        } else {
+            1L
+        }
+        if (number > (Int.MAX_VALUE - total) / multiplier) return null
+        total += number * multiplier
     }
-    return total.takeIf { it <= Int.MAX_VALUE }?.toInt()
+    return total.toInt()
 }
 
 /** Splits `port`, `host:port` or `[ipv6]:port`; the host is null when there is none. */

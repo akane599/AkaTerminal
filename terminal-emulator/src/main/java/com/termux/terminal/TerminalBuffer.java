@@ -54,7 +54,7 @@ public final class TerminalBuffer {
     }
 
     public String getSelectedText(int selX1, int selY1, int selX2, int selY2, boolean joinBackLines) {
-        return getSelectedText(selX1, selY1, selX2, selY2, true, false);
+        return getSelectedText(selX1, selY1, selX2, selY2, joinBackLines, false);
     }
 
     public String getSelectedText(int selX1, int selY1, int selX2, int selY2, boolean joinBackLines, boolean joinFullLines) {
@@ -93,8 +93,9 @@ public final class TerminalBuffer {
                     if (c != ' ') lastPrintingCharIndex = i;
                 }
             }
-            if (lastPrintingCharIndex != -1)
-                builder.append(line, x1Index, lastPrintingCharIndex - x1Index + 1);
+            int len = lastPrintingCharIndex - x1Index + 1;
+            if (lastPrintingCharIndex != -1 && len > 0)
+                builder.append(line, x1Index, len);
             boolean lineFillsWidth = lastPrintingCharIndex == x2Index - 1;
             if ((!joinBackLines || !rowLineWrap) && (!joinFullLines || !lineFillsWidth)
                 && row < selY2 && row < mScreenRows - 1) builder.append('\n');
@@ -103,6 +104,9 @@ public final class TerminalBuffer {
     }
 
     public String getWordAtLocation(int x, int y) {
+        if (x < 0 || x >= mColumns || y < -getActiveTranscriptRows() || y >= mScreenRows) {
+            return "";
+        }
         // Set y1 and y2 to the lines where the wrapped line starts and ends.
         // I.e. if a line that is wrapped to 3 lines starts at line 4, and this
         // is called with y=5, then y1 would be set to 4 and y2 would be set to 6.
@@ -125,10 +129,19 @@ public final class TerminalBuffer {
 
         // Get the text for the whole wrapped line
         String text = getSelectedText(0, y1, mColumns, y2, true, true);
-        // The index of x in text
-        int textOffset = (y - y1) * mColumns + x;
+        // Compute the Java char index of (x, y) in text, accounting for wide and combining chars.
+        int textOffset = 0;
+        for (int row = y1; row < y; row++) {
+            TerminalRow lineObject = mLines[externalToInternalRow(row)];
+            if (lineObject != null) textOffset += lineObject.getSpaceUsed();
+        }
+        TerminalRow targetLine = mLines[externalToInternalRow(y)];
+        if (targetLine == null) {
+            return "";
+        }
+        textOffset += targetLine.findStartOfColumn(x);
 
-        if (textOffset >= text.length()) {
+        if (textOffset < 0 || textOffset >= text.length()) {
           // The click was to the right of the last word on the line, so
           // there's no word to return
           return "";
@@ -207,7 +220,7 @@ public final class TerminalBuffer {
      */
     public void resize(int newColumns, int newRows, int newTotalRows, int[] cursor, long currentStyle, boolean altScreen) {
         // newRows > mTotalRows should not normally happen since mTotalRows is TRANSCRIPT_ROWS (10000):
-        if (newColumns == mColumns && newRows <= mTotalRows) {
+        if (newColumns == mColumns && newRows <= mTotalRows && newTotalRows == mTotalRows) {
             // Fast resize where just the rows changed.
             int shiftDownOfTopRow = mScreenRows - newRows;
             if (shiftDownOfTopRow > 0 && shiftDownOfTopRow < mScreenRows) {
@@ -454,8 +467,8 @@ public final class TerminalBuffer {
     }
 
     public void setChar(int column, int row, int codePoint, long style) {
-        if (row >= mScreenRows || column >= mColumns)
-            throw new IllegalArgumentException("row=" + row + ", column=" + column + ", mScreenRows=" + mScreenRows + ", mColumns=" + mColumns);
+        if (row < 0 || row >= mScreenRows || column < 0 || column >= mColumns)
+            throw new IllegalArgumentException("TerminalBuffer.setChar(): row=" + row + ", column=" + column + ", mScreenRows=" + mScreenRows + ", mColumns=" + mColumns);
         row = externalToInternalRow(row);
         allocateFullLineIfNecessary(row).setChar(column, codePoint, style);
     }
@@ -467,10 +480,16 @@ public final class TerminalBuffer {
     /** Support for http://vt100.net/docs/vt510-rm/DECCARA and http://vt100.net/docs/vt510-rm/DECCARA */
     public void setOrClearEffect(int bits, boolean setOrClear, boolean reverse, boolean rectangular, int leftMargin, int rightMargin, int top, int left,
                                  int bottom, int right) {
-        for (int y = top; y < bottom; y++) {
-            TerminalRow line = mLines[externalToInternalRow(y)];
-            int startOfLine = (rectangular || y == top) ? left : leftMargin;
-            int endOfLine = (rectangular || y + 1 == bottom) ? right : rightMargin;
+        int clampedTop = Math.max(0, Math.min(top, mScreenRows));
+        int clampedBottom = Math.max(0, Math.min(bottom, mScreenRows));
+        int clampedLeftMargin = Math.max(0, Math.min(leftMargin, mColumns));
+        int clampedRightMargin = Math.max(0, Math.min(rightMargin, mColumns));
+        int clampedLeft = Math.max(0, Math.min(left, mColumns));
+        int clampedRight = Math.max(0, Math.min(right, mColumns));
+        for (int y = clampedTop; y < clampedBottom; y++) {
+            TerminalRow line = allocateFullLineIfNecessary(externalToInternalRow(y));
+            int startOfLine = (rectangular || y == clampedTop) ? clampedLeft : clampedLeftMargin;
+            int endOfLine = (rectangular || y + 1 == clampedBottom) ? clampedRight : clampedRightMargin;
             for (int x = startOfLine; x < endOfLine; x++) {
                 long currentStyle = line.getStyle(x);
                 int foreColor = TextStyle.decodeForeColor(currentStyle);

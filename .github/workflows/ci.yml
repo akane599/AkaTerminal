@@ -15,37 +15,34 @@ concurrency:
 
 jobs:
   check:
-    name: Tests, lint, screenshots, debug build
+    name: Tests, lint, debug and release builds
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: ./.github/actions/setup-build
+        with:
+          install-test-servers: 'true'
 
-      - name: Shell tests
-        run: |
-          for f in app/src/test/shell/*.sh; do
-            echo "::group::$f"
-            sh "$f" app/src/main/assets
-            echo "::endgroup::"
-          done
-
-      - name: Unit tests, lint, screenshot validation, debug APK
+      - name: Unit tests, lint, debug and release APKs
         run: >-
           ./gradlew --continue --console=plain
-          :app:testIvarnaDebugUnitTest
-          :app:lintIvarnaDebug
-          :app:validateIvarnaDebugScreenshotTest
-          :app:assembleIvarnaDebug
+          :app:testDebugUnitTest
+          :terminal-emulator:testDebugUnitTest
+          :app:lintDebug
+          :terminal-emulator:lintDebug
+          :app:assembleDebug
+          :app:assembleRelease
 
       - name: Upload reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reports
           path: |
             app/build/reports/
             app/build/test-results/
-            app/build/outputs/screenshotTest-results/
+            terminal-emulator/build/reports/
+            terminal-emulator/build/test-results/
           retention-days: 14

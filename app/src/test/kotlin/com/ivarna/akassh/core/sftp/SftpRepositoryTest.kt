@@ -11,11 +11,16 @@ import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -50,6 +55,41 @@ class SftpRepositoryTest {
         assertEquals(1, lease.closeCount)
         assertFalse(session.isConnected)
         assertFails { session.pwd() }
+    }
+
+    @Test
+    fun `close and closeAfterCancelling run teardown inside the injected cleanupScope`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val cleanupScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val firstLease = FakeLease(host("web"))
+        val firstChannel = FakeSftp()
+        val firstRepo = SftpRepository(FakeConnector(firstLease), dispatcher, cleanupScope) { _, _ -> firstChannel }
+        val firstSession = firstRepo.open(host("web"), FakeLookup(), FakeInteraction())
+
+        firstSession.close()
+        assertTrue("close() must launch on cleanupScope", cleanupScope.coroutineContext.job.children.any())
+        assertEquals(0, firstChannel.closeCount)
+
+        advanceUntilIdle()
+        assertEquals(1, firstChannel.closeCount)
+        assertEquals(1, firstLease.closeCount)
+
+        val secondLease = FakeLease(host("web"))
+        val secondChannel = FakeSftp()
+        val secondRepo = SftpRepository(FakeConnector(secondLease), dispatcher, cleanupScope) { _, _ -> secondChannel }
+        val secondSession = secondRepo.open(host("web"), FakeLookup(), FakeInteraction())
+
+        secondSession.closeAfterCancelling(timeoutMs = 100L)
+        assertTrue(
+            "closeAfterCancelling() must launch on cleanupScope",
+            cleanupScope.coroutineContext.job.children.any(),
+        )
+        assertEquals(0, secondChannel.closeCount)
+
+        advanceUntilIdle()
+        assertEquals(1, secondChannel.closeCount)
+        assertEquals(1, secondLease.closeCount)
+        cleanupScope.cancel()
     }
 
     @Test
@@ -132,6 +172,18 @@ class SftpRepositoryTest {
         remote.extraItems += "../../etc/passwd"
 
         assertEquals(listOf("a"), open().list(".").map { it.name })
+    }
+
+    @Test
+    fun `losing the connection while resolving a symlink fails the listing`() = runTest {
+        remote.dir("/data")
+        remote.link("/home/akane/link-to-dir", "/data")
+        remote.onListed = {
+            lease.close()
+            remote.statError = IOException("The connection was lost")
+        }
+
+        assertFails { open().list("/home/akane") }
     }
 
     // Transfers
@@ -280,6 +332,59 @@ class SftpRepositoryTest {
     }
 
     @Test
+    fun `an upload does not downgrade a 0600 file when chmod is refused`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        remote.canChmod = { false }
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
+    fun `an upload does not downgrade a 0600 file when chmod is silently ignored`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        remote.ignoreChmod = true
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
+    fun `a staged upload creates its temp file only inside an owner-only staging directory`() = runTest {
+        remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
+        val observed = mutableListOf<Triple<String, Int, Int>>() // (path, parentMode, fileModeWhenWritten)
+        remote.onWriteCommit = { path, size ->
+            val parentMode = remote.files.getValue(SftpPaths.parent(path)).mode
+            val fileMode = remote.files.getValue(path).mode
+            observed += Triple(path, parentMode, if (size > 0) fileMode else -1)
+        }
+
+        open().upload(ByteArrayInputStream("new-secret".encodeToByteArray()), "secret")
+
+        assertTrue("expected staged writes", observed.isNotEmpty())
+        for ((path, parentMode, writtenMode) in observed) {
+            assertTrue("staged file $path must live inside a staging subdir, not directly in /home/akane",
+                SftpPaths.parent(path) != "/home/akane")
+            assertEquals("parent staging dir must be 0700 before file creation", 0, parentMode and 0x3f)
+            if (writtenMode >= 0) {
+                assertEquals("staged file must be 0600 before payload write", 0, writtenMode and 0x3f)
+            }
+        }
+        val updated = remote.files.getValue("/home/akane/secret")
+        assertArrayEquals("new-secret".encodeToByteArray(), updated.content)
+        assertEquals(0x180, updated.mode)
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/secret"), remote.files.keys)
+    }
+
+    @Test
     fun `an upload doesn't replace a directory`() = runTest {
         remote.dir("/home/akane/a")
         assertFails { open().upload(ByteArrayInputStream(content(20)), "a") }
@@ -395,6 +500,58 @@ class SftpRepositoryTest {
         assertTrue("/home/akane/a" in remote.files)
     }
 
+    @Test
+    fun `the home directory and its ancestors are not deleted through an intermediate symlink`() = runTest {
+        remote.file("/home/akane/a")
+        remote.link("/home/akane/parent", "/home")
+        remote.link("/home/akane/root", "/")
+        remote.link("/home/akane/to-home", "/home/akane")
+        val session = open()
+
+        assertFails { session.delete("/home/akane/parent/akane", recursive = true) }
+        assertFails { session.delete("/home/akane/root/home", recursive = true) }
+        assertFails { session.delete("/home/akane/root/home/akane", recursive = true) }
+        assertTrue("/home/akane/a" in remote.files)
+
+        // Deleting a symlink itself that points to home or root removes only the symlink.
+        session.delete("/home/akane/to-home", recursive = true)
+        session.delete("/home/akane/root", recursive = true)
+        assertFalse("/home/akane/to-home" in remote.files)
+        assertFalse("/home/akane/root" in remote.files)
+        assertTrue("/home/akane/a" in remote.files)
+    }
+
+    @Test
+    fun `recursive delete stops with IOException instead of overflowing stack on endless nesting`() = runTest {
+        val dirAttrs = SftpAttributes(
+            isDirectory = true,
+            isSymlink = false,
+            sizeBytes = 0,
+            modifiedEpochSec = 0,
+            permissionsString = "drwxr-xr-x",
+        )
+        val endless = object : SftpChannelApi {
+            override fun pwd() = "/home/akane"
+            override fun list(path: String) = listOf(SftpItem("sub", dirAttrs))
+            override fun stat(path: String) = dirAttrs
+            override fun lstat(path: String) = dirAttrs
+            override fun realpath(path: String) = path
+            override fun openRead(path: String) = error("unused")
+            override fun openWrite(path: String) = error("unused")
+            override fun mkdir(path: String) = error("unused")
+            override fun rename(oldPath: String, newPath: String) = error("unused")
+            override fun chmod(path: String, mode: Int) = error("unused")
+            override fun chown(path: String, uid: Int, gid: Int) = error("unused")
+            override fun rm(path: String) = error("unused")
+            override fun rmdir(path: String) = error("unused")
+            override fun close() = Unit
+        }
+        val session = SftpRepository(FakeConnector(lease), UnconfinedTestDispatcher(testScheduler)) { _, _ -> endless }
+            .open(host("web"), FakeLookup(), FakeInteraction())
+
+        assertFails { session.delete("/tmp/loop", recursive = true) }
+    }
+
     // Preview
 
     @Test
@@ -480,10 +637,14 @@ class SftpRepositoryTest {
         )
         val extraItems = mutableListOf<String>()
         var onListed: (String) -> Unit = {}
+        var statError: IOException? = null
         var closeError: IOException? = null
         var closeErrorFor: (String) -> Boolean = { true }
         var canRename: (from: String, to: String) -> Boolean = { _, _ -> true }
         var canCreate: (String) -> Boolean = { true }
+        var canChmod: (String) -> Boolean = { true }
+        var ignoreChmod = false
+        var onWriteCommit: (path: String, size: Int) -> Unit = { _, _ -> }
         var closeCount = 0
         var openStreams = 0
         var bytesRead = 0L
@@ -510,7 +671,7 @@ class SftpRepositoryTest {
         override fun pwd() = "/home/akane"
 
         override fun list(path: String): List<SftpItem> {
-            val dir = follow(path)
+            val dir = resolvePath(path, followLast = true)
             if (!node(dir).isDirectory) throw IOException("$path is not a directory")
             val children = files.filterKeys { it != "/" && it.substringBeforeLast('/').ifEmpty { "/" } == dir }
             val items = listOf(".", "..").map { SftpItem(it, Node(isDirectory = true).attributes()) } +
@@ -520,12 +681,15 @@ class SftpRepositoryTest {
             return items
         }
 
-        override fun stat(path: String) = node(follow(path)).attributes()
+        override fun stat(path: String): SftpAttributes {
+            statError?.let { throw it }
+            return node(resolvePath(path, followLast = true)).attributes()
+        }
 
-        override fun lstat(path: String) = node(path).attributes()
+        override fun lstat(path: String) = node(resolvePath(path, followLast = false)).attributes()
 
         override fun openRead(path: String): InputStream {
-            val from = ByteArrayInputStream(node(follow(path)).content)
+            val from = ByteArrayInputStream(node(resolvePath(path, followLast = true)).content)
             openStreams++
             return object : InputStream() {
                 override fun read(): Int = error("Too slow")
@@ -540,7 +704,7 @@ class SftpRepositoryTest {
         }
 
         override fun openWrite(path: String): OutputStream {
-            val target = follow(path)
+            val target = resolvePath(path, followLast = true)
             if (target !in files && !canCreate(target)) throw IOException("$path: Permission denied")
             val node = files.getOrPut(target) { Node() }.also { it.content = ByteArray(0) }
             openStreams++
@@ -548,38 +712,46 @@ class SftpRepositoryTest {
                 override fun close() {
                     openStreams--
                     closeError?.takeIf { closeErrorFor(target) }?.let { throw it }
-                    node.content = toByteArray()
+                    val written = toByteArray()
+                    onWriteCommit(target, written.size)
+                    node.content = written
                 }
             }
         }
 
-        override fun mkdir(path: String) = dir(path)
+        override fun mkdir(path: String) = dir(resolvePath(path, followLast = false))
 
-        override fun realpath(path: String) = follow(path)
+        override fun realpath(path: String) = resolvePath(path, followLast = true)
 
         override fun chmod(path: String, mode: Int) {
-            node(path).mode = mode
+            if (!canChmod(path)) throw IOException("$path: Permission denied")
+            val target = node(resolvePath(path, followLast = true))
+            if (!ignoreChmod) target.mode = mode
         }
 
         override fun chown(path: String, uid: Int, gid: Int) {
-            node(path).uid = uid
+            node(resolvePath(path, followLast = true)).uid = uid
         }
 
         override fun rename(oldPath: String, newPath: String) {
+            val from = resolvePath(oldPath, followLast = false)
+            val to = resolvePath(newPath, followLast = false)
             if (!canRename(oldPath, newPath)) throw IOException("$newPath: Failure")
-            files[newPath] = node(oldPath)
-            files.remove(oldPath)
+            files[to] = node(from)
+            files.remove(from)
         }
 
         override fun rm(path: String) {
-            if (node(path).isDirectory) throw IOException("$path is a directory")
-            files.remove(path)
+            val target = resolvePath(path, followLast = false)
+            if (node(target).isDirectory) throw IOException("$path is a directory")
+            files.remove(target)
         }
 
         override fun rmdir(path: String) {
-            if (!node(path).isDirectory) throw IOException("$path is not a directory")
-            if (files.keys.any { it.startsWith("$path/") }) throw IOException("$path is not empty")
-            files.remove(path)
+            val target = resolvePath(path, followLast = false)
+            if (!node(target).isDirectory) throw IOException("$path is not a directory")
+            if (files.keys.any { it.startsWith("$target/") }) throw IOException("$path is not empty")
+            files.remove(target)
         }
 
         override fun close() {
@@ -588,6 +760,30 @@ class SftpRepositoryTest {
 
         private fun node(path: String): Node = files[path] ?: throw FileNotFoundException(path)
 
-        private fun follow(path: String): String = files[path]?.linkTarget ?: path
+        private fun resolvePath(path: String, followLast: Boolean): String {
+            var remaining = SftpPaths.normalize(path).split('/').filter { it.isNotEmpty() }.toMutableList()
+            var current = "/"
+            var hops = 0
+            while (remaining.isNotEmpty()) {
+                val part = remaining.removeAt(0)
+                val next = if (current == "/") "/$part" else "$current/$part"
+                val isLast = remaining.isEmpty()
+                val linkTarget = files[next]?.linkTarget
+                if (linkTarget != null && (!isLast || followLast)) {
+                    if (++hops > 40) throw IOException("Too many levels of symbolic links")
+                    val resolvedTarget = if (linkTarget.startsWith('/')) {
+                        SftpPaths.normalize(linkTarget)
+                    } else {
+                        SftpPaths.join(current, linkTarget)
+                    }
+                    val targetParts = resolvedTarget.split('/').filter { it.isNotEmpty() }
+                    remaining = (targetParts + remaining).toMutableList()
+                    current = "/"
+                } else {
+                    current = next
+                }
+            }
+            return current
+        }
     }
 }

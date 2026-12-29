@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * terminal interface.
  * <p>
  * Nothing is started by the constructor. When the size is made known by a call to
- * {@link #updateSize(int, int)} terminal emulation begins and the transport is started with that
+ * {@link #updateSize(int, int, int, int)} terminal emulation begins and the transport is started with that
  * size. All terminal emulation and callback methods are performed on the main thread.
  * <p>
  * The session may be closed by using the {@link #finishIfRunning()} method.
@@ -107,11 +107,22 @@ public final class TerminalSession extends TerminalOutput {
     /** Inform the transport of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows) {
         if (mEmulator == null) {
-            initializeEmulator(columns, rows);
+            initializeEmulator(columns, rows, 0, 0);
         } else {
             // The remote pty follows once the size settles (PtySizeCoalescer); the grid follows now.
             if (mPtySize != null) mPtySize.request(columns, rows);
             mEmulator.resize(columns, rows);
+        }
+    }
+
+    /** Inform the transport of the new size and reflow or initialize the emulator. */
+    public void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
+        if (mEmulator == null) {
+            initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
+        } else {
+            // The remote pty follows once the size settles (PtySizeCoalescer); the grid follows now.
+            if (mPtySize != null) mPtySize.request(columns, rows);
+            mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }
 
@@ -127,7 +138,19 @@ public final class TerminalSession extends TerminalOutput {
      * @param rows    The number of rows in the terminal window.
      */
     public void initializeEmulator(int columns, int rows) {
-        mEmulator = new TerminalEmulator(this, columns, rows, mTranscriptRows, mClient);
+        initializeEmulator(columns, rows, 0, 0);
+    }
+
+    /**
+     * Set the terminal emulator's window size and start terminal emulation.
+     *
+     * @param columns          The number of columns in the terminal window.
+     * @param rows             The number of rows in the terminal window.
+     * @param cellWidthPixels  The width of a single terminal cell in pixels.
+     * @param cellHeightPixels The height of a single terminal cell in pixels.
+     */
+    public void initializeEmulator(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
+        mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
 
         // Closed before it was ever shown: there is nothing to connect.
         if (mStarted || mEnded.get()) return;
@@ -200,7 +223,7 @@ public final class TerminalSession extends TerminalOutput {
     public void write(byte[] data, int offset, int count) {
         if (!mStarted || !mRunning || count <= 0) return;
         if (!mTerminalToProcessIOQueue.offer(data, offset, count) && !mEnded.get()) {
-            mClient.logWarn(LOG_TAG, "The connection is stalled: dropped " + count + " bytes of input");
+            Logger.logWarn(mClient, LOG_TAG, "The connection is stalled: dropped " + count + " bytes of input");
         }
     }
 
@@ -357,11 +380,29 @@ public final class TerminalSession extends TerminalOutput {
         return true;
     }
 
+    private static final int MAX_EXIT_REASON_LENGTH = 512;
+
     private static String exitMessage(int exitCode, String reason) {
         String description = exitCode < 0 ? "Disconnected" : "Session ended";
         if (exitCode > 0) description += " (code " + exitCode + ")";
-        if (reason != null && !reason.isEmpty()) description += ": " + reason;
+        String sanitized = sanitizeReason(reason);
+        if (!sanitized.isEmpty()) description += ": " + sanitized;
         return "\r\n[" + description + "]";
+    }
+
+    private static String sanitizeReason(String reason) {
+        if (reason == null || reason.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(Math.min(reason.length(), MAX_EXIT_REASON_LENGTH));
+        for (int i = 0; i < reason.length() && out.length() < MAX_EXIT_REASON_LENGTH; i++) {
+            char c = reason.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                out.append(' ');
+            } else if (c >= 0x20 && c != 0x7F && (c < 0x80 || c > 0x9F)) {
+                if (Character.isHighSurrogate(c) && out.length() + 1 >= MAX_EXIT_REASON_LENGTH) break;
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
     }
 
     /** The main thread, behind a seam so that JVM tests can run its messages by hand. */

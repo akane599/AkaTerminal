@@ -15,10 +15,12 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -27,6 +29,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TunnelManagerTest {
@@ -264,6 +269,86 @@ class TunnelManagerTest {
         assertEquals(listOf(1, 1, 1), connector.leases.map { it.closeCount })
         assertEquals(listOf("a", "b"), forwarder.closed)
         assertEquals(0, counts.last())
+    }
+
+    @Test(timeout = 10_000)
+    fun `stopping all tunnels closes healthy tunnels without waiting for a stalled forward close`() =
+        runBlocking(Dispatchers.Default) {
+        val stalledClosing = CountDownLatch(1)
+        val unblockStalled = CountDownLatch(1)
+        val healthyClosed = CountDownLatch(1)
+        val blockingForwarder = TunnelForwarder { _, rule, _ ->
+            OpenForward(rule.localPort) {
+                if (rule.id == "stalled") {
+                    stalledClosing.countDown()
+                    unblockStalled.await(5, TimeUnit.SECONDS)
+                } else {
+                    healthyClosed.countDown()
+                }
+            }
+        }
+        val manager = TunnelManager(connector, { counts += it }, blockingForwarder, Dispatchers.IO) { NOW }
+        manager.start(rule("stalled")).getOrThrow()
+        manager.start(rule("healthy", hostId = "db", localPort = 8081), db).getOrThrow()
+
+        val stopJob = launch { manager.stopAll() }
+        try {
+            assertTrue("stalled tunnel did not enter close", stalledClosing.await(2, TimeUnit.SECONDS))
+            assertTrue(
+                "healthy tunnel should close concurrently while stalled tunnel is blocked",
+                healthyClosed.await(2, TimeUnit.SECONDS),
+            )
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (connector.leases[1].closeCount == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            assertEquals(1, connector.leases[1].closeCount)
+        } finally {
+            unblockStalled.countDown()
+            stopJob.join()
+        }
+        assertTrue(manager.activeTunnels.value.isEmpty())
+        assertEquals(0, manager.activeCount)
+    }
+
+    @Test(timeout = 10_000)
+    fun `stopping a host interrupts a stalled open and closes sibling tunnels concurrently`() =
+        runBlocking(Dispatchers.Default) {
+        val openStarted = CountDownLatch(1)
+        val openInterrupted = AtomicBoolean(false)
+        val unblockOpen = CountDownLatch(1)
+        val healthyClosed = CountDownLatch(1)
+        val blockingForwarder = TunnelForwarder { _, rule, _ ->
+            if (rule.id == "opening") {
+                openStarted.countDown()
+                try {
+                    unblockOpen.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    openInterrupted.set(true)
+                }
+                throw IOException("aborted")
+            }
+            OpenForward(rule.localPort) { healthyClosed.countDown() }
+        }
+        val manager = TunnelManager(connector, { counts += it }, blockingForwarder, Dispatchers.IO) { NOW }
+        val startJob = launch { manager.start(rule("opening")) }
+        assertTrue(openStarted.await(2, TimeUnit.SECONDS))
+        manager.start(rule("healthy", localPort = 8081)).getOrThrow()
+
+        val stopJob = launch { manager.stopTunnelsForHost("web") }
+        try {
+            assertTrue(
+                "healthy sibling tunnel should close without blocking behind stalled open",
+                healthyClosed.await(2, TimeUnit.SECONDS),
+            )
+            stopJob.join()
+            assertTrue("stalled forwarder.open should be interrupted on stop", openInterrupted.get())
+        } finally {
+            unblockOpen.countDown()
+            stopJob.join()
+            startJob.join()
+        }
+        assertTrue(manager.activeTunnels.value.isEmpty())
     }
 
     private fun TestScope.manager() =

@@ -49,6 +49,7 @@ object TerminalWakeLock {
         _held.value = false
     }
 
+    @Synchronized
     fun toggle(ctx: Context) {
         if (_held.value) release() else acquire(ctx)
     }

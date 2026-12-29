@@ -1,45 +1,27 @@
 package com.ivarna.akassh.ui.screens
 
-import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.sharp.ArrowDropDown
-import androidx.compose.material.icons.sharp.Close
 import androidx.compose.material.icons.sharp.ExpandLess
 import androidx.compose.material.icons.sharp.ExpandMore
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,18 +31,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import com.ivarna.akassh.core.mosh.MoshBootstrapException
 import com.ivarna.akassh.core.mosh.MoshBootstrapper
 import com.ivarna.akassh.core.ssh.resolveJumpChain
@@ -71,13 +46,15 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.ivarna.akassh.ui.components.AkaSwitch
-import com.ivarna.akassh.ui.components.FieldLabel
-import com.ivarna.akassh.ui.components.LabeledField
 import com.ivarna.akassh.ui.components.aka.AkaButton
-import com.ivarna.akassh.ui.components.aka.akaSelection
+import com.ivarna.akassh.ui.components.aka.AkaFormDialog
+import com.ivarna.akassh.ui.components.aka.AkaMenu as SharedAkaMenu
+import com.ivarna.akassh.ui.components.aka.AkaPickerField
+import com.ivarna.akassh.ui.components.aka.AkaPickerOption
+import com.ivarna.akassh.ui.components.aka.AkaSegments
+import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
-import com.ivarna.akassh.ui.theme.AkaTheme
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -109,7 +86,8 @@ fun HostEditorDialog(
     // Not saveable: that would hand the password to the system in plain text.
     var password by remember { mutableStateOf(initial?.password.orEmpty()) }
     var jumpHostId by rememberSaveable { mutableStateOf(initial?.jumpHostId) }
-    var startupCommand by rememberSaveable { mutableStateOf(initial?.startupCommand.orEmpty()) }
+    // Not saveable: startupCommand can hold secrets too (see HostProfile.toString).
+    var startupCommand by remember { mutableStateOf(initial?.startupCommand.orEmpty()) }
     var moshCommand by rememberSaveable { mutableStateOf(initial?.moshServerCommand ?: DEFAULT_MOSH_SERVER) }
     var moshPorts by rememberSaveable { mutableStateOf(initial?.moshPortRange.orEmpty()) }
     var keepAlive by rememberSaveable { mutableStateOf(initial?.keepAliveSeconds?.toString().orEmpty()) }
@@ -159,7 +137,7 @@ fun HostEditorDialog(
         }
     }
 
-    FormDialog(
+    AkaFormDialog(
         title = if (initial == null) "New host" else "Edit host",
         onClose = onDismiss,
         actions = {
@@ -178,7 +156,7 @@ fun HostEditorDialog(
                 .padding(AkaSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(AkaSpacing.lg),
         ) {
-            LabeledField(
+            AkaTextField(
                 label = "Name (optional)",
                 value = name,
                 onValueChange = { name = it },
@@ -189,7 +167,7 @@ fun HostEditorDialog(
                 },
             )
             Row(horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm)) {
-                LabeledField(
+                AkaTextField(
                     label = "Hostname",
                     value = hostname,
                     onValueChange = { hostname = it },
@@ -200,7 +178,7 @@ fun HostEditorDialog(
                     error = errorOf(HostField.HOSTNAME),
                     keyboardType = KeyboardType.Uri,
                 )
-                LabeledField(
+                AkaTextField(
                     label = "Port",
                     value = port,
                     onValueChange = { port = it.digits() },
@@ -211,7 +189,7 @@ fun HostEditorDialog(
                     keyboardType = KeyboardType.Number,
                 )
             }
-            LabeledField(
+            AkaTextField(
                 label = "Username",
                 value = username,
                 onValueChange = { username = it },
@@ -220,32 +198,34 @@ fun HostEditorDialog(
                 imeAction = ImeAction.Done,
             )
 
-            ChoiceTiles(
-                label = "Protocol",
-                options = PROTOCOL_CHOICES,
+            AkaSegments(
+                title = "Protocol",
+                options = PROTOCOL_CHOICES.map { it.first },
                 selected = protocol,
                 onSelect = { protocol = it },
+                label = { choice -> PROTOCOL_CHOICES.first { it.first == choice }.second },
             )
 
-            ChoiceTiles(
-                label = "Sign in with",
-                options = AUTH_CHOICES,
+            AkaSegments(
+                title = "Sign in with",
+                options = AUTH_CHOICES.map { it.first },
                 selected = authMethod,
                 onSelect = { authMethod = it },
+                label = { choice -> AUTH_CHOICES.first { it.first == choice }.second },
             )
             when (authMethod) {
                 AuthMethod.KEY -> if (keys.isEmpty()) {
                     HintText("No keys yet. Create or import a key in the Keys tab, then choose it here.")
                 } else {
-                    PickerField(
+                    AkaPickerField(
                         label = "Key",
                         value = key?.name ?: "Choose a key",
-                        options = keys.map { PickerOption(it.id, it.name, it.algorithm.name) },
+                        options = keys.map { AkaPickerOption(it.id, it.name, it.algorithm.name) },
                         onPick = { keyId = it },
                         hint = if (key == null) "This host can't connect until a key is chosen." else null,
                     )
                 }
-                AuthMethod.PASSWORD -> LabeledField(
+                AuthMethod.PASSWORD -> AkaTextField(
                     label = "Password",
                     value = password,
                     onValueChange = { password = it },
@@ -256,11 +236,11 @@ fun HostEditorDialog(
                 AuthMethod.ASK_EVERY_TIME -> HintText("You're asked for the password each time you connect.")
             }
 
-            PickerField(
+            AkaPickerField(
                 label = "Jump host (ProxyJump)",
                 value = jumpHost?.displayTitle ?: "None",
-                options = listOf(PickerOption<String?>(null, "None")) +
-                    otherHosts.map { PickerOption(it.id, it.displayTitle, it.endpointLabel) },
+                options = listOf(AkaPickerOption<String?>(null, "None")) +
+                    otherHosts.map { AkaPickerOption(it.id, it.displayTitle, it.endpointLabel) },
                 onPick = { jumpHostId = it },
                 modifier = Modifier.spot(HostField.JUMP_HOST),
                 hint = jumpRoute(edited, otherHosts)
@@ -270,7 +250,7 @@ fun HostEditorDialog(
                 error = problems[HostField.JUMP_HOST],
             )
 
-            LabeledField(
+            AkaTextField(
                 label = "Startup command (optional)",
                 value = startupCommand,
                 onValueChange = { startupCommand = it },
@@ -282,7 +262,7 @@ fun HostEditorDialog(
             AdvancedHeader(isOpen = isAdvancedOpen, onToggle = { isAdvancedOpen = !isAdvancedOpen })
             if (isAdvancedOpen) {
                 if (protocol == ConnectionProtocol.MOSH) {
-                    LabeledField(
+                    AkaTextField(
                         label = "Mosh server command",
                         value = moshCommand,
                         onValueChange = { moshCommand = it },
@@ -291,7 +271,7 @@ fun HostEditorDialog(
                         error = errorOf(HostField.MOSH_COMMAND),
                         mono = true,
                     )
-                    LabeledField(
+                    AkaTextField(
                         label = "Mosh UDP ports",
                         value = moshPorts,
                         onValueChange = { moshPorts = it },
@@ -302,7 +282,7 @@ fun HostEditorDialog(
                         mono = true,
                     )
                 }
-                LabeledField(
+                AkaTextField(
                     label = "SSH keepalive (seconds)",
                     value = keepAlive,
                     onValueChange = { keepAlive = it.digits() },
@@ -426,60 +406,8 @@ private fun AdvancedHeader(isOpen: Boolean, onToggle: () -> Unit) {
     }
 }
 
-/**
- * A form over the whole screen. The padding given to [content] keeps it clear of the system bars and
- * the keyboard. The back gesture does the same as the button at the top left, [onClose].
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun FormDialog(
-    title: String,
-    onClose: () -> Unit,
-    closeIcon: ImageVector = Icons.Sharp.Close,
-    closeLabel: String = "Close",
-    actions: @Composable RowScope.() -> Unit = {},
-    bottomBar: @Composable () -> Unit = {},
-    content: @Composable (PaddingValues) -> Unit,
-) {
-    Dialog(
-        onDismissRequest = onClose,
-        properties = DialogProperties(
-            dismissOnClickOutside = false,
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        // Otherwise Android may also pan the window, on top of the padding for the keyboard.
-        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        SideEffect {
-            @Suppress("DEPRECATION")
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
-        val background = MaterialTheme.colorScheme.background
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            topBar = {
-                TopAppBar(
-                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    navigationIcon = {
-                        IconButton(onClick = onClose) { Icon(closeIcon, contentDescription = closeLabel) }
-                    },
-                    actions = actions,
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = background,
-                        scrolledContainerColor = background,
-                    ),
-                )
-            },
-            bottomBar = bottomBar,
-            containerColor = background,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            content = content,
-        )
-    }
-}
+internal typealias PickerOption<T> = AkaPickerOption<T>
 
-/** A few choices side by side, one of them selected. */
 @Composable
 internal fun <T> ChoiceTiles(
     label: String,
@@ -487,42 +415,15 @@ internal fun <T> ChoiceTiles(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
-) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
-        FieldLabel(label)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm),
-        ) {
-            options.forEach { (value, text) ->
-                val isSelected = value == selected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .akaSelection(isSelected, shape = MaterialTheme.shapes.small)
-                        .selectable(selected = isSelected, role = Role.RadioButton, onClick = { onSelect(value) })
-                        .heightIn(min = AkaSpacing.touch)
-                        .padding(horizontal = AkaSpacing.xs, vertical = AkaSpacing.sm),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
-}
+) = AkaSegments(
+    options = options.map { it.first },
+    selected = selected,
+    onSelect = onSelect,
+    label = { value -> options.first { it.first == value }.second },
+    modifier = modifier,
+    title = label,
+)
 
-internal data class PickerOption<out T>(val value: T, val title: String, val detail: String? = null)
-
-/** Shows [value] and opens a menu of [options]: for lists too long for [ChoiceTiles]. */
 @Composable
 internal fun <T> PickerField(
     label: String,
@@ -532,73 +433,16 @@ internal fun <T> PickerField(
     modifier: Modifier = Modifier,
     hint: String? = null,
     error: String? = null,
-) {
-    val colors = MaterialTheme.colorScheme
-    var isOpen by remember { mutableStateOf(false) }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
-        FieldLabel(label)
-        Box {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .akaTile(MaterialTheme.shapes.small, control = true)
-                    .clickable(role = Role.DropdownList, onClick = { isOpen = true })
-                    .semantics { contentDescription = "$label: $value" }
-                    .heightIn(min = AkaSpacing.touch)
-                    .padding(horizontal = AkaSpacing.lg, vertical = AkaSpacing.md),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    value,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(Icons.Sharp.ArrowDropDown, contentDescription = null, tint = colors.onSurfaceVariant)
-            }
-            AkaMenu(expanded = isOpen, onDismiss = { isOpen = false }) {
-                options.forEach { option ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(option.title, style = MaterialTheme.typography.bodyLarge)
-                                option.detail?.let {
-                                    Text(
-                                        it,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        },
-                        onClick = {
-                            isOpen = false
-                            onPick(option.value)
-                        },
-                    )
-                }
-            }
-        }
-        (error ?: hint)?.let {
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (error != null) colors.error else colors.onSurfaceVariant,
-            )
-        }
-    }
-}
+) = AkaPickerField(
+    label = label,
+    value = value,
+    options = options,
+    onPick = onPick,
+    modifier = modifier,
+    hint = hint,
+    error = error,
+)
 
-/** Material's menu is the colour of the ground here, so it gets a dye that stands out from it. */
 @Composable
-internal fun AkaMenu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    DropdownMenu(
-        expanded = expanded,
-        onDismissRequest = onDismiss,
-        modifier = Modifier.background(AkaTheme.inks.tilePressed),
-    ) {
-        content()
-    }
-}
+internal fun AkaMenu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) =
+    SharedAkaMenu(expanded = expanded, onDismiss = onDismiss) { content() }

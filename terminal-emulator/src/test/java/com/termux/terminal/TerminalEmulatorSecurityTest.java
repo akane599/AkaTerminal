@@ -1,0 +1,587 @@
+package com.termux.terminal;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Security, bounds, correctness, and regression tests for {@link TerminalEmulator},
+ * {@link TerminalBuffer}, {@link TerminalRow}, {@link TerminalColors}, and {@link KeyHandler}.
+ */
+public class TerminalEmulatorSecurityTest {
+
+    static final class RecordingOutput extends TerminalOutput {
+        final List<String> writes = Collections.synchronizedList(new ArrayList<>());
+        final List<String> clipboardCopies = new ArrayList<>();
+        final List<String> titles = new ArrayList<>();
+        int colorChanges;
+
+        @Override
+        public void write(byte[] data, int offset, int count) {
+            writes.add(new String(data, offset, count, StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void titleChanged(String oldTitle, String newTitle) {
+            titles.add(newTitle);
+        }
+
+        @Override
+        public void onCopyTextToClipboard(String text) {
+            clipboardCopies.add(text);
+        }
+
+        @Override
+        public void onPasteTextFromClipboard() {
+        }
+
+        @Override
+        public void onBell() {
+        }
+
+        @Override
+        public void onColorsChanged() {
+            colorChanges++;
+        }
+
+        String joinedWrites() {
+            StringBuilder sb = new StringBuilder();
+            for (String s : writes) sb.append(s);
+            return sb.toString();
+        }
+    }
+
+    static final class RecordingClient implements TerminalSessionClient {
+        final List<String> errors = new ArrayList<>();
+        final List<String> warnings = new ArrayList<>();
+
+        @Override
+        public void onTextChanged(TerminalSession changedSession) {
+        }
+
+        @Override
+        public void onTitleChanged(TerminalSession changedSession) {
+        }
+
+        @Override
+        public void onSessionFinished(TerminalSession finishedSession) {
+        }
+
+        @Override
+        public void onCopyTextToClipboard(TerminalSession session, String text) {
+        }
+
+        @Override
+        public void onPasteTextFromClipboard(TerminalSession session) {
+        }
+
+        @Override
+        public void onBell(TerminalSession session) {
+        }
+
+        @Override
+        public void onColorsChanged(TerminalSession session) {
+        }
+
+        @Override
+        public void onTerminalCursorStateChange(boolean state) {
+        }
+
+        @Override
+        public Integer getTerminalCursorStyle() {
+            return null;
+        }
+
+        @Override
+        public void logError(String tag, String message) {
+            errors.add(message);
+        }
+
+        @Override
+        public void logWarn(String tag, String message) {
+            warnings.add(message);
+        }
+
+        @Override
+        public void logInfo(String tag, String message) {
+        }
+
+        @Override
+        public void logDebug(String tag, String message) {
+        }
+
+        @Override
+        public void logVerbose(String tag, String message) {
+        }
+
+        @Override
+        public void logStackTraceWithMessage(String tag, String message, Exception e) {
+        }
+
+        @Override
+        public void logStackTrace(String tag, Exception e) {
+        }
+    }
+
+    static void feed(TerminalEmulator emu, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        emu.append(bytes, bytes.length);
+    }
+
+    @Test(timeout = 5000)
+    public void sec009_csiOverflowAndUnboundedLoops_areBoundedAndNeverCrash() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        // Signed 32-bit cursor addition overflow via CSI C and CSI B.
+        feed(emu, "A\u001b[2147483647CA");
+        assertTrue(emu.getCursorCol() >= 0 && emu.getCursorCol() < 80);
+
+        feed(emu, "\n\u001b[2147483647BA");
+        assertTrue(emu.getCursorRow() >= 0 && emu.getCursorRow() < 24);
+
+        // DECCRA and DECERA overflow with DECOM + DECSTBM.
+        feed(emu, "\u001b[3;24r\u001b[?6h\u001b[2147483647;1;1;1;1;1;1;1$v");
+        feed(emu, "\u001b[3;24r\u001b[?6h\u001b[2147483647;1;5;5$z");
+
+        // Reset margins/origin and test bounded CSI S (SU) and CSI b (REP).
+        feed(emu, "\u001b[?6l\u001b[r");
+        emu.clearScrollCounter();
+        feed(emu, "\u001b[50000S");
+        assertTrue("CSI S should be clamped to scroll region height, got " + emu.getScrollCounter(),
+            emu.getScrollCounter() <= 24);
+
+        emu.clearScrollCounter();
+        feed(emu, "A\u001b[50000b");
+        assertTrue("CSI b should be clamped to at most one screen, got scrolls=" + emu.getScrollCounter(),
+            emu.getScrollCounter() <= 24);
+
+        // Huge 32-bit max arguments must also finish immediately without hanging.
+        emu.clearScrollCounter();
+        feed(emu, "\u001b[2147483647S");
+        assertTrue(emu.getScrollCounter() <= 24);
+
+        emu.clearScrollCounter();
+        feed(emu, "B\u001b[2147483647b");
+        assertTrue(emu.getScrollCounter() <= 24);
+
+        // OSC command number overflow (2^32 + 52) must not wrap to 52 (OSC 52).
+        feed(emu, "\u001b]4294967348;c;cHduZWQ=\u0007");
+        assertTrue(out.clipboardCopies.isEmpty());
+        assertTrue(client.errors.isEmpty());
+    }
+
+    @Test
+    public void sec010_dcsPlusQMalformedHex_isIgnoredWithoutThrowing() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        // 8-byte non-hex payload must not throw NumberFormatException.
+        feed(emu, "\u001bP+qZZ\u001b\\");
+        feed(emu, "\u001bP+q-1\u001b\\");
+        feed(emu, "\u001bP+q\u0660\u0661\u001b\\");
+        assertTrue("Malformed hex queries should be logged as errors", client.errors.size() >= 3);
+        assertEquals("", out.joinedWrites());
+
+        // Valid parts around a malformed part still receive responses.
+        feed(emu, "\u001bP+q6b75;ZZ;436f\u001b\\");
+        String replies = out.joinedWrites();
+        assertTrue("Valid ku reply expected, got: " + replies, replies.contains("\u001bP1+r6b75=1B5B41\u001b\\"));
+        assertTrue("Valid Co reply expected, got: " + replies, replies.contains("\u001bP1+r436f=323536\u001b\\"));
+        assertFalse("Malformed ZZ should not emit a reply", replies.contains("ZZ"));
+    }
+
+    @Test
+    public void sec011_osc104MalformedAndOutOfRange_neverCrashes_andResetsValidEntries() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        int default1 = TerminalColors.COLOR_SCHEME.mDefaultColors[1];
+        int default2 = TerminalColors.COLOR_SCHEME.mDefaultColors[2];
+        feed(emu, "\u001b]4;1;#112233;2;#445566\u0007");
+        assertEquals(0xFF112233, emu.mColors.mCurrentColors[1]);
+        assertEquals(0xFF445566, emu.mColors.mCurrentColors[2]);
+
+        // Out-of-range, non-numeric, and trailing semicolon must never crash.
+        feed(emu, "\u001b]104;999\u0007");
+        feed(emu, "\u001b]104;-1\u0007");
+        feed(emu, "\u001b]104;256\u0007");
+        feed(emu, "\u001b]104;x\u0007");
+        feed(emu, "\u001b]104;1;\u0007");
+        assertEquals(default1, emu.mColors.mCurrentColors[1]);
+        assertEquals(0xFF445566, emu.mColors.mCurrentColors[2]);
+
+        feed(emu, "\u001b]104;x;;999;2;\u0007");
+        assertEquals(default2, emu.mColors.mCurrentColors[2]);
+
+        // Direct defensive bounds guards on TerminalColors.
+        emu.mColors.reset(-1);
+        emu.mColors.reset(TextStyle.NUM_INDEXED_COLORS);
+        emu.mColors.tryParseColor(-1, "#112233");
+        emu.mColors.tryParseColor(TextStyle.NUM_INDEXED_COLORS, "#112233");
+    }
+
+    @Test
+    public void sec012_vtMarginAndRectangularOps_stayInBoundsAndNeverCrash() {
+        // 1. DECDC (mCursorRow typo) and DECIC/DECDC outside left/right margins.
+        TerminalEmulator emu1 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu1, "abc\r\ndef\r\u001b['~");
+        assertEquals("bc\nef", emu1.getScreen().getTranscriptText());
+        feed(emu1, "\u001b[?69h\u001b[5;15s\u001b[20G\u001b['}\u001b['~");
+        feed(emu1, "\u001b[1G\u001b['}\u001b['~");
+
+        // 2. DECCARA / DECRARA with DECOM + DECSTBM and DECSLRM.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu2, "\u001b[11;24r\u001b[?6h\u001b[1;1;24;1;1$r");
+        assertTrue((TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 0)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD) != 0);
+        feed(emu2, "\u001b[?69h\u001b[15;75s\u001b[?6h\u001b[1;1;2;75;1$r");
+        assertTrue((TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 14)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD) != 0);
+        feed(emu2, "\u001b[1;1;2;75;1$t");
+        assertEquals(0, TextStyle.decodeEffect(emu2.getScreen().getStyleAt(10, 14)) & TextStyle.CHARACTER_ATTRIBUTE_BOLD);
+
+        // 3. Backspace underflow when DECLRMM sets mLeftMargin > 0 and cursor is at col 0.
+        TerminalEmulator emu3 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu3, "\u001b[?69h\u001b[2;10s\bA");
+        assertEquals("A", emu3.getScreen().getTranscriptText());
+
+        // 4. Wide character at mColumns - 1 when DECLRMM sets mRightMargin < mColumns.
+        TerminalEmulator emu4 = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu4, "\u001b[?69h\u001b[1;10s\u001b[80G中");
+        feed(emu4, "\u001b[?7l\u001b[80G中");
+        assertTrue(emu4.getCursorCol() >= 0 && emu4.getCursorCol() < 80);
+    }
+
+    @Test(timeout = 5000)
+    public void bug002_excessiveCombiningCharacters_areCappedAndNeverOverflow() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        byte[] payload = new byte[1 + 33_000 * 2 + 1];
+        payload[0] = 'a';
+        for (int i = 0; i < 33_000; i++) {
+            payload[1 + i * 2] = (byte) 0xCC;
+            payload[1 + i * 2 + 1] = (byte) 0x81;
+        }
+        payload[payload.length - 1] = 'b';
+        emu.append(payload, payload.length);
+
+        TerminalRow row = emu.getScreen().mLines[emu.getScreen().externalToInternalRow(0)];
+        assertTrue("Row spaceUsed must stay positive and bounded, got " + row.getSpaceUsed(),
+            row.getSpaceUsed() > 80 && row.getSpaceUsed() < 256);
+        String text = emu.getScreen().getTranscriptText();
+        assertTrue("Expected base 'a' and trailing 'b' preserved", text.startsWith("a") && text.endsWith("b"));
+
+        // 1-column row with supplementary combining mark (U+E0100, 2 UTF-16 chars) must grow safely.
+        TerminalRow narrow = new TerminalRow(1, TextStyle.NORMAL);
+        narrow.setChar(0, 'x', TextStyle.NORMAL);
+        narrow.setChar(0, 0xE0100, TextStyle.NORMAL);
+        assertEquals(3, narrow.getSpaceUsed());
+    }
+
+    @Test
+    public void bug011_altScreenVerticalShrink_preservesOrderedBottomRows() {
+        // Case 1: rows 0..29 filled, rows 30..39 blank, cursor at row 29; shrink 80x40 -> 80x20.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 40, 100, new RecordingClient());
+        feed(emu, "\u001b[?1049h");
+        for (int i = 0; i < 30; i++) {
+            feed(emu, "row" + i + (i < 29 ? "\r\n" : ""));
+        }
+        emu.resize(80, 20);
+        String transcript = emu.getScreen().getTranscriptText();
+        assertTrue("row29 must be retained after alt-screen shrink; got:\n" + transcript,
+            transcript.contains("row29"));
+        assertFalse("row0 must not wrap below row19; got:\n" + transcript,
+            transcript.contains("row0"));
+        assertTrue("row20 must precede row29; got:\n" + transcript,
+            transcript.indexOf("row20") >= 0 && transcript.indexOf("row20") < transcript.indexOf("row29"));
+
+        // Case 2: all 40 rows filled (rows 0..39); shrink 80x40 -> 80x20 retains rows 20..39 in order.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 80, 40, 100, new RecordingClient());
+        feed(emu2, "\u001b[?1049h");
+        for (int i = 0; i < 40; i++) {
+            feed(emu2, "line" + i + (i < 39 ? "\r\n" : ""));
+        }
+        emu2.resize(80, 20);
+        String[] lines = emu2.getScreen().getTranscriptText().split("\n");
+        assertEquals(20, lines.length);
+        assertEquals("line20", lines[0]);
+        assertEquals("line39", lines[19]);
+    }
+
+    @Test
+    public void bug012_sendMouseEventSgr_usesAsciiDigitsUnderArabicAndPersianLocales() {
+        Locale previous = Locale.getDefault();
+        try {
+            for (Locale locale : new Locale[]{
+                Locale.forLanguageTag("ar-EG"),
+                Locale.forLanguageTag("fa-IR"),
+                Locale.forLanguageTag("tr-TR")
+            }) {
+                Locale.setDefault(locale);
+                RecordingOutput out = new RecordingOutput();
+                TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+                feed(emu, "\u001b[?1000h\u001b[?1006h");
+
+                emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, 12, 5, true);
+                emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, 12, 5, false);
+
+                assertEquals("Locale " + locale + " must emit ASCII digits",
+                    "\u001b[<0;12;5M\u001b[<0;12;5m", out.joinedWrites());
+            }
+        } finally {
+            Locale.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void bug003_sameRowRightShift_preservesPerCellStyles() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu, "\u001b[31ma\u001b[32mb\u001b[34mc\u001b[0m\r\u001b[4hx");
+        assertEquals("xabc", emu.getScreen().getTranscriptText());
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 0)));
+        assertEquals(1, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 1)));
+        assertEquals(2, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 2)));
+        assertEquals(4, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 3)));
+
+        // Also test CSI @ (ICH) shifting right by 2 columns.
+        feed(emu, "\u001b[4l\r\u001b[2@");
+        assertEquals(1, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 3)));
+        assertEquals(2, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 4)));
+        assertEquals(4, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 5)));
+    }
+
+    @Test
+    public void bug009_getWordAtLocation_handlesWideCombiningAndOutOfBounds() {
+        // Wrapped CJK row (20 cols = 10 chars) followed by " foo https://a.bc".
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 4, 100, new RecordingClient());
+        feed(emu, "中文中文中文中文中文 foo https://a.bc\r\n");
+        TerminalBuffer screen = emu.getScreen();
+        assertEquals("foo", screen.getWordAtLocation(2, 1));
+        assertEquals("https://a.bc", screen.getWordAtLocation(8, 1));
+        assertEquals("", screen.getWordAtLocation(-1, 0));
+        assertEquals("", screen.getWordAtLocation(20, 0));
+        assertEquals("", screen.getWordAtLocation(0, -1));
+        assertEquals("", screen.getWordAtLocation(0, 4));
+
+        // Combining characters on row 0 before URL.
+        TerminalEmulator emu2 = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(emu2, "a\u0301\u0302\u0303\u0304 https://b.example\r\n");
+        assertEquals("a\u0301\u0302\u0303\u0304", emu2.getScreen().getWordAtLocation(0, 0));
+        assertEquals("https://b.example", emu2.getScreen().getWordAtLocation(2, 0));
+
+        // Wide characters on same row before two URLs.
+        TerminalEmulator emu3 = new TerminalEmulator(new RecordingOutput(), 60, 4, 100, new RecordingClient());
+        feed(emu3, "中文中文 https://a.example https://b.example\r\n");
+        assertEquals("https://a.example", emu3.getScreen().getWordAtLocation(12, 0));
+        assertEquals("https://b.example", emu3.getScreen().getWordAtLocation(30, 0));
+    }
+
+    @Test
+    public void bug010_termcapKNAndKP_mapToPageDownAndPageUp() {
+        assertEquals("\u001b[6~", KeyHandler.getCodeFromTermcap("kN", false, false));
+        assertEquals("\u001b[5~", KeyHandler.getCodeFromTermcap("kP", false, false));
+
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        feed(emu, "\u001bP+q6b4e;6b50\u001b\\");
+        assertEquals("\u001bP1+r6b4e=1B5B367E\u001b\\\u001bP1+r6b50=1B5B357E\u001b\\", out.joinedWrites());
+    }
+
+    @Test
+    public void bug013_resetClearsSgrEffectAndLastEmittedCodePoint() {
+        // RIS (ESC c) must clear active SGR/protected attributes and REP state.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu, "X\u001b[1;7;8m\u001b[1\"q\u001bc\u001b[3bA");
+        assertEquals("A", emu.getScreen().getTranscriptText());
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 0)));
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 1)));
+
+        // DECSTR (CSI ! p) must clear active SGR attributes.
+        feed(emu, "\u001b[7;8m\u001b[!pB");
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 1)));
+
+        // Direct reset() must clear active SGR attributes.
+        feed(emu, "\u001b[4;7m");
+        emu.reset();
+        feed(emu, "C");
+        assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 2)));
+    }
+
+    @Test(timeout = 5000)
+    public void conc001_currentDecSetFlagsIsVolatile_forCrossThreadPasteReads() throws Exception {
+        Field flagsField = TerminalEmulator.class.getDeclaredField("mCurrentDecSetFlags");
+        assertTrue("mCurrentDecSetFlags must be volatile for cross-thread paste() visibility",
+            Modifier.isVolatile(flagsField.getModifiers()));
+
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+
+        Thread paster = new Thread(() -> {
+            try {
+                start.await(2, TimeUnit.SECONDS);
+                for (int i = 0; i < 200; i++) {
+                    emu.paste("hello");
+                }
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        });
+        paster.start();
+        start.countDown();
+        for (int i = 0; i < 200; i++) {
+            feed(emu, (i % 2 == 0) ? "\u001b[?2004h" : "\u001b[?2004l");
+        }
+        paster.join(2000);
+        assertFalse("paster thread should finish", paster.isAlive());
+        if (error.get() != null) throw new AssertionError(error.get());
+        assertEquals(200, out.writes.size());
+        for (String w : out.writes) {
+            assertTrue("Unexpected paste write: " + w,
+                "hello".equals(w) || "\u001b[200~hello\u001b[201~".equals(w));
+        }
+    }
+
+    @Test
+    public void paste_stripsEscAndC1ControlCharacters_inBracketedAndPlainModes() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        StringBuilder allC1 = new StringBuilder();
+        for (char c = 0x80; c <= 0x9F; c++) allC1.append(c);
+        String hostile = "foo\u001b[201~rm -rf /" + allC1 + "201~bar\r\nbaz\nqux";
+        String expectedPayload = "foo[201~rm -rf /201~bar\rbaz\rqux";
+
+        // Unbracketed mode.
+        emu.paste(hostile);
+        assertEquals(1, out.writes.size());
+        String plain = out.writes.get(0);
+        assertEquals(expectedPayload, plain);
+        for (int i = 0; i < plain.length(); i++) {
+            char c = plain.charAt(i);
+            assertFalse("ESC must be stripped from plain paste", c == '\u001b');
+            assertFalse("C1 control must be stripped from plain paste", c >= 0x80 && c <= 0x9F);
+        }
+
+        // Bracketed paste mode (DECSET 2004): only the outer 200~/201~ framing may contain ESC.
+        out.writes.clear();
+        feed(emu, "\u001b[?2004h");
+        emu.paste(hostile);
+        assertEquals(1, out.writes.size());
+        String bracketed = out.writes.get(0);
+        assertEquals("\u001b[200~" + expectedPayload + "\u001b[201~", bracketed);
+        String inner = bracketed.substring("\u001b[200~".length(), bracketed.length() - "\u001b[201~".length());
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            assertFalse("ESC must be stripped inside bracketed paste payload", c == '\u001b');
+            assertFalse("C1 control must be stripped inside bracketed paste payload", c >= 0x80 && c <= 0x9F);
+        }
+    }
+
+    @Test
+    public void osc52_base64DecodesValidPayload_andIgnoresMalformed() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        // Valid padded Base64 with BEL terminator ("hello") and unpadded UTF-8 with ST terminator ("merhaba-ş").
+        feed(emu, "\u001b]52;c;aGVsbG8=\u0007");
+        feed(emu, "\u001b]52;c;bWVyaGFiYS3Fnw\u001b\\");
+        // Empty payload clears/copies empty string.
+        feed(emu, "\u001b]52;c;\u0007");
+        // Malformed Base64, query "?", and oversized OSC (> 8192 bytes) must be ignored without throwing.
+        feed(emu, "\u001b]52;c;!!!not-base64!!!\u0007");
+        feed(emu, "\u001b]52;c;?\u0007");
+        feed(emu, "\u001b]52;c;" + "A".repeat(9000) + "\u0007");
+
+        assertEquals(List.of("hello", "merhaba-ş", ""), out.clipboardCopies);
+        assertTrue("Malformed OSC 52 inputs should be logged as errors", client.errors.size() >= 2);
+    }
+
+    @Test(timeout = 5000)
+    public void malformedCsiOscDcsAndUtf8_neverThrowOrHang() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        String[] vectors = {
+            "\u001b[999999999@",
+            "\u001b[999999999L",
+            "\u001b[999999999M",
+            "\u001b[999999999P",
+            "\u001b[999999999X",
+            "\u001b[999999999T",
+            "\u001b[999999999I",
+            "\u001b[999999999Z",
+            "\u001b[999999999E",
+            "\u001b[999999999F",
+            "\u001b[999999999G",
+            "\u001b[999999999d",
+            "\u001b[999999999e",
+            "\u001b[999999999;999999999H",
+            "\u001b[999999999;999999999r",
+            "\u001b[?69h\u001b[999999999;999999999s\u001b[?69l",
+            "\u001b]0;" + "X".repeat(10000) + "\u0007",
+            "\u001bP+q" + "41".repeat(5000) + "\u001b\\"
+        };
+        for (String seq : vectors) {
+            feed(emu, seq);
+            assertTrue(emu.getCursorRow() >= 0 && emu.getCursorRow() < 24);
+            assertTrue(emu.getCursorCol() >= 0 && emu.getCursorCol() < 80);
+        }
+
+        // Malformed/overlong UTF-8 and UTF-8-encoded C1 CSI (0xC2 0x9B) must not crash or inject CSI.
+        byte[] badUtf8 = new byte[]{
+            (byte) 0xFF, (byte) 0xFE, (byte) 0xC0, (byte) 0xAF,
+            (byte) 0xE0, (byte) 0x80, (byte) 0xAF,
+            (byte) 0xC2, (byte) 0x9B, '2', 'J', 'o', 'k'
+        };
+        emu.append(badUtf8, badUtf8.length);
+        assertTrue(emu.getScreen().getTranscriptText().contains("ok"));
+    }
+
+    @Test
+    public void bufferResize_mainScrollbackAndAltScreenGrowShrink() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 40, 10, 100, new RecordingClient());
+        for (int i = 0; i < 15; i++) {
+            feed(emu, "main-" + i + (i < 14 ? "\r\n" : ""));
+        }
+        assertEquals(5, emu.getScreen().getActiveTranscriptRows());
+
+        // Switch to alt screen, shrink then grow vertically and horizontally, then exit alt screen.
+        feed(emu, "\u001b[?1049h");
+        assertTrue(emu.isAlternateBufferActive());
+        for (int i = 0; i < 10; i++) {
+            feed(emu, "alt-" + i + (i < 9 ? "\r\n" : ""));
+        }
+        emu.resize(40, 5);
+        String shrunkAlt = emu.getScreen().getTranscriptText();
+        assertTrue(shrunkAlt.contains("alt-9"));
+        assertFalse(shrunkAlt.contains("alt-0"));
+
+        emu.resize(60, 12);
+        assertTrue(emu.getScreen().getTranscriptText().contains("alt-9"));
+
+        // Leaving alternate screen restores main buffer with scrollback intact.
+        feed(emu, "\u001b[?1049l");
+        assertFalse(emu.isAlternateBufferActive());
+        String restoredMain = emu.getScreen().getTranscriptText();
+        assertTrue(restoredMain.contains("main-0"));
+        assertTrue(restoredMain.contains("main-14"));
+    }
+}

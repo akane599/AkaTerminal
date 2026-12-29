@@ -1,12 +1,12 @@
-AkaTerminal is an Ubuntu 26.04 terminal for Android. Open the app and you are in an Ubuntu shell: no Termux, no separate X11 app, no proot-distro commands.
+AkaSSH is a standalone, pure-JVM SSH, Mosh, SFTP, and TCP port-forwarding client for Android, built with Jetpack Compose and a Termux-derived terminal emulator.
 
 <b>Features:</b>
-• Ubuntu without root (PRoot), or as a chroot on rooted phones
-• Zsh with Oh My Zsh, tabs, two rows of extra keys, a Paste key, tap-to-open links
-• Hold wakelock and Exit from the notification, for long jobs with the screen off
-• Your phone's folders in ~/storage, and Ubuntu's home in Android's Files app
-• Optional XFCE desktop over an embedded X11 server with sound, added during setup or later
+• Interactive SSH and roaming Mosh (AES-128-OCB3 UDP) sessions with multi-tab terminal support, extra keys, key repeat, OSC 52 clipboard, and tappable links
+• Multi-hop ProxyJump bastions and OpenSSH ~/.ssh/config import
+• SFTP file browser with Storage Access Framework upload/download, text preview, and symlink-safe operations
+• Local (-L), remote (-R), and dynamic SOCKS5 (-D) TCP port forwarding with isolated sessions
+• Encrypted local vault (AES-256-GCM via AndroidKeyStore) for hosts, Ed25519/RSA/ECDSA keys, credentials, and TOFU known_hosts — excluded from backups and device transfers
+• Optional biometric/device lock with FLAG_SECURE and background Eco modes for battery efficiency
+• Foreground service notification with Hold wakelock and Exit controls
 
-<b>Note:</b> The Ubuntu rootfs downloads from GitHub after an in-app opt-in. No data is collected.
-
-AkaTerminal is a fork of FluxLinux.
+<b>Privacy:</b> Local-only operation with zero telemetry, analytics, or cloud sync. Connects exclusively to your configured servers.

@@ -238,7 +238,154 @@ class Socks5ServerTest {
         assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
     }
 
-    private fun server(opener: DirectTcpOpener) = Socks5Server("127.0.0.1", 0, opener).also { resources += it }
+    @Test
+    fun `port zero is refused without opening a connection`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+
+        val ipv4Client = connectTo(server)
+        ipv4Client.greet()
+        ipv4Client.request(1, byteArrayOf(127, 0, 0, 1), 0)
+        assertArrayEquals(failure(1), ipv4Client.read(10))
+        assertTrue(ipv4Client.isEnded())
+
+        val domainClient = connectTo(server)
+        domainClient.greet()
+        domainClient.requestName("example.com", 0)
+        assertArrayEquals(failure(1), domainClient.read(10))
+        assertTrue(domainClient.isEnded())
+
+        assertTrue("opener must not be called for port 0", requested.isEmpty())
+    }
+
+    @Test
+    fun `slow trickle handshake times out at total deadline`() {
+        val server = server(handshakeTimeoutMs = 250, opener = unused())
+
+        // Trickle auth methods inside negotiate() past the total deadline (1 byte every 80 ms > 250 ms total).
+        val slowGreet = connectTo(server)
+        slowGreet.soTimeout = 2_000
+        slowGreet.send(byteArrayOf(5, 6))
+        val trickleBytes = byteArrayOf(1, 2, 3, 4, 5, 0)
+        val greetStartMs = System.nanoTime() / 1_000_000L
+        var writeFailed = false
+        for (b in trickleBytes) {
+            Thread.sleep(80)
+            try {
+                slowGreet.send(byteArrayOf(b))
+            } catch (_: IOException) {
+                writeFailed = true
+                break
+            }
+        }
+        val greetEnded = writeFailed || slowGreet.isEnded()
+        val greetElapsedMs = System.nanoTime() / 1_000_000L - greetStartMs
+        assertTrue("expected slowloris greeting to be dropped by total deadline, elapsed=${greetElapsedMs}ms", greetEnded)
+
+        // Fast greeting, then trickle request bytes past the shared handshake deadline.
+        val slowRequest = connectTo(server)
+        slowRequest.soTimeout = 2_000
+        slowRequest.greet()
+        val requestBytes = byteArrayOf(5, 1, 0, 1, 127, 0, 0, 1, 0, 80)
+        var reqWriteFailed = false
+        for (b in requestBytes) {
+            Thread.sleep(80)
+            try {
+                slowRequest.send(byteArrayOf(b))
+            } catch (_: IOException) {
+                reqWriteFailed = true
+                break
+            }
+        }
+        assertTrue("expected slowloris request to be dropped by total deadline", reqWriteFailed || slowRequest.isEnded())
+    }
+
+    @Test
+    fun `rejects clients beyond maxClients cap and accepts again after one leaves`() {
+        val echo = echoServer()
+        val server = server(maxClients = 3, opener = toLoopback(echo))
+
+        val active = (1..3).map {
+            connectTo(server).apply {
+                greet()
+                requestName("echo", 7)
+                assertArrayEquals(SUCCESS, read(10))
+            }
+        }
+
+        // 4th client must be dropped immediately while all 3 slots are occupied.
+        val rejected = connectTo(server)
+        rejected.soTimeout = 2_000
+        assertTrue("client beyond maxClients cap should be dropped", rejected.isEnded())
+
+        // Release one slot and verify a new client is accepted.
+        active.first().close()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        var accepted = false
+        while (!accepted && System.nanoTime() < deadline) {
+            val replacement = connectTo(server)
+            replacement.soTimeout = 2_000
+            try {
+                replacement.greet()
+                replacement.requestName("echo", 7)
+                assertArrayEquals(SUCCESS, replacement.read(10))
+                replacement.assertEchoes("back".encodeToByteArray())
+                accepted = true
+            } catch (_: IOException) {
+                Thread.sleep(20)
+            }
+        }
+        assertTrue("expected a new client to be accepted once a slot freed", accepted)
+    }
+
+    @Test
+    fun `empty domain name is refused without opening a connection`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+        val client = connectTo(server)
+        client.greet()
+
+        client.requestName("", 80)
+
+        assertArrayEquals(failure(1), client.read(10))
+        assertTrue(client.isEnded())
+        assertTrue("opener must not be called for empty domain", requested.isEmpty())
+    }
+
+    @Test
+    fun `wrong SOCKS version on the request frame drops the client`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+        val client = connectTo(server)
+        client.greet()
+
+        client.send(byteArrayOf(4, 1, 0, 1, 127, 0, 0, 1, 0, 80))
+
+        assertTrue(client.isEnded())
+        assertTrue("opener must not be called for invalid request version", requested.isEmpty())
+    }
+
+    @Test
+    fun `stalled handshake closes after timeout`() {
+        val server = server(handshakeTimeoutMs = 200, opener = unused())
+
+        val silent = connectTo(server)
+        silent.soTimeout = 2_000
+        assertTrue("idle client before greeting should time out", silent.isEnded())
+
+        val stalledAfterGreeting = connectTo(server)
+        stalledAfterGreeting.soTimeout = 2_000
+        stalledAfterGreeting.greet()
+        assertTrue("idle client after greeting should time out", stalledAfterGreeting.isEnded())
+    }
+
+    private fun server(
+        maxClients: Int = 128,
+        handshakeTimeoutMs: Int = 15_000,
+        opener: DirectTcpOpener,
+    ) = Socks5Server("127.0.0.1", 0, opener, maxClients, handshakeTimeoutMs).also { resources += it }
+
+    private fun server(opener: DirectTcpOpener) = server(maxClients = 128, handshakeTimeoutMs = 15_000, opener = opener)
 
     private fun unused() = DirectTcpOpener { _, _ -> error("Nothing should be opened") }
 

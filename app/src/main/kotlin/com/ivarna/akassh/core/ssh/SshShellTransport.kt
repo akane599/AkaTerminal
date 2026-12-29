@@ -39,6 +39,9 @@ internal interface ShellChannel {
     /** Only valid once connected. */
     val output: OutputStream
 
+    /** True once the remote side has closed output, even while buffered bytes are still draining. */
+    val isOutputEnded: Boolean get() = false
+
     fun connect(size: TerminalSize, timeoutMs: Int)
 
     fun resize(size: TerminalSize)
@@ -58,7 +61,7 @@ internal interface ShellChannel {
  */
 class SshShellTransport internal constructor(
     private val connector: SshConnector,
-    private val profile: HostProfile,
+    profile: HostProfile,
     private val lookup: HostLookup,
     private val interaction: SshInteraction,
     private val options: SshConnectOptions,
@@ -80,12 +83,19 @@ class SshShellTransport internal constructor(
         openShell = { JschShellChannel(it) },
     )
 
+    private val displayTitle: String = profile.displayTitle
+
+    /** Retained only until [connect] completes, [close] runs, or [scrubCredentials] strips secrets. */
+    @Volatile private var connectProfile: HostProfile? = profile
+
     /** For the main thread's short errands. The session itself runs on a thread of its own. */
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private val isStarted = AtomicBoolean()
     private val isClosed = AtomicBoolean()
+    private val isRemoteEnding = AtomicBoolean()
     private val isEndReported = AtomicBoolean()
+    private val isFinished = AtomicBoolean()
 
     /** Opens once input can be written, or never will be. */
     private val inputDecided = CountDownLatch(1)
@@ -104,10 +114,18 @@ class SshShellTransport internal constructor(
     /** The connection broke, also while the end of the shell still has to be reported. */
     internal val isConnectionLost: Boolean get() = lease?.isConnected == false
 
+    /** Strips plaintext secrets if this transport has not finished connecting yet. */
+    internal fun scrubCredentials() {
+        connectProfile = connectProfile?.withoutSecrets()
+    }
+
+    internal val hasPendingPasswordForTest: Boolean
+        get() = connectProfile?.password != null
+
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
         if (!isStarted.compareAndSet(false, true)) return
         wantedSize = TerminalSize(columns, rows)
-        thread(name = "SshShell[${profile.displayTitle}]", isDaemon = true) { run(listener) }
+        thread(name = "SshShell[$displayTitle]", isDaemon = true) { run(listener) }
     }
 
     override fun write(data: ByteArray, offset: Int, length: Int) {
@@ -117,10 +135,21 @@ class SshShellTransport internal constructor(
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Interrupted while connecting")
         }
-        val current = shell
-        if (current == null || isClosed.get()) throw IOException("The connection is closed")
-        current.output.write(data, offset, length)
-        current.output.flush()
+        if (isClosed.get()) throw IOException("The connection is closed")
+        if (isRemoteEnding.get()) {
+            if (!isFinished.get()) return
+            throw IOException("The connection is closed")
+        }
+        val current = shell ?: throw IOException("The connection is closed")
+        try {
+            current.output.write(data, offset, length)
+            current.output.flush()
+        } catch (e: IOException) {
+            // While the remote shell is ending, drop trailing input instead of throwing so
+            // TerminalSession.forwardInput does not race with listener.onClosed(exitCode).
+            if (!isClosed.get() && (isRemoteEnding.get() || current.isOutputEnded) && !isFinished.get()) return
+            throw e
+        }
     }
 
     override fun resize(columns: Int, rows: Int) {
@@ -130,6 +159,7 @@ class SshShellTransport internal constructor(
 
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
+        connectProfile = null
         inputDecided.countDown()
         connecting?.cancel()
         scope.launch { release() }
@@ -147,6 +177,7 @@ class SshShellTransport internal constructor(
                 if (count < 0) break
                 if (count > 0) listener.onOutput(buffer, 0, count)
             }
+            isRemoteEnding.set(true)
             connected.awaitExit()
         } catch (e: Exception) {
             ShellExit(CONNECTION_ERROR, describe(e))
@@ -157,34 +188,43 @@ class SshShellTransport internal constructor(
 
         val end = if (isClosed.get()) ShellExit(0, "Closed") else exit
         if (isEndReported.compareAndSet(false, true)) {
-            notifyState(SshTransportState.Disconnected(end.reason))
-            listener.onClosed(end.code, end.reason)
+            try {
+                notifyState(SshTransportState.Disconnected(end.reason))
+                listener.onClosed(end.code, end.reason)
+            } finally {
+                isFinished.set(true)
+            }
         }
     }
 
     private fun connect(): ShellChannel {
-        runBlocking {
-            connecting = coroutineContext.job
+        val target = connectProfile ?: throw IOException("The connection is closed")
+        try {
+            runBlocking {
+                connecting = coroutineContext.job
+                throwIfClosed()
+                // Stored from inside: a cancellation at the last moment would drop a returned lease.
+                lease = connector.acquire(target, lookup, interaction, options)
+            }
+            val opened = openShell(checkNotNull(lease))
+            channel = opened
+            // [close] either saw the channel, or is seen here.
             throwIfClosed()
-            // Stored from inside: a cancellation at the last moment would drop a returned lease.
-            lease = connector.acquire(profile, lookup, interaction, options)
+            val size = wantedSize
+            opened.connect(size, options.connectTimeoutMs)
+            if (target.startupCommand.isNotBlank()) {
+                opened.output.write("${target.startupCommand}\n".encodeToByteArray())
+                opened.output.flush()
+            }
+            synchronized(resizeLock) { appliedSize = size }
+            shell = opened
+            inputDecided.countDown()
+            // The size may have changed while connecting.
+            applySize()
+            return opened
+        } finally {
+            connectProfile = null
         }
-        val opened = openShell(checkNotNull(lease))
-        channel = opened
-        // [close] either saw the channel, or is seen here.
-        throwIfClosed()
-        val size = wantedSize
-        opened.connect(size, options.connectTimeoutMs)
-        if (profile.startupCommand.isNotBlank()) {
-            opened.output.write("${profile.startupCommand}\n".encodeToByteArray())
-            opened.output.flush()
-        }
-        synchronized(resizeLock) { appliedSize = size }
-        shell = opened
-        inputDecided.countDown()
-        // The size may have changed while connecting.
-        applySize()
-        return opened
     }
 
     /** Sends the latest size unless the remote end has it. Network I/O. */
@@ -231,6 +271,7 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
 
     override val input: InputStream get() = pipe.source
     override val output: OutputStream by lazy { channel.outputStream }
+    override val isOutputEnded: Boolean get() = pipe.isClosed || channel.isEOF || channel.isClosed
 
     override fun connect(size: TerminalSize, timeoutMs: Int) {
         channel.setPty(true)
@@ -289,7 +330,9 @@ internal class BytePipe(capacity: Int) {
     private val buffer = ByteArray(capacity)
     private var start = 0
     private var size = 0
-    private var isClosed = false
+    private var closed = false
+
+    val isClosed: Boolean get() = synchronized(lock) { closed }
 
     val sink: OutputStream = object : OutputStream() {
         override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
@@ -313,7 +356,7 @@ internal class BytePipe(capacity: Int) {
     /** Ends the input: what is buffered can still be read, and further writes fail. */
     fun close() {
         synchronized(lock) {
-            isClosed = true
+            closed = true
             lock.notifyAll()
         }
     }
@@ -323,8 +366,8 @@ internal class BytePipe(capacity: Int) {
         val end = offset + length
         synchronized(lock) {
             while (from < end) {
-                while (size == buffer.size && !isClosed) lock.wait()
-                if (isClosed) throw IOException("The pipe is closed")
+                while (size == buffer.size && !closed) lock.wait()
+                if (closed) throw IOException("The pipe is closed")
                 val at = (start + size) % buffer.size
                 val count = minOf(end - from, buffer.size - size, buffer.size - at)
                 bytes.copyInto(buffer, at, from, from + count)
@@ -338,7 +381,7 @@ internal class BytePipe(capacity: Int) {
     private fun take(into: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         synchronized(lock) {
-            while (size == 0 && !isClosed) lock.wait()
+            while (size == 0 && !closed) lock.wait()
             if (size == 0) return -1
             val count = minOf(length, size, buffer.size - start)
             buffer.copyInto(into, offset, start, start + count)

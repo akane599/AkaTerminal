@@ -1,26 +1,33 @@
 package com.ivarna.akassh.core.runtime
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import androidx.annotation.MainThread
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
+import com.ivarna.akassh.core.service.AppExit
 import com.ivarna.akassh.core.service.ConnectionService
+import com.ivarna.akassh.core.service.ConnectionServiceHost
 import com.ivarna.akassh.core.sftp.SftpRepository
+import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.ssh.CryptoBootstrap
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnectionManager
 import com.ivarna.akassh.core.ssh.SshShellTransport
 import com.ivarna.akassh.core.terminal.SessionRegistry
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.tunnel.TunnelManager
-import com.ivarna.akassh.core.tunnel.TunnelManagerHolder
 import com.ivarna.akassh.core.utils.BatteryPreferences
-import com.ivarna.akassh.core.vault.VaultHolder
+import com.ivarna.akassh.core.vault.AndroidKeystoreVaultCipher
+import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -30,6 +37,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import java.io.File
 
 /** The app's connections and what keeps them going, created once and shared by all screens and the service. */
 object AppRuntime {
@@ -44,6 +52,8 @@ object AppRuntime {
         private set
     lateinit var sftp: SftpRepository
         private set
+    lateinit var sftpTransfers: SftpTransferManager
+        private set
     lateinit var sessions: SessionRegistry
         private set
     lateinit var powerMonitor: PowerAndNetworkMonitor
@@ -51,21 +61,28 @@ object AppRuntime {
     lateinit var vaultAutoLock: VaultAutoLock
         private set
 
+    /** Quick-connect host currently open in SFTP; survives config changes and is scrubbed on exit/lock. */
+    internal val sftpQuickHost = MutableStateFlow<HostProfile?>(null)
+
     private lateinit var appContext: Context
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Parent of the automatic tunnel starts, each of which goes through several rules. */
-    private val tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+    private var tunnelStarts = SupervisorJob(scope.coroutineContext.job)
     private var isInitialized = false
+
+    @Volatile
+    private var launchActivityClass: Class<out Activity>? = null
 
     // A flow, so that the app lock can wait for the last one.
     private val activeSftpTransfers = MutableStateFlow(0)
 
     val activeSftpTransferCount: Int get() = activeSftpTransfers.value
 
-    /** Called by the Application; later calls do nothing. */
+    /** Called by the Application; later calls do nothing beyond recording [launchActivity] if provided. */
     @MainThread
-    fun initialize(context: Context) {
+    fun initialize(context: Context, launchActivity: Class<out Activity>? = null) {
+        if (launchActivity != null) launchActivityClass = launchActivity
         if (isInitialized) return
         isInitialized = true
         appContext = context.applicationContext
@@ -73,13 +90,26 @@ object AppRuntime {
         // Loading BouncyCastle would hold up the start. Whoever connects first waits for it.
         scope.launch { CryptoBootstrap.ensureInitialized() }
 
-        vault = VaultHolder.get(appContext)
+        vault = VaultRepository(
+            vaultFile = File(appContext.filesDir, "vault/vault.enc"),
+            cipher = AndroidKeystoreVaultCipher(),
+        )
         ssh = SshConnectionManager(vault, onDeadSessionDetected = ::onDeadSession)
         interactionBridge = SshInteractionBridge()
-        tunnels = TunnelManagerHolder.getOrCreate {
-            TunnelManager(ssh, onActiveCountChanged = { syncService(appContext) })
-        }
-        sftp = SftpRepository(ssh)
+        tunnels = TunnelManager(
+            connector = ssh,
+            onActiveCountChanged = { syncService(appContext) },
+            cleanupScope = scope,
+        )
+        sftp = SftpRepository(ssh, cleanupScope = scope)
+        sftpTransfers = SftpTransferManager(
+            scope = scope,
+            beginTransfer = ::beginSftpTransfer,
+            endTransfer = ::endSftpTransfer,
+            isOverwriteAllowed = {
+                vault.state.value is VaultState.Unlocked && !vaultAutoLock.isUnlockDue.value
+            },
+        )
         sessions = SessionRegistry(
             vault = vault,
             scope = scope,
@@ -98,15 +128,84 @@ object AppRuntime {
             // What ended the session may have ended the tunnels to the same host too.
             onDisconnected = { tunnels.refreshLiveness() },
         )
-        vaultAutoLock = VaultAutoLock(scope + Dispatchers.Main, activeSftpTransfers, vault::lock)
+        vaultAutoLock = VaultAutoLock(
+            scope = scope + Dispatchers.Main,
+            activeTransfers = activeSftpTransfers,
+            lockVault = {
+                sftpTransfers.cancelPendingOverwrite()
+                sftpQuickHost.value = null
+                vault.lock()
+                sessions.onVaultLocked()
+            },
+        )
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
+        ConnectionService.registerHost(
+            object : ConnectionServiceHost {
+                override fun liveSessionCount(): Int = sessions.liveSessionCount
+                override fun liveTunnelCount(): Int = tunnels.activeCount
+                override fun liveTransferCount(): Int = activeSftpTransferCount
+                override fun isWakeLockHeld(): Boolean = TerminalWakeLock.held.value
+                override fun toggleWakeLock(context: Context) = TerminalWakeLock.toggle(context)
+                override fun releaseWakeLock() = TerminalWakeLock.release()
+                override fun createLaunchIntent(context: Context): Intent? =
+                    launchActivityClass?.let { Intent(context, it) }
+            },
+        )
+        AppExit.registerRuntimeHandler(
+            object : AppExit.RuntimeHandler {
+                override fun releaseWakeLock() = TerminalWakeLock.release()
+                override fun stopTunnels() = stopAllTunnels()
+                override fun closeSessions(app: Context) = sessions.closeAll(app)
+                override fun closeConnections() {
+                    sftpTransfers.cancelAll()
+                    ssh.closeAll()
+                }
+                override fun lockVault() {
+                    sftpTransfers.cancelPendingOverwrite()
+                    sftpQuickHost.value = null
+                    vault.lock()
+                }
+            },
+        )
         powerMonitor.start(appContext)
+        scope.launch {
+            vaultAutoLock.isUnlockDue.collect { unlockDue ->
+                if (unlockDue) sftpTransfers.cancelPendingOverwrite()
+            }
+        }
+        scope.launch {
+            vault.state.collect { state ->
+                if (state !is VaultState.Unlocked) {
+                    sftpTransfers.cancelPendingOverwrite()
+                    sftpQuickHost.value = null
+                }
+            }
+        }
         scope.launch(Dispatchers.Main) {
             vault.state.map { it is VaultState.Unlocked }.distinctUntilChanged().filter { it }.collect {
                 // With the app lock on, the return to the foreground came while the vault was locked.
                 if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
             }
         }
+    }
+
+    /** Tears down singleton state so Robolectric tests run in isolation. */
+    @MainThread
+    internal fun resetForTest() {
+        if (isInitialized) {
+            powerMonitor.stop(appContext)
+            sessions.closeAll(appContext)
+            tunnelStarts.cancel()
+            scope.cancel()
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+        }
+        AppExit.resetRuntimeHandlerForTest()
+        ConnectionService.resetHostForTest()
+        sftpQuickHost.value = null
+        activeSftpTransfers.value = 0
+        launchActivityClass = null
+        isInitialized = false
     }
 
     /** The current battery policy, for everything that opens a connection. */

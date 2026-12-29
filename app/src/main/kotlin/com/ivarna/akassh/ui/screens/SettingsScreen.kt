@@ -21,20 +21,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.sharp.ArrowBack
 import androidx.compose.material.icons.automirrored.sharp.KeyboardArrowRight
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -51,18 +45,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.ivarna.akassh.BuildConfig
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.utils.MoshBackgroundMode
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
+import com.ivarna.akassh.ui.components.aka.AkaDialog
 import com.ivarna.akassh.ui.components.aka.AkaRow
 import com.ivarna.akassh.ui.components.aka.SectionLabel
 import com.ivarna.akassh.ui.components.aka.TileGap
@@ -251,7 +242,7 @@ private fun KeepAliveDialog(
     onSelect: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    SettingsPageDialog(
+    AkaDialog(
         title = title,
         onDismiss = onDismiss,
         confirmButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
@@ -440,34 +431,6 @@ internal fun SettingsPageChip(
     }
 }
 
-/** A dialog whose content scrolls. It sits a dye below the tiles, so that they stand out on it. */
-@Composable
-internal fun SettingsPageDialog(
-    title: String,
-    onDismiss: () -> Unit,
-    confirmButton: @Composable () -> Unit,
-    dismissButton: (@Composable () -> Unit)? = null,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = confirmButton,
-        dismissButton = dismissButton,
-        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
-        text = {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(AkaSpacing.md),
-                content = content,
-            )
-        },
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        tonalElevation = 0.dp,
-    )
-}
-
 /** Asks before something is removed for good. */
 @Composable
 internal fun SettingsPageConfirmDialog(
@@ -476,113 +439,10 @@ internal fun SettingsPageConfirmDialog(
     confirmLabel: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
-) {
-    SettingsPageDialog(
-        title = title,
-        onDismiss = onDismiss,
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                modifier = Modifier.heightIn(min = AkaSpacing.touch),
-                shape = MaterialTheme.shapes.small,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError,
-                ),
-            ) {
-                Text(confirmLabel, style = MaterialTheme.typography.labelLarge)
-            }
-        },
-        dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
-    ) {
-        Text(text)
-    }
-}
-
-/** A dialog's text field. An [error] takes the place of the [hint]. */
-@Composable
-internal fun SettingsPageField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    modifier: Modifier = Modifier,
-    error: String? = null,
-    hint: String? = null,
-    enabled: Boolean = true,
-    code: Boolean = false,
-    secret: Boolean = false,
-    lines: Int = 1,
-    keyboardType: KeyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
-) {
-    val note = error ?: hint
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        modifier = modifier.fillMaxWidth(),
-        enabled = enabled,
-        textStyle = if (code) CodeStyle else LocalTextStyle.current,
-        label = { Text(label) },
-        supportingText = if (note != null) {
-            { Text(note) }
-        } else {
-            null
-        },
-        isError = error != null,
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(autoCorrect = !(code || secret), keyboardType = keyboardType),
-        singleLine = lines == 1,
-        minLines = lines,
-        maxLines = lines,
-        shape = MaterialTheme.shapes.small,
-    )
-}
-
-/** A few short exclusive options next to each other, each with an optional second line in code. */
-@Composable
-internal fun <T> SettingsPageSegments(
-    options: List<T>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    label: (T) -> String,
-    enabled: Boolean = true,
-    code: ((T) -> String)? = null,
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm),
-    ) {
-        options.forEach { option ->
-            val interaction = remember { MutableInteractionSource() }
-            val pressed by interaction.collectIsPressedAsState()
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .akaSelection(option == selected, pressed = pressed, shape = MaterialTheme.shapes.small)
-                    .selectable(
-                        selected = option == selected,
-                        interactionSource = interaction,
-                        indication = null,
-                        enabled = enabled,
-                        role = Role.RadioButton,
-                        onClick = { onSelect(option) },
-                    )
-                    .heightIn(min = AkaSpacing.touch)
-                    .padding(horizontal = AkaSpacing.xs, vertical = AkaSpacing.sm),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(
-                    label(option),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                )
-                if (code != null) {
-                    Text(code(option), style = CodeStyle, color = MaterialTheme.colorScheme.secondary)
-                }
-            }
-        }
-    }
-}
+) = AkaConfirmDialog(
+    title = title,
+    text = text,
+    confirmLabel = confirmLabel,
+    onConfirm = onConfirm,
+    onDismiss = onDismiss,
+)

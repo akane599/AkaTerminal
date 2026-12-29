@@ -19,6 +19,7 @@ public final class TerminalColors {
 
     /** Reset a particular indexed color with the default color from the color theme. */
     public void reset(int index) {
+        if (index < 0 || index >= mCurrentColors.length) return;
         mCurrentColors[index] = COLOR_SCHEME.mDefaultColors[index];
     }
 
@@ -69,8 +70,30 @@ public final class TerminalColors {
 
     /** Try parse a color from a text parameter and into a specified index. */
     public void tryParseColor(int intoIndex, String textParameter) {
+        if (intoIndex < 0 || intoIndex >= mCurrentColors.length) return;
         int c = parse(textParameter);
         if (c != 0) mCurrentColors[intoIndex] = c;
+    }
+
+    /**
+     * Get the perceived brightness of the color based on its RGB components.
+     *
+     * https://www.nbdtech.com/Blog/archive/2008/04/27/Calculating-the-Perceived-Brightness-of-a-Color.aspx
+     * http://alienryderflex.com/hsp.html
+     *
+     * @param color The color code int.
+     * @return Returns value between 0-255.
+     */
+    public static int getPerceivedBrightnessOfColor(int color) {
+        int red = (color >> 16) & 0xFF;
+        int green = (color >> 8) & 0xFF;
+        int blue = color & 0xFF;
+        return (int)
+            Math.floor(Math.sqrt(
+                Math.pow(red, 2) * 0.241 +
+                    Math.pow(green, 2) * 0.691 +
+                    Math.pow(blue, 2) * 0.068
+            ));
     }
 
 }

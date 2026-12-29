@@ -1,7 +1,11 @@
 package com.ivarna.akassh.core.vault
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -14,6 +18,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class VaultRepositoryTest {
 
@@ -158,6 +169,54 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun importHostsAndTunnels_runsLinearMergeOffCallerThread() = runBlocking {
+        val callerExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-caller-test") }
+        val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-io-test") }
+        val callerDispatcher = callerExecutor.asCoroutineDispatcher()
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        try {
+            val repository = VaultRepository(file, cipher, ioDispatcher = ioDispatcher)
+            repository.unlock()
+            repository.upsertHost(host("existing"))
+
+            val hosts = List(200) { host("h$it") } + host("existing").copy(port = 2222)
+            val tunnels = List(15_000) { tunnel("t$it", "h${it % 200}") }
+
+            val started = CompletableDeferred<Unit>()
+            val importStartNs = AtomicLong()
+            val callerFreeDelayMs = CompletableDeferred<Long>()
+            val importJob = launch(callerDispatcher) {
+                importStartNs.set(System.nanoTime())
+                started.complete(Unit)
+                repository.importHostsAndTunnels(hosts, tunnels)
+            }
+            val probeJob = launch(callerDispatcher) {
+                started.await()
+                callerFreeDelayMs.complete((System.nanoTime() - importStartNs.get()) / 1_000_000L)
+            }
+            val totalStartNs = System.nanoTime()
+            importJob.join()
+            probeJob.join()
+            val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+            val callerBlockedMs = callerFreeDelayMs.await()
+
+            assertEquals(201, repository.data().hosts.size)
+            assertEquals("existing" to 2222, repository.data().hosts.first().let { it.id to it.port })
+            assertEquals(15_000, repository.data().tunnels.size)
+            assertTrue(
+                "Expected caller thread to stay unblocked (< 150 ms), was blocked ${callerBlockedMs}ms",
+                callerBlockedMs < 150,
+            )
+            assertTrue("Expected O(N+M) import (< 1000 ms), took ${totalMs}ms", totalMs < 1_000)
+        } finally {
+            callerDispatcher.close()
+            ioDispatcher.close()
+            callerExecutor.shutdownNow()
+            ioExecutor.shutdownNow()
+        }
+    }
+
+    @Test
     fun knownHosts_areKeyedByHostAndAlgorithm() = runTest {
         val repository = unlocked()
         repository.save(known("h:22", "ssh-ed25519", "SHA256:old"))
@@ -174,6 +233,91 @@ class VaultRepositoryTest {
         assertEquals(2, repository.findAll().size)
         repository.remove("h:22")
         assertEquals(listOf("h:2222"), repository.findAll().map { it.hostKeyId })
+    }
+
+    @Test
+    fun replaceForHost_replacesAllAlgorithmsInOneWrite_andKeepsOtherHosts() = runTest {
+        var encryptCount = 0
+        val hooked = HookedCipher { encryptCount++ }
+        val repository = unlocked(hooked)
+        repository.save(known("h:22", "ssh-rsa", "SHA256:rsa"))
+        repository.save(known("h:22", "rsa-sha2-512", "SHA256:rsa512"))
+        repository.save(known("h:22", "ecdsa-sha2-nistp256", "SHA256:ecdsa"))
+        repository.save(known("other:22", "ssh-ed25519", "SHA256:other"))
+
+        encryptCount = 0
+        val replacement = known("h:22", "ssh-ed25519", "SHA256:new")
+        repository.replaceForHost(replacement)
+
+        assertEquals(1, encryptCount)
+        assertEquals(listOf(replacement), repository.findAnyForHost("h:22"))
+        assertEquals(listOf(known("other:22", "ssh-ed25519", "SHA256:other")), repository.findAnyForHost("other:22"))
+        assertEquals(repository.data(), unlocked().data())
+    }
+
+    @Test
+    fun replaceForHost_whenLockedOrFailing_throwsAndLeavesEntriesIntact() = runTest {
+        val hooked = HookedCipher()
+        val repository = unlocked(hooked)
+        val initial = known("h:22", "rsa-sha2-512", "SHA256:old")
+        repository.save(initial)
+        val before = file.readBytes()
+
+        hooked.duringEncrypt = { throw VaultCryptoException("keystore error") }
+        assertFails<VaultCryptoException> { repository.replaceForHost(known("h:22", "ssh-ed25519", "SHA256:new")) }
+        assertEquals(listOf(initial), repository.findAnyForHost("h:22"))
+        assertArrayEquals(before, file.readBytes())
+
+        hooked.duringEncrypt = {}
+        repository.lock()
+        assertFails<VaultLockedException> { repository.replaceForHost(known("h:22", "ssh-ed25519", "SHA256:new")) }
+        assertEquals(listOf(initial), unlocked().findAnyForHost("h:22"))
+    }
+
+    @Test
+    fun clearKnownHosts_removesAllEntriesInOneWrite_andKeepsOtherVaultData() = runTest {
+        var encryptCount = 0
+        val hooked = HookedCipher { encryptCount++ }
+        val repository = unlocked(hooked)
+        repository.upsertHost(host("a"))
+        repository.upsertKey(key("k"))
+        repository.upsertTunnel(tunnel("t", "a"))
+        repository.save(known("h1:22", "ssh-ed25519", "SHA256:1"))
+        repository.save(known("h1:22", "ssh-rsa", "SHA256:2"))
+        repository.save(known("h2:2222", "ssh-ed25519", "SHA256:3"))
+
+        encryptCount = 0
+        repository.clearKnownHosts()
+
+        assertEquals(1, encryptCount)
+        assertTrue(repository.findAll().isEmpty())
+        assertEquals(listOf("a"), repository.data().hosts.map { it.id })
+        assertEquals(listOf("k"), repository.data().keys.map { it.id })
+        assertEquals(listOf("t"), repository.data().tunnels.map { it.id })
+        assertEquals(repository.data(), unlocked().data())
+
+        // Clearing an already-empty known_hosts list should not rewrite the vault file.
+        repository.clearKnownHosts()
+        assertEquals(1, encryptCount)
+    }
+
+    @Test
+    fun clearKnownHosts_whenLockedOrFailing_throwsAndLeavesEntriesIntact() = runTest {
+        val hooked = HookedCipher()
+        val repository = unlocked(hooked)
+        repository.save(known("h1:22", "ssh-ed25519", "SHA256:1"))
+        repository.save(known("h2:22", "ssh-rsa", "SHA256:2"))
+        val before = file.readBytes()
+
+        hooked.duringEncrypt = { throw VaultCryptoException("keystore error") }
+        assertFails<VaultCryptoException> { repository.clearKnownHosts() }
+        assertEquals(2, repository.findAll().size)
+        assertArrayEquals(before, file.readBytes())
+
+        hooked.duringEncrypt = {}
+        repository.lock()
+        assertFails<VaultLockedException> { repository.clearKnownHosts() }
+        assertEquals(2, unlocked().findAll().size)
     }
 
     @Test
@@ -260,6 +404,74 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun replaceVaultFile_syncsParentDirectoryAfterAtomicMove() {
+        file.parentFile?.mkdirs()
+        val temp = File(file.path + ".tmp").apply { writeBytes("new-vault".encodeToByteArray()) }
+        val moveCalls = mutableListOf<List<CopyOption>>()
+        var syncedFile: Path? = null
+        var syncedDir: Path? = null
+
+        replaceVaultFile(
+            temp = temp.toPath(),
+            target = file.toPath(),
+            move = { src, dst, opts ->
+                moveCalls += opts.toList()
+                Files.move(src, dst, *opts)
+            },
+            syncFile = { syncedFile = it },
+            syncDirectory = { syncedDir = it },
+        )
+
+        assertEquals(listOf(listOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)), moveCalls)
+        assertNull(syncedFile)
+        assertEquals(file.toPath().toAbsolutePath().parent, syncedDir)
+        assertFalse(temp.exists())
+        assertEquals("new-vault", file.readText())
+    }
+
+    @Test
+    fun replaceVaultFile_onAtomicMoveUnsupported_fallsBackToMoveAndSyncsTargetAndParent() {
+        file.parentFile?.mkdirs()
+        file.writeBytes("old-vault".encodeToByteArray())
+        val temp = File(file.path + ".tmp").apply { writeBytes("new-vault".encodeToByteArray()) }
+        val moveCalls = mutableListOf<List<CopyOption>>()
+        var syncedFile: Path? = null
+        var syncedDir: Path? = null
+
+        replaceVaultFile(
+            temp = temp.toPath(),
+            target = file.toPath(),
+            move = { src, dst, opts ->
+                moveCalls += opts.toList()
+                if (StandardCopyOption.ATOMIC_MOVE in opts) {
+                    throw AtomicMoveNotSupportedException(src.toString(), dst.toString(), "simulated")
+                }
+                Files.move(src, dst, *opts)
+            },
+            syncFile = { path ->
+                syncedFile = path
+                java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.WRITE).use { it.force(true) }
+            },
+            syncDirectory = { dir ->
+                syncedDir = dir
+                java.nio.channels.FileChannel.open(dir, java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+            },
+        )
+
+        assertEquals(
+            listOf(
+                listOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING),
+                listOf(StandardCopyOption.REPLACE_EXISTING),
+            ),
+            moveCalls,
+        )
+        assertEquals(file.toPath(), syncedFile)
+        assertEquals(file.toPath().toAbsolutePath().parent, syncedDir)
+        assertFalse(temp.exists())
+        assertEquals("new-vault", file.readText())
+    }
+
+    @Test
     fun staleTempFile_isIgnoredAndRemoved() = runTest {
         unlocked().upsertHost(host("a"))
         val temp = File(file.path + ".tmp").apply { writeText("half a vault") }
@@ -305,6 +517,24 @@ class VaultRepositoryTest {
         file.parentFile?.mkdirs()
         file.writeBytes(cipher.encrypt("""{"version":2}""".encodeToByteArray()))
         assertTrue(repository().unlock() is VaultState.Error)
+    }
+
+    @Test
+    fun vaultFromANewerApp_withBreakingSchema_reportsNewerVersion() = runTest {
+        file.parentFile?.mkdirs()
+        val v2UnknownEnum = """{"version":2,"hosts":[{"id":"1","name":"h","hostname":"h","username":"u","authMethod":"FIDO2"}]}"""
+        file.writeBytes(cipher.encrypt(v2UnknownEnum.encodeToByteArray()))
+        assertEquals(
+            VaultState.Error("The vault was written by a newer version of the app"),
+            repository().unlock(),
+        )
+
+        val v2ChangedShape = """{"version":2,"hosts":"incompatible-v2-shape"}"""
+        file.writeBytes(cipher.encrypt(v2ChangedShape.encodeToByteArray()))
+        assertEquals(
+            VaultState.Error("The vault was written by a newer version of the app"),
+            repository().unlock(),
+        )
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.ivarna.akassh.core.runtime
 
 import com.ivarna.akassh.core.ssh.HostKeyPrompt
 import com.ivarna.akassh.core.ssh.KeyboardInteractiveField
+import com.ivarna.akassh.ui.components.formatKeyboardInteractiveTarget
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -69,6 +70,29 @@ class SshInteractionBridgeTest {
         }
 
         assertEquals(listOf("123456"), answers.await())
+    }
+
+    @Test
+    fun `keyboard interactive prompts preserve app-trusted host and username`() = runTest {
+        val fields = listOf(KeyboardInteractiveField("Code:", echo = false))
+        val answers = async {
+            bridge.promptKeyboardInteractive("Bastion", "admin", "Prod", "Enter root password", fields)
+        }
+
+        pending<PendingSshPrompt.KeyboardInteractive>().run {
+            assertEquals("Bastion", hostLabel)
+            assertEquals("admin", username)
+            assertEquals("Prod", name)
+            assertEquals("Enter root password", instruction)
+            assertEquals(fields, this.fields)
+            respond(listOf("otp"))
+        }
+
+        assertEquals(listOf("otp"), answers.await())
+        assertEquals("For admin@Bastion", formatKeyboardInteractiveTarget("Bastion", "admin"))
+        assertEquals("For Bastion", formatKeyboardInteractiveTarget("Bastion", ""))
+        assertEquals("For admin", formatKeyboardInteractiveTarget("", "admin"))
+        assertNull(formatKeyboardInteractiveTarget("  ", ""))
     }
 
     @Test

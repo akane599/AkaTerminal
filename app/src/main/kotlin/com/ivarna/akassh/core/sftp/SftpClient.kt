@@ -9,6 +9,7 @@ import com.ivarna.akassh.core.vault.HostProfile
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -90,11 +91,16 @@ internal interface SftpChannelApi : Closeable {
 class SftpRepository internal constructor(
     private val connector: SshConnector,
     private val ioDispatcher: CoroutineDispatcher,
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     private val openChannel: (SshSessionLease, SshConnectOptions) -> SftpChannelApi,
 ) {
-    constructor(connector: SshConnector) : this(
+    constructor(
+        connector: SshConnector,
+        cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) : this(
         connector,
         Dispatchers.IO,
+        cleanupScope,
         { lease, options -> JschSftpChannel(lease, options.connectTimeoutMs) },
     )
 
@@ -108,7 +114,9 @@ class SftpRepository internal constructor(
         var session: SftpSession? = null
         try {
             // Stored from inside: a cancellation at the last moment would drop a returned session.
-            withContext(ioDispatcher) { session = SftpSession(lease, openChannel(lease, options), ioDispatcher) }
+            withContext(ioDispatcher) {
+                session = SftpSession(lease, openChannel(lease, options), ioDispatcher, cleanupScope)
+            }
             return checkNotNull(session)
         } catch (e: Throwable) {
             session?.close() ?: lease.close()
@@ -128,6 +136,7 @@ class SftpSession internal constructor(
     private val lease: SshSessionLease,
     private val channel: SftpChannelApi,
     private val ioDispatcher: CoroutineDispatcher,
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) : Closeable {
 
     private val isClosed = AtomicBoolean()
@@ -193,13 +202,15 @@ class SftpSession internal constructor(
             return@onChannel
         }
         try {
-            channel.openWrite(staged).use { copy(input, it, totalBytes, onProgress) }
-            copyAccess(existing, staged)
+            channel.openWrite(staged.file).use { copy(input, it, totalBytes, onProgress) }
+            copyAccess(existing, staged.file)
             currentCoroutineContext().ensureActive()
-            replace(target, staged)
+            replace(target, staged.file)
         } catch (e: Throwable) {
-            runCatching { channel.rm(staged) }
+            runCatching { channel.rm(staged.file) }
             throw e
+        } finally {
+            runCatching { channel.rmdir(staged.dir) }
         }
     }
 
@@ -225,11 +236,20 @@ class SftpSession internal constructor(
     suspend fun delete(path: String, recursive: Boolean = false) = onChannel {
         if (path.isBlank()) throw IOException("No path to delete")
         val target = resolve(path)
+        val pwd = SftpPaths.normalize(channel.pwd())
         // The home directory or one above it: rather a mistake than a wish.
-        if (target == "/" || "${SftpPaths.normalize(channel.pwd())}/".startsWith("$target/")) {
+        if (isProtected(target, pwd)) {
             throw IOException("Refusing to delete $target")
         }
-        deleteEntry(target, recursive)
+        val attributes = channel.lstat(target)
+        if (!attributes.isSymlink && attributes.isDirectory) {
+            val realTarget = SftpPaths.normalize(channel.realpath(target))
+            val realPwd = SftpPaths.normalize(channel.realpath(pwd))
+            if (isProtected(realTarget, realPwd)) {
+                throw IOException("Refusing to delete $target")
+            }
+        }
+        deleteEntry(target, recursive, attributes)
     }
 
     /** The start of a file as text, decoding at most [maxBytes]. */
@@ -257,7 +277,7 @@ class SftpSession internal constructor(
      * may never end on its own, on a dead connection.
      */
     fun closeAfterCancelling(timeoutMs: Long = CLEANUP_TIMEOUT_MS) {
-        CoroutineScope(ioDispatcher).launch {
+        cleanupScope.launch(ioDispatcher) {
             withTimeoutOrNull(timeoutMs) { mutex.withLock { } }
             close()
         }
@@ -266,7 +286,7 @@ class SftpSession internal constructor(
     /** Returns at once, also on the main thread; a running operation fails. */
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
-        CoroutineScope(ioDispatcher).launch {
+        cleanupScope.launch(ioDispatcher) {
             try {
                 runCatching { channel.close() }
             } finally {
@@ -289,17 +309,47 @@ class SftpSession internal constructor(
     private fun requireFile(path: String): SftpAttributes =
         channel.stat(path).also { if (it.isDirectory) throw IOException("$path is a directory") }
 
-    /** An empty file next to [target] that nobody else can read, or null if there can't be one. */
-    private fun createStaged(target: String): String? {
-        val staged = siblingOf(target, "tmp")
+    private data class StagedFile(val dir: String, val file: String)
+
+    /**
+     * An empty `0600` file inside an owner-only (`0700`) staging directory next to [target], or null
+     * if the server can't guarantee owner-only staging (in which case the caller overwrites in place).
+     */
+    private fun createStaged(target: String): StagedFile? {
+        val dir = siblingOf(target, "stage")
         try {
-            channel.openWrite(staged).close()
-        } catch (_: IOException) {
+            channel.mkdir(dir)
+        } catch (e: IOException) {
+            if (!lease.isConnected) throw e
             return null
         }
-        // The file it replaces may be a secret.
-        ignoringRefusal { channel.chmod(staged, OWNER_ONLY) }
-        return staged
+        var file: String? = null
+        try {
+            // Lock down the staging directory before creating any file inside it.
+            channel.chmod(dir, OWNER_DIR_ONLY)
+            val dirAttrs = channel.lstat(dir)
+            if (!dirAttrs.isDirectory || dirAttrs.isSymlink || !isOwnerOnly(dirAttrs.mode)) {
+                runCatching { channel.rmdir(dir) }
+                return null
+            }
+            val staged = SftpPaths.join(dir, "upload-${UUID.randomUUID().toString().take(8)}.tmp")
+            file = staged
+            channel.openWrite(staged).close()
+            // The file it replaces may be a secret.
+            channel.chmod(staged, OWNER_ONLY)
+            val fileAttrs = channel.lstat(staged)
+            if (fileAttrs.isDirectory || fileAttrs.isSymlink || !isOwnerOnly(fileAttrs.mode)) {
+                runCatching { channel.rm(staged) }
+                runCatching { channel.rmdir(dir) }
+                return null
+            }
+            return StagedFile(dir, staged)
+        } catch (e: IOException) {
+            file?.let { runCatching { channel.rm(it) } }
+            runCatching { channel.rmdir(dir) }
+            if (!lease.isConnected) throw e
+            return null
+        }
     }
 
     /** As far as the server allows: only root may give files away. */
@@ -352,7 +402,8 @@ class SftpSession internal constructor(
         val target = if (own.isSymlink) {
             try {
                 channel.stat(path)
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (!lease.isConnected) throw e
                 own // Broken, or not ours to see.
             }
         } else {
@@ -369,27 +420,56 @@ class SftpSession internal constructor(
         )
     }
 
-    private suspend fun deleteEntry(path: String, recursive: Boolean) {
-        currentCoroutineContext().ensureActive()
-        // Asked again for every directory, as the listing it was found in may be outdated by now.
-        val attributes = channel.lstat(path)
-        if (attributes.isSymlink || !attributes.isDirectory) {
-            channel.rm(path)
-            return
+    private data class DeleteFrame(
+        val path: String,
+        val depth: Int,
+        var expanded: Boolean = false,
+        val knownAttributes: SftpAttributes? = null,
+    )
+
+    private suspend fun deleteEntry(
+        root: String,
+        recursive: Boolean,
+        knownAttributes: SftpAttributes? = null,
+    ) {
+        val stack = ArrayDeque<DeleteFrame>().apply {
+            addLast(DeleteFrame(root, depth = 0, knownAttributes = knownAttributes))
         }
-        if (recursive) {
-            for (child in channel.list(path)) {
+        while (stack.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val frame = stack.last()
+            if (frame.expanded) {
+                stack.removeLast()
+                channel.rmdir(frame.path)
+                continue
+            }
+            // Asked again for every directory, as the listing it was found in may be outdated by now.
+            val attributes = frame.knownAttributes ?: channel.lstat(frame.path)
+            if (attributes.isSymlink || !attributes.isDirectory) {
+                stack.removeLast()
+                channel.rm(frame.path)
+                continue
+            }
+            frame.expanded = true
+            if (!recursive) continue
+            if (frame.depth >= MAX_DELETE_DEPTH) {
+                throw IOException("Refusing to delete past depth $MAX_DELETE_DEPTH at ${frame.path}")
+            }
+            val subdirs = ArrayList<String>()
+            for (child in channel.list(frame.path)) {
                 currentCoroutineContext().ensureActive()
                 if (!isChild(child.name)) continue
-                val childPath = SftpPaths.join(path, child.name)
+                val childPath = SftpPaths.join(frame.path, child.name)
                 if (child.attributes.isDirectory && !child.attributes.isSymlink) {
-                    deleteEntry(childPath, recursive = true)
+                    subdirs += childPath
                 } else {
                     channel.rm(childPath)
                 }
             }
+            for (i in subdirs.lastIndex downTo 0) {
+                stack.addLast(DeleteFrame(subdirs[i], frame.depth + 1))
+            }
         }
-        channel.rmdir(path)
     }
 
     private suspend fun copy(
@@ -415,14 +495,26 @@ class SftpSession internal constructor(
     private companion object {
         const val BUFFER_BYTES = 64 * 1024
         const val CLEANUP_TIMEOUT_MS = 3_000L
+        const val MAX_DELETE_DEPTH = 256
 
         /** 0600 */
         const val OWNER_ONLY = 0x180
+
+        /** 0700 */
+        const val OWNER_DIR_ONLY = 0x1c0
+
+        /** 0077 (group and other rwx bits) */
+        const val GROUP_OR_OTHER = 0x3f
+
+        fun isOwnerOnly(mode: Int?): Boolean = mode != null && (mode and GROUP_OR_OTHER) == 0
 
         fun siblingOf(path: String, extension: String): String = SftpPaths.join(
             SftpPaths.parent(path),
             ".akassh-upload-${UUID.randomUUID().toString().take(8)}.$extension",
         )
+
+        fun isProtected(candidate: String, home: String): Boolean =
+            candidate == "/" || "$home/".startsWith("$candidate/")
 
         /** Names with a slash are not valid, and could lead out of the directory (here or on this device). */
         fun isChild(name: String): Boolean = name.isNotEmpty() && name != "." && name != ".." && '/' !in name

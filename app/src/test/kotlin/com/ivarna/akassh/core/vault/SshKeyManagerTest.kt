@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.security.KeyPairGenerator
+import java.security.Provider
 import java.security.Security
 import java.util.Base64
 
@@ -223,4 +224,33 @@ class SshKeyManagerTest {
         assertEquals(1, names.count { it == "BC" })
         assertTrue(names.indexOf("BC") > 0)
     }
+
+    @Test
+    fun keyOperations_replaceCutDownBcStubLast() {
+        val bcName = BouncyCastleProvider.PROVIDER_NAME
+        val samplePem = SshKeyManager.generateKey("seed", KeyAlgorithm.ED25519).privateKeyPem
+        try {
+            Security.removeProvider(bcName)
+            Security.insertProviderAt(CutDownBcProvider(), 2)
+            SshKeyManager.generateKey("after-stub", KeyAlgorithm.ED25519)
+            val afterGenerate = Security.getProviders()
+            assertEquals(1, afterGenerate.count { it.name == bcName })
+            assertTrue("Expected full BouncyCastleProvider last after generateKey", afterGenerate.last() is BouncyCastleProvider)
+
+            Security.removeProvider(bcName)
+            Security.insertProviderAt(CutDownBcProvider(), 2)
+            assertTrue(SshKeyManager.importPrivateKey("imported", samplePem) is KeyImportResult.Ok)
+            val afterImport = Security.getProviders()
+            assertEquals(1, afterImport.count { it.name == bcName })
+            assertTrue("Expected full BouncyCastleProvider last after importPrivateKey", afterImport.last() is BouncyCastleProvider)
+        } finally {
+            if (Security.getProvider(bcName) !is BouncyCastleProvider) {
+                Security.removeProvider(bcName)
+                Security.addProvider(BouncyCastleProvider())
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private class CutDownBcProvider : Provider(BouncyCastleProvider.PROVIDER_NAME, 1.0, "Android BC stub")
 }
