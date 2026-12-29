@@ -42,7 +42,7 @@ class VaultAutoLock internal constructor(
     /** Call when the app leaves the screen, if the app lock is on. */
     fun onBackground() {
         leftAtMs = elapsedRealtimeMs()
-        lockAfterTransfers(delayMs = graceMs)
+        lockAfterTransfers(delayMs = if (isUnlockDue.value) 0L else graceMs)
     }
 
     /** Call when the app is back, before it shows anything. */
@@ -64,6 +64,7 @@ class VaultAutoLock internal constructor(
 
     /** The user proved to be who they are. */
     fun onAuthenticated() {
+        leftAtMs = null
         _isUnlockDue.value = false
         timer?.cancel()
     }
