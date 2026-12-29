@@ -182,12 +182,14 @@ class SshConnectionManager internal constructor(
             backgroundKeepAliveSeconds = backgroundSeconds,
             isInBackground = isInBackground,
         )
-        val connections = synchronized(stateLock) {
+        val (policyCount, connections) = synchronized(stateLock) {
             keepAlivePolicy = policy
             keepAlivePolicyCount++
-            live.toList()
+            keepAlivePolicyCount to live.toList()
         }
-        connections.forEach { setKeepAlive(it, policy.effectiveKeepAliveSeconds(it.profile.keepAliveSeconds)) }
+        connections.forEach {
+            applyKeepAlivePolicy(it, policyCount, policy.effectiveKeepAliveSeconds(it.profile.keepAliveSeconds))
+        }
     }
 
     /** Disconnects everything; attempts that are still connecting fail once they get through. */
@@ -259,10 +261,17 @@ class SshConnectionManager internal constructor(
             connection.leases++
             live += connection
             connection.hop.poolKey?.let { pool[it] = connection }
-            keepAlivePolicy.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
+            keepAlivePolicy
+                ?.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
+                ?.let { keepAlivePolicyCount to it }
         }
         if (changedPolicy != null) {
-            setKeepAlive(connection, changedPolicy.effectiveKeepAliveSeconds(connection.profile.keepAliveSeconds))
+            val (policyCount, policy) = changedPolicy
+            applyKeepAlivePolicy(
+                connection,
+                policyCount,
+                policy.effectiveKeepAliveSeconds(connection.profile.keepAliveSeconds),
+            )
         }
         return Lease(connection, connection.profile)
     }
@@ -276,6 +285,14 @@ class SshConnectionManager internal constructor(
             if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
         }
         scope.launch { connection.tearDown() }
+    }
+
+    private fun applyKeepAlivePolicy(connection: PooledConnection, policyCount: Int, seconds: Int) {
+        synchronized(connection.keepAliveLock) {
+            if (policyCount < connection.appliedPolicyCount) return
+            connection.appliedPolicyCount = policyCount
+            setKeepAlive(connection, seconds)
+        }
     }
 
     private fun setKeepAlive(connection: PooledConnection, seconds: Int) {
@@ -337,10 +354,12 @@ class SshConnectionManager internal constructor(
     /** @property poolKey null for a connection that isn't shared */
     private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
 
-    /** The mutable fields are guarded by [stateLock]. */
+    /** The mutable fields are guarded by [stateLock] (except [appliedPolicyCount], guarded by [keepAliveLock]). */
     private class PooledConnection(val hop: Hop, val link: SshLink, private val parent: SshSessionLease?) {
         var leases = 0
         var isClosed = false
+        val keepAliveLock = Any()
+        var appliedPolicyCount = 0
 
         private val probe = AtomicReference<Job?>()
 
@@ -371,7 +390,7 @@ class SshConnectionManager internal constructor(
         override val isConnected: Boolean get() = !isReleased.get() && connection.link.isConnected
 
         override fun setKeepAliveSeconds(seconds: Int) {
-            if (!isReleased.get()) setKeepAlive(connection, seconds)
+            if (!isReleased.get()) synchronized(connection.keepAliveLock) { setKeepAlive(connection, seconds) }
         }
 
         override fun close() {

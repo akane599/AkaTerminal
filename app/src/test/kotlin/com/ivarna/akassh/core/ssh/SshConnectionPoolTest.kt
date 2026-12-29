@@ -17,6 +17,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SshConnectionPoolTest {
@@ -244,6 +247,47 @@ class SshConnectionPoolTest {
         assertEquals(0, dialer.links.single().keepAlive)
     }
 
+    @Test(timeout = 10_000)
+    fun keepAlive_staleRegisterPolicyCannotOverwriteNewerUpdateKeepAliveForAll() = runTest {
+        val ioManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.IO)
+        val gate = CompletableDeferred<Unit>()
+        val dialStarted = CompletableDeferred<Unit>()
+        val triggered = AtomicBoolean(false)
+        val updaterThread = AtomicReference<Thread?>()
+        dialer.beforeConnected = {
+            dialStarted.complete(Unit)
+            gate.await()
+        }
+        dialer.onLinkCreated = { link ->
+            link.onBeforeSetKeepAlive = { seconds ->
+                if (seconds == 0 && triggered.compareAndSet(false, true)) {
+                    updaterThread.set(
+                        thread {
+                            ioManager.updateKeepAliveForAll(
+                                isInBackground = false,
+                                foregroundSeconds = 45,
+                                backgroundSeconds = 0,
+                            )
+                        },
+                    )
+                    Thread.sleep(80)
+                }
+            }
+        }
+
+        val connecting = async(Dispatchers.IO) { ioManager.acquire(a, FakeLookup(a), interaction) }
+        dialStarted.await()
+        ioManager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+        gate.complete(Unit)
+        val lease = connecting.await()
+        updaterThread.get()?.join(5_000)
+
+        val link = dialer.links.single()
+        assertEquals("newer foreground policy must win over stale register snapshot", 45, link.keepAlive)
+        lease.close()
+        ioManager.closeAll()
+    }
+
     @Test
     fun unansweredProbe_cutsTheConnectionOff() = runTest {
         var detected = 0
@@ -316,6 +360,7 @@ class SshConnectionPoolTest {
         val disconnected = mutableListOf<String>()
         val links = mutableListOf<FakeLink>()
         var beforeConnected: suspend (HostProfile) -> Unit = {}
+        var onLinkCreated: (FakeLink) -> Unit = {}
 
         override suspend fun dial(
             profile: HostProfile,
@@ -327,19 +372,23 @@ class SshConnectionPoolTest {
             dialed += profile.id
             beforeConnected(profile)
             val keepAlive = options.effectiveKeepAliveSeconds(profile.keepAliveSeconds)
-            return FakeLink(profile, via, keepAlive) { disconnected += profile.id }.also { links += it }
+            return FakeLink(profile, via, keepAlive) { disconnected += profile.id }.also {
+                onLinkCreated(it)
+                links += it
+            }
         }
     }
 
     private class FakeLink(
         val profile: HostProfile,
         val via: SshSessionLease?,
-        var keepAlive: Int,
+        @Volatile var keepAlive: Int,
         private val onDisconnect: () -> Unit,
     ) : SshLink {
-        var probes = 0
-        var aborts = 0
+        @Volatile var probes = 0
+        @Volatile var aborts = 0
         var answersProbes = true
+        var onBeforeSetKeepAlive: (Int) -> Unit = {}
 
         override var lastReadAtNanos = System.nanoTime()
         override var isAwaitingData = true
@@ -349,6 +398,7 @@ class SshConnectionPoolTest {
         override var isConnected = true
 
         override fun setKeepAliveSeconds(seconds: Int): Boolean {
+            onBeforeSetKeepAlive(seconds)
             val wasOff = keepAlive == 0
             keepAlive = seconds
             return wasOff && seconds > 0
