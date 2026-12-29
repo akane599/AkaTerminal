@@ -90,6 +90,9 @@ public final class TerminalEmulator {
     /** The number of parameter arguments. This name comes from the ANSI standard for terminal escape codes. */
     private static final int MAX_ESCAPE_PARAMETERS = 16;
 
+    /** Maximum numeric CSI/OSC parameter value to prevent int overflow and main-thread DoS loops. */
+    private static final int MAX_ESCAPE_PARAM = 9999;
+
     /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
 
@@ -1537,6 +1540,7 @@ public final class TerminalEmulator {
                 break;
             case 'L': // "${CSI}{N}L" - insert ${N} lines (IL).
             {
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin) break;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToInsert = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToInsert;
@@ -1547,6 +1551,7 @@ public final class TerminalEmulator {
             case 'M': // "${CSI}${N}M" - delete N lines (DL).
             {
                 mAboutToAutoWrap = false;
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin) break;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToDelete = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToDelete;
@@ -1570,7 +1575,7 @@ public final class TerminalEmulator {
             }
             break;
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
-                final int linesToScroll = getArg0(1);
+                final int linesToScroll = Math.min(getArg0(1), mBottomMargin - mTopMargin);
                 for (int i = 0; i < linesToScroll; i++)
                     scrollDownOneLine();
                 break;
@@ -1622,7 +1627,7 @@ public final class TerminalEmulator {
                 break;
             case 'b': // Repeat the preceding graphic character Ps times (REP).
                 if (mLastEmittedCodePoint == -1) break;
-                final int numRepeat = getArg0(1);
+                final int numRepeat = Math.min(getArg0(1), mRows * mColumns);
                 for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
                 break;
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
@@ -1909,7 +1914,7 @@ public final class TerminalEmulator {
                 textParameter = mOSCOrDeviceControlArgs.substring(mOSCArgTokenizerIndex + 1);
                 break;
             } else if (b >= '0' && b <= '9') {
-                value = ((value < 0) ? 0 : value * 10) + (b - '0');
+                value = Math.min(MAX_ESCAPE_PARAM, ((value < 0) ? 0 : value * 10) + (b - '0'));
             } else {
                 unknownSequence(b);
                 return;
@@ -1952,7 +1957,7 @@ public final class TerminalEmulator {
                     } else if (parsingPairStart >= 0) {
                         // We have passed a color index and are now going through color spec.
                     } else if (parsingPairStart < 0 && (b >= '0' && b <= '9')) {
-                        colorIndex = ((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0');
+                        colorIndex = Math.min(MAX_ESCAPE_PARAM, ((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0'));
                     } else {
                         unknownSequence(b);
                         return;
@@ -2111,7 +2116,7 @@ public final class TerminalEmulator {
                 int thisDigit = b - '0';
                 int value;
                 if (oldValue >= 0) {
-                    value = oldValue * 10 + thisDigit;
+                    value = Math.min(MAX_ESCAPE_PARAM, oldValue * 10 + thisDigit);
                 } else {
                     value = thisDigit;
                 }
@@ -2351,12 +2356,12 @@ public final class TerminalEmulator {
     }
 
     private void setCursorRow(int row) {
-        mCursorRow = row;
+        mCursorRow = Math.max(0, Math.min(row, mRows - 1));
         mAboutToAutoWrap = false;
     }
 
     private void setCursorCol(int col) {
-        mCursorCol = col;
+        mCursorCol = Math.max(0, Math.min(col, mColumns - 1));
         mAboutToAutoWrap = false;
     }
 
