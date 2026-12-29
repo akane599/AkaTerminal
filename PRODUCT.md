@@ -4,43 +4,44 @@
 
 ## Platform
 
-android
+android (`com.ivarna.akassh`, `minSdk 26`, `targetSdk 36`, `compileSdk 36`)
 
 ## Users
-- Primary: the maintainer (akane599), who runs Ubuntu on a rooted Android phone (SM-S938B, KernelSU) as a daily Linux environment: shell work, agent CLIs (Claude Code, Codex) full screen, long apt/build jobs with the screen off, now and then an XFCE desktop.
-- Secondary: people who install the public GitHub/F-Droid release to get a real Ubuntu on an unrooted phone. They meet setup and onboarding first, so first-run clarity matters, but the daily terminal is the main surface.
+- **Primary:** Developers, systems administrators, and mobile power users connecting from Android devices to remote Linux/Unix servers for interactive shells, full-screen TUIs (`vim`, `tmux`, agent CLIs), roaming Mosh sessions, SFTP file management, and TCP port forwarding.
+- **Secondary:** Privacy-conscious users seeking an open-source, reproducible, local-only SSH/Mosh client with hardware-backed credential encryption and zero cloud sync or telemetry.
 
 ## Product Purpose
-AkaTerminal runs Ubuntu 26.04 on Android without root (PRoot) or with root (chroot), terminal first: opening the app shows a working Ubuntu shell. An XFCE desktop over an embedded Termux-X11 server is optional, added during setup or later. Success: the terminal feels like a native, fast, Termux-grade terminal, and the surrounding app (setup, Ubuntu page, files, settings) stays out of the way.
+AkaSSH is a standalone, pure-JVM Android client for SSH, Mosh, SFTP, and TCP port forwarding (`-L`, `-R`, `-D`). It combines a fast, Termux-grade embedded terminal emulator with an encrypted local vault (`AndroidKeyStore` AES-256-GCM), strict TOFU host-key verification, and battery-aware roaming so remote sessions stay reliable on mobile networks.
 
 ## Positioning
-A single app that is both the terminal and the Ubuntu install: no Termux, no proot-distro commands, no separate X11 app. The same Ubuntu user (`akane`) and home in PRoot and chroot, phone storage linked into `~/storage`, and Ubuntu's files exposed to Android's Files app.
+A single self-contained, zero-native-code Android app (pure Kotlin/Java, no NDK, no external plugins, no cloud account) that treats interactive terminal ergonomics, cryptographic hygiene, and mobile battery/network transitions as first-class requirements.
 
 ## Operating Context
-- Used one-handed on a phone, often for long sessions, frequently with the on-screen keyboard and the two-row extra-keys bar. Full-screen TUIs (Claude Code, Codex, tmux, vim) run inside it.
-- A foreground-service notification keeps sessions alive; it carries Hold wakelock and Exit.
-- Navigation: a left session drawer on the terminal (edge swipe or the ☰ key) leads to the Ubuntu page, Files and Settings.
+- Used one-handed on phones and tablets for both quick remote checks and long-running terminal sessions, frequently with the soft keyboard and two-row extra-keys bar.
+- Navigation: Single-activity Jetpack Compose app (`MainActivity`) with four bottom navigation tabs (`Hosts`, `Tunnels`, `Keys`, `Settings`), dedicated `Terminal` (with session drawer supporting up to 12 tabs) and `SFTP` screens, and modal `SshPromptHost` dialogs for host-key verification and authentication.
+- Background continuity: A non-exported `specialUse` foreground service keeps active SSH/Mosh/SFTP/tunnel connections alive with a persistent notification carrying **Hold wakelock** and **Exit** actions.
 
 ## Capabilities and Constraints
-- Single-activity Jetpack Compose app (Material 3) plus vendored Termux terminal-emulator / termux-x11 views; minSdk 26, targetSdk 36.
-- Package ids stay `com.ivarna.fluxlinux` (ivarna flavor, F-Droid/GitHub) and `com.zenithblue.fluxlinux` (Play) so existing installs update.
-- Rootfs and XFCE theme assets download from the upstream project's GitHub releases; those URLs are functional and stay.
-- Other distros' code and installs remain but are not in the main UI.
+- Pure-JVM two-module Gradle build (`:app` in Kotlin/Compose Material 3, `:terminal-emulator` in Java derived from `termux-app` v0.118.0); no NDK, CMake, or git submodules.
+- Local-only data model: credentials, keys, hosts, tunnels, and `known_hosts` live in `filesDir/vault/vault.enc` (AES-256-GCM, excluded from cloud backup and device-to-device transfer). No SQLite/Room database, no analytics, no remote backend.
+- SFTP, OpenSSH config import, key import, and custom font selection use Android's Storage Access Framework (SAF) without requesting broad external storage permissions.
+- Reproducible release builds for F-Droid (`com.ivarna.akassh.yml`, baseline profiles disabled, dependency metadata omitted).
 
 ## Brand Commitments
-- Name: AkaTerminal (renamed from FluxLinux on 2026-11-05). Author shown as akane599.
-- The launcher icon is the twilight mark (a prompt › and the akane sun on the horizon), redrawn on 2026-11-05 at the user's request; `scripts/render_launcher_icon.py` rasterises it.
-- The original project (FluxLinux by abhay-byte) is credited once, in a small place (Settings → About); its owner's name, photo and social links are not shown elsewhere.
+- **Name:** AkaSSH (`com.ivarna.akassh`), authored by `akane599`, licensed `GPL-3.0-only`.
+- **Visual identity:** Dark-only Akane-iro (dusk madder red `#D2383F` over deep indigo-sumi surfaces) with the horizon line signature.
+- **Launcher icon:** Twilight prompt chevron `›` and akane sun on the horizon; vector drawables are the source of truth and `scripts/render_launcher_icon.py` rasterizes mipmaps and `fastlane/metadata/android/en-US/images/icon.png`.
 
 ## Evidence on Hand
-- No testimonials, user counts or press. Do not invent any.
-- Real screenshots come from the app (compose-preview screenshot tests under `app/src/screenshotTestIvarnaDebug/reference`).
+- No user counts, testimonials, or press claims; do not invent any.
+- Runtime verification is backed by JVM unit tests and real local `sshd`/`mosh-server` integration tests under `app/src/test/` and `terminal-emulator/src/test/`.
 
 ## Product Principles
-1. The terminal is the product; everything else is one gesture away and never in front of it.
-2. Termux parity where users have muscle memory (extra keys, notification actions, key repeat), improvements only where they are clearly better.
-3. Never risk the user's files: destructive actions are explicit and explained.
-4. Honest state: show what is installed, running or failing, in plain words.
+1. **Terminal ergonomics first:** Fast rendering, reliable extra keys, bracketed paste, and unobtrusive chrome.
+2. **Fail-closed security:** Strict TOFU host-key checks, encrypted local-only vault, explicit confirmation for destructive or trust-changing actions, and backup exclusion for all secrets.
+3. **Mobile network resilience:** First-class Mosh roaming, configurable background Eco modes, isolated tunnel sessions, and honest connection state.
+4. **No surprises:** Clear, plain-language prompts and zero unsolicited network traffic.
 
 ## Accessibility & Inclusion
-- Large font scale (1.3) must not clip; touch targets 48dp; the app ships dark only (MainActivity pins ThemeMode.DARK); the light scheme is kept in the tokens and previews so a later switch stays cheap.
+- Touch targets meet 48dp minimums; font scaling must not clip controls; interactive extra keys and lock overlays expose explicit content descriptions and semantics.
+- The app ships dark-only (`ThemeMode.DARK`) with high-contrast Akane-iro / Shironeri ink tokens.

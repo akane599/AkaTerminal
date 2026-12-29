@@ -5,73 +5,44 @@ trigger: always_on
 # Project Information
 
 ## Overview
-This is a comprehensive Android benchmarking application named "FinalBenchmark2" that tests CPU, GPU, RAM, and Storage performance with detailed scoring and visualization. The project is developed using Kotlin and Jetpack Compose, following modern Android development practices with the latest Android SDK.
+**AkaSSH** (`com.ivarna.akassh`) is a standalone, pure-JVM Android client for **SSH**, **Mosh**, **SFTP**, and **TCP port forwarding** (`-L`, `-R`, `-D`). It is written in Kotlin and Jetpack Compose with a vendored pure-Java Termux terminal emulator (`:terminal-emulator`), operates strictly locally with zero telemetry or cloud sync, and encrypts saved credentials in an `AndroidKeyStore`-backed AES-256-GCM vault.
 
 ## Project Structure
-- **Root directory**: Contains top-level build configurations (build.gradle.kts, settings.gradle.kts)
-- **app/**: Main application module with source code, resources, and manifests
-- **benchmark/**: Core benchmarking framework with CPU, GPU, RAM, and Storage tests
-- **docs/**: Documentation for benchmarking modules and database schema
-- **gradle/**: Gradle wrapper and dependency management files
-- **.kilocode/**: Project-specific rules and workflow documentation
+- **Root directory:** Gradle Kotlin DSL configuration (`build.gradle.kts`, `settings.gradle.kts`, `gradle/libs.versions.toml`), F-Droid recipe (`com.ivarna.akassh.yml`), and top-level docs (`README.md`, `PRODUCT.md`, `RELEASE.md`, `CLAUDE.md`).
+- **`app/` (`:app`):** Main Android application module (`com.ivarna.akassh`) containing Kotlin source under `app/src/main/kotlin/com/ivarna/akassh/`, resources under `app/src/main/res/`, and JVM unit/integration tests under `app/src/test/kotlin/com/ivarna/akassh/`.
+- **`terminal-emulator/` (`:terminal-emulator`):** Vendored pure-Java `termux-app` v0.118.0 terminal emulator (`com.termux.terminal`) adapted to `TerminalTransport`, plus unit tests under `terminal-emulator/src/test/`.
+- **`docs/`:** User-facing privacy policy (`docs/privacy_policy.md`).
+- **`fastlane/`:** F-Droid / Play Store metadata (`fastlane/metadata/android/en-US/`).
+- **`scripts/`:** Launcher bitmap icon generator (`scripts/render_launcher_icon.py`).
 
 ## Technology Stack
-- **Language**: Kotlin
-- **UI Framework**: Jetpack Compose (declarative UI)
-- **SDK**: Android API level 36 (compileSdk), targetSdk 36, minSdk 24
-- **Build System**: Gradle with Kotlin DSL (build.gradle.kts)
-- **Database**: Room for local storage of benchmark results
-- **Threading**: Kotlin Coroutines for asynchronous operations
-- **JSON Handling**: Moshi for serialization/deserialization
-- **Native Code**: Rust with JNI for CPU-intensive benchmarking operations
+- **Languages:** Kotlin (`:app`), Java (`:terminal-emulator`) — pure JVM, no NDK or C/C++
+- **UI Framework:** Jetpack Compose (Material 3, dark-only Akane-iro theme)
+- **Android SDK:** `compileSdk = 36`, `buildToolsVersion = "36.0.0"`, `targetSdk = 36`, `minSdk = 26`
+- **Build System:** Gradle `8.14` with Kotlin DSL, AGP `8.7.3`, Kotlin `2.0.20`, JVM target `17`
+- **SSH / Crypto:** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.85` (Ed25519, X25519, ChaCha20-Poly1305, AES-128-OCB3 for Mosh)
+- **Terminal UI:** `com.github.termux.termux-app:terminal-view:v0.118.0` + `:terminal-emulator`
+- **Serialization & Async:** `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`
+- **Security:** `AndroidKeyStore` (AES-256-GCM local vault), `androidx.biometric:1.1.0`
+- **Storage:** Local encrypted vault file (`filesDir/vault/vault.enc`) + `SharedPreferences` (no SQLite/Room)
 
 ## Key Features
-- CPU Benchmarking: Tests integer operations, floating-point calculations, multi-core performance, compression algorithms, and cryptographic operations
-- AI/ML Benchmarking: Tests LLM inference, image classification, object detection, text embedding, and speech-to-text
-- GPU Benchmarking: Tests rendering performance, compute operations, and memory bandwidth
-- RAM Benchmarking: Tests memory read/write speeds, latency, and bandwidth
-- Storage Benchmarking: Tests storage read/write speeds, IOPS, and latency
-- Productivity Tests: Tests UI rendering, image processing, video encoding, and multi-tasking
-- Scoring System: Normalized scores across all components with overall performance rating
-- Results History: Stores and displays historical benchmark results
-- Export Functionality: Export results in JSON, CSV, or text formats
-- Modern Android architecture using Compose for UI with Material Design 3 components
-- Thermal management to prevent device overheating during intensive tests
-- Unit and instrumentation testing capabilities
+- **SSH & Mosh Terminal:** Interactive SSH shells and pure-Kotlin Mosh SSP v2 roaming UDP sessions across up to 12 tabs, with extra keys, key repeat, active-tab OSC 52 copy, tappable links, and custom monospace font import.
+- **Multi-Hop & Import:** `ProxyJump` bastion routing, OpenSSH `~/.ssh/config` import, and quick-connect parsing.
+- **SFTP File Browser:** SAF-based uploads/downloads, staged `0600` atomic overwrites, 512 KB text preview, and symlink-safe recursive deletion.
+- **Port Forwarding:** Local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) TCP forwards on isolated SSH sessions.
+- **Security Model:** Local-only `AndroidKeyStore` AES-256-GCM vault excluded from Android backup and device-to-device transfer (`allowBackup="false"`), strict TOFU `known_hosts`, optional biometric/device lock with 30 s grace period and `FLAG_SECURE`.
+- **Foreground Service & Power:** `ConnectionService` (`specialUse`, `exported="false"`) with **Hold wakelock** and **Exit** controls, plus Mosh background Eco modes.
 
 ## Application Details
-- **Package Name**: com.ivarna.finalbenchmark2
-- **Application ID**: com.ivarna.finalbenchmark2
-- **Version**: 1.0 (versionCode: 1)
-- **Main Activity**: MainActivity.kt with dashboard for test selection and device info
-- **Architecture**: MVVM Pattern with clean separation of concerns
-- **Navigation**: Single Activity architecture with Compose navigation
-- **Benchmark Modes**: Full Benchmark (46 tests), Throttle Test, and Efficiency Test
+- **Application ID / Package:** `com.ivarna.akassh`
+- **Version:** `0.1.0` (`versionCode = 1`)
+- **Main Activity:** `MainActivity.kt` (single-activity Compose navigation across `Hosts`, `Tunnels`, `Keys`, `Settings`, `Terminal`, `SFTP`)
+- **Variants:** `debug` and `release` (no product flavors; R8 minification & resource shrinking enabled in `release`; reproducible build settings for F-Droid)
 
-## Dependencies
-- AndroidX Core KTX
-- Lifecycle Runtime KTX
-- Activity Compose
-- Jetpack Compose BOM (Bill of Materials)
-- Compose UI components (graphics, tooling, material3)
-- Room Database with DAO and TypeConverters
-- JUnit for testing
-- Espresso for Android testing
-- Rust dependencies via JNI (rayon, sha2, md5, serde, serde_json, rand, num_cpus, jni)
-- ONNX Runtime for AI/ML tests
-- llama.cpp for LLM inference
-
-## File Organization
-- **Source Code**: app/src/main/java/com/ivarna/finalbenchmark2/
-- **Resources**: app/src/main/res/ (drawables, values, mipmap, xml)
-- **Tests**: app/src/test/ (unit tests) and app/src/androidTest/ (instrumentation tests)
-- **Themes**: app/src/main/java/com/ivarna/finalbenchmark2/ui/theme/
-- **Benchmarking Framework**: benchmark/ directory with separate modules for each component test
-- **Documentation**: docs/ directory with detailed documentation for each benchmark type
-
-## Build Configuration
-- JVM Target: 11
-- Compile Options: Java 11 compatibility
-- ProGuard: Enabled for release builds
-- Compose: Enabled as build feature
-- NDK: Configured for JNI support with native Rust libraries
+## Build & Verification Commands
+```sh
+./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest
+./gradlew :app:lintDebug :terminal-emulator:lintDebug
+./gradlew :app:assembleDebug :app:assembleRelease
+```

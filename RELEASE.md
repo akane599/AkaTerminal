@@ -1,28 +1,32 @@
-# v2.0.1
+# Release Guide — AkaSSH v0.1.0
 
-## What's Changed
+## v0.1.0 (`versionCode = 1`) Summary
 
 ### Features
-- Terminal starts faster; PRoot sessions launch directly (no proot-distro Python), chroot prep runs off the UI thread
-- Shared storage access in guests (all-files access) and a new onboarding page (#48, #29)
-- Disable the Android phantom-process killer via Shizuku, root or adb (#41)
-- Auto-install Mesa Turnip on Adreno and PanVK on MediaTek Mali v10+ (with fallback and retry)
-- KDE runs on the built-in X11 server; compositing and effects off by default; opt-in zink GL on Turnip/PanVK
-- One-time notice that v1.x Termux distros were not removed on upgrade (#37)
+- **SSH & Mosh terminal:** Multi-tab terminal emulator (up to 12 tabs, 4,000-row scrollback) powered by vendored pure-Java `:terminal-emulator` (`termux-app` v0.118.0) and `TerminalView`, with two-row extra keys, configurable key repeat, OSC 52 copy (active tab only), clickable web links, and custom monospace font import.
+- **Pure-Kotlin Mosh SSP v2:** SSH `exec` bootstrap with AES-128-OCB3 UDP transport, roaming socket rebind on network handoff, and background power modes (`BACKGROUND_ECO`, `BACKGROUND_NAT_60S`, `BACKGROUND_ALWAYS`).
+- **Multi-hop & config import:** `ProxyJump` bastion chains, OpenSSH `~/.ssh/config` import via SAF or clipboard, and quick-connect target parsing.
+- **SFTP client:** SAF-based uploads/downloads, staged atomic overwrites (`0600`), 512 KB text preview, and symlink-safe recursive deletion.
+- **Port forwarding:** Local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) tunnels on isolated SSH leases with optional auto-start.
+- **Security & vault:** Local `AndroidKeyStore` AES-256-GCM vault (`vault.enc`), Ed25519 / RSA-4096 / ECDSA-256 key generation and import, strict TOFU `known_hosts`, optional biometric/device-credential lock with 30 s grace timer and `FLAG_SECURE`, and backup/D2D transfer exclusion.
+- **Foreground service:** Live notification counters with opt-in **Hold wakelock** and **Exit** actions.
 
-### Bug Fixes
-- Crash on foreground-service notifications (monochrome small icon) (#42, #46)
-- Chromium/Electron typing in X11 (#45)
-- Host env and paths refresh after an app update and on app start
-- Desktop waits for the X socket; stale running-desktop state is cleared
-- KDE on PanVK no longer exhausts RAM
-- UI contrast in dark/light themes, unified top bars, correct GPU tag in the distro picker
+### Build & F-Droid Reproducibility
+- Pure-JVM build (`:app` + `:terminal-emulator`); no NDK, CMake, or git submodules.
+- `app/fix-baseline-profiles.gradle` disables baseline profiles; `dependenciesInfo` is disabled; archive tasks use deterministic ordering without timestamps; `vcsInfo` embeds commit metadata when built from a standard checkout (not a linked worktree).
+- F-Droid recipe: [com.ivarna.akassh.yml](com.ivarna.akassh.yml) (`com.ivarna.akassh`, `versionName: '0.1.0'`, `versionCode: 1`, `subdir: app`, `gradle: [yes]`).
 
-### Build / F-Droid
-- All native code (host packages, loader.apk, guest helpers, terminal-emulator, libXlorie) is built from source without Docker
-- All native libraries are 16 KB page aligned
-- Reproducible release: the APK is built from the tagged commit with the F-Droid recipe (`com.ivarna.fluxlinux.yml`) and signed with the release key
+## Pre-Release Verification Checklist
 
-## Verification
-- Version 2.0.1 (versionCode 13): `app/build.gradle.kts`, `com.ivarna.fluxlinux.yml`, `fastlane/.../changelogs/13.txt`.
-- GitHub asset `app-release.apk` (F-Droid `Binaries:`) is byte-identical to the F-Droid build apart from the signature (`apksigcopier compare`).
+1. Confirm version metadata matches across:
+   - `app/build.gradle.kts` (`applicationId = "com.ivarna.akassh"`, `versionCode = 1`, `versionName = "0.1.0"`)
+   - `com.ivarna.akassh.yml` (`versionName`, `versionCode`, `CurrentVersion`, `CurrentVersionCode`)
+   - `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt` (`<= 500` chars)
+2. Run the full verification suite (install `openssh-server` and `mosh` on Linux to include real-server integration tests):
+   ```sh
+   ./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest :app:lintDebug :terminal-emulator:lintDebug :app:assembleDebug :app:assembleRelease
+   ```
+3. Signing:
+   - Place signing credentials in a gitignored `keystore.properties` (`chmod 600`) at the repository root before running `:app:assembleRelease` to produce a signed release APK (`app/build/outputs/apk/release/app-release.apk`).
+   - Never commit `keystore.properties` or keystore files.
+4. Tag the release commit (`v0.1.0`) from the main checkout so `vcsInfo` embeds the exact tagged revision in the release APK.
