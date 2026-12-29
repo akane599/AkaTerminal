@@ -19,6 +19,7 @@ public final class TerminalColors {
 
     /** Reset a particular indexed color with the default color from the color theme. */
     public void reset(int index) {
+        if (index < 0 || index >= mCurrentColors.length) return;
         mCurrentColors[index] = COLOR_SCHEME.mDefaultColors[index];
     }
 
@@ -69,6 +70,7 @@ public final class TerminalColors {
 
     /** Try parse a color from a text parameter and into a specified index. */
     public void tryParseColor(int intoIndex, String textParameter) {
+        if (intoIndex < 0 || intoIndex >= mCurrentColors.length) return;
         int c = parse(textParameter);
         if (c != 0) mCurrentColors[intoIndex] = c;
     }

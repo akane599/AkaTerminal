@@ -198,4 +198,35 @@ public class TerminalEmulatorSecurityTest {
         assertTrue("Valid Co reply expected, got: " + replies, replies.contains("\u001bP1+r436f=323536\u001b\\"));
         assertFalse("Malformed ZZ should not emit a reply", replies.contains("ZZ"));
     }
+
+    @Test
+    public void sec011_osc104MalformedAndOutOfRange_neverCrashes_andResetsValidEntries() {
+        RecordingOutput out = new RecordingOutput();
+        RecordingClient client = new RecordingClient();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, client);
+
+        int default1 = TerminalColors.COLOR_SCHEME.mDefaultColors[1];
+        int default2 = TerminalColors.COLOR_SCHEME.mDefaultColors[2];
+        feed(emu, "\u001b]4;1;#112233;2;#445566\u0007");
+        assertEquals(0xFF112233, emu.mColors.mCurrentColors[1]);
+        assertEquals(0xFF445566, emu.mColors.mCurrentColors[2]);
+
+        // Out-of-range, non-numeric, and trailing semicolon must never crash.
+        feed(emu, "\u001b]104;999\u0007");
+        feed(emu, "\u001b]104;-1\u0007");
+        feed(emu, "\u001b]104;256\u0007");
+        feed(emu, "\u001b]104;x\u0007");
+        feed(emu, "\u001b]104;1;\u0007");
+        assertEquals(default1, emu.mColors.mCurrentColors[1]);
+        assertEquals(0xFF445566, emu.mColors.mCurrentColors[2]);
+
+        feed(emu, "\u001b]104;x;;999;2;\u0007");
+        assertEquals(default2, emu.mColors.mCurrentColors[2]);
+
+        // Direct defensive bounds guards on TerminalColors.
+        emu.mColors.reset(-1);
+        emu.mColors.reset(TextStyle.NUM_INDEXED_COLORS);
+        emu.mColors.tryParseColor(-1, "#112233");
+        emu.mColors.tryParseColor(TextStyle.NUM_INDEXED_COLORS, "#112233");
+    }
 }

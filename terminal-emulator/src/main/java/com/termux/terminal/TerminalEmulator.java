@@ -2032,20 +2032,16 @@ public final class TerminalEmulator {
                     mColors.reset();
                     mSession.onColorsChanged();
                 } else {
-                    int lastIndex = 0;
-                    for (int charIndex = 0; ; charIndex++) {
-                        boolean endOfInput = charIndex == textParameter.length();
-                        if (endOfInput || textParameter.charAt(charIndex) == ';') {
-                            try {
-                                int colorToReset = Integer.parseInt(textParameter.substring(lastIndex, charIndex));
+                    for (String token : textParameter.split(";")) {
+                        if (token.isEmpty()) continue;
+                        try {
+                            int colorToReset = Integer.parseInt(token);
+                            if (colorToReset >= 0 && colorToReset < 256) {
                                 mColors.reset(colorToReset);
                                 mSession.onColorsChanged();
-                                if (endOfInput) break;
-                                charIndex++;
-                                lastIndex = charIndex;
-                            } catch (NumberFormatException e) {
-                                // Ignore.
                             }
+                        } catch (NumberFormatException ignored) {
+                            // Ignore malformed color index.
                         }
                     }
                 }
