@@ -259,4 +259,29 @@ public class TerminalEmulatorSecurityTest {
         feed(emu4, "\u001b[?7l\u001b[80G中");
         assertTrue(emu4.getCursorCol() >= 0 && emu4.getCursorCol() < 80);
     }
+
+    @Test(timeout = 5000)
+    public void bug002_excessiveCombiningCharacters_areCappedAndNeverOverflow() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        byte[] payload = new byte[1 + 33_000 * 2 + 1];
+        payload[0] = 'a';
+        for (int i = 0; i < 33_000; i++) {
+            payload[1 + i * 2] = (byte) 0xCC;
+            payload[1 + i * 2 + 1] = (byte) 0x81;
+        }
+        payload[payload.length - 1] = 'b';
+        emu.append(payload, payload.length);
+
+        TerminalRow row = emu.getScreen().mLines[emu.getScreen().externalToInternalRow(0)];
+        assertTrue("Row spaceUsed must stay positive and bounded, got " + row.getSpaceUsed(),
+            row.getSpaceUsed() > 80 && row.getSpaceUsed() < 256);
+        String text = emu.getScreen().getTranscriptText();
+        assertTrue("Expected base 'a' and trailing 'b' preserved", text.startsWith("a") && text.endsWith("b"));
+
+        // 1-column row with supplementary combining mark (U+E0100, 2 UTF-16 chars) must grow safely.
+        TerminalRow narrow = new TerminalRow(1, TextStyle.NORMAL);
+        narrow.setChar(0, 'x', TextStyle.NORMAL);
+        narrow.setChar(0, 0xE0100, TextStyle.NORMAL);
+        assertEquals(3, narrow.getSpaceUsed());
+    }
 }
