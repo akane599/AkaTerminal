@@ -393,7 +393,8 @@ class SftpSession internal constructor(
         val target = if (own.isSymlink) {
             try {
                 channel.stat(path)
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (!lease.isConnected) throw e
                 own // Broken, or not ours to see.
             }
         } else {

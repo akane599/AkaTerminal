@@ -134,6 +134,18 @@ class SftpRepositoryTest {
         assertEquals(listOf("a"), open().list(".").map { it.name })
     }
 
+    @Test
+    fun `losing the connection while resolving a symlink fails the listing`() = runTest {
+        remote.dir("/data")
+        remote.link("/home/akane/link-to-dir", "/data")
+        remote.onListed = {
+            lease.close()
+            remote.statError = IOException("The connection was lost")
+        }
+
+        assertFails { open().list("/home/akane") }
+    }
+
     // Transfers
 
     @Test
@@ -585,6 +597,7 @@ class SftpRepositoryTest {
         )
         val extraItems = mutableListOf<String>()
         var onListed: (String) -> Unit = {}
+        var statError: IOException? = null
         var closeError: IOException? = null
         var closeErrorFor: (String) -> Boolean = { true }
         var canRename: (from: String, to: String) -> Boolean = { _, _ -> true }
@@ -628,7 +641,10 @@ class SftpRepositoryTest {
             return items
         }
 
-        override fun stat(path: String) = node(resolvePath(path, followLast = true)).attributes()
+        override fun stat(path: String): SftpAttributes {
+            statError?.let { throw it }
+            return node(resolvePath(path, followLast = true)).attributes()
+        }
 
         override fun lstat(path: String) = node(resolvePath(path, followLast = false)).attributes()
 
