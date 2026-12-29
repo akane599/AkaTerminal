@@ -27,6 +27,7 @@ import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -64,10 +65,10 @@ object AppRuntime {
     internal val sftpQuickHost = MutableStateFlow<HostProfile?>(null)
 
     private lateinit var appContext: Context
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Parent of the automatic tunnel starts, each of which goes through several rules. */
-    private val tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+    private var tunnelStarts = SupervisorJob(scope.coroutineContext.job)
     private var isInitialized = false
 
     @Volatile
@@ -186,6 +187,25 @@ object AppRuntime {
                 if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
             }
         }
+    }
+
+    /** Tears down singleton state so Robolectric tests run in isolation. */
+    @MainThread
+    internal fun resetForTest() {
+        if (isInitialized) {
+            powerMonitor.stop(appContext)
+            sessions.closeAll(appContext)
+            tunnelStarts.cancel()
+            scope.cancel()
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+        }
+        AppExit.resetRuntimeHandlerForTest()
+        ConnectionService.resetHostForTest()
+        sftpQuickHost.value = null
+        activeSftpTransfers.value = 0
+        launchActivityClass = null
+        isInitialized = false
     }
 
     /** The current battery policy, for everything that opens a connection. */

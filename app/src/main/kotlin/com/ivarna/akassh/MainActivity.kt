@@ -85,7 +85,7 @@ private enum class PrimaryTab(val screen: AppScreen, val label: String, val icon
 
 class MainActivity : FragmentActivity() {
 
-    private val externalNavigation = MutableStateFlow<AppScreen?>(null)
+    internal val externalNavigation = MutableStateFlow<AppScreen?>(null)
     private var biometricPromptInFlight = false
     private val unlockErrorFlow = MutableStateFlow<String?>(null)
 

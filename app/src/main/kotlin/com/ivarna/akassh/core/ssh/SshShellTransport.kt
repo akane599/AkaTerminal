@@ -119,6 +119,9 @@ class SshShellTransport internal constructor(
         connectProfile = connectProfile?.withoutSecrets()
     }
 
+    internal val hasPendingPasswordForTest: Boolean
+        get() = connectProfile?.password != null
+
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
         if (!isStarted.compareAndSet(false, true)) return
         wantedSize = TerminalSize(columns, rows)

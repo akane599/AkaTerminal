@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.annotation.MainThread
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -105,6 +106,9 @@ class PowerAndNetworkMonitor internal constructor(
     private var isScreenOn = true
     private var appliedMoshState: MoshPowerState? = null
     private val networks = DefaultNetworkTracker()
+    private var screenReceiver: BroadcastReceiver? = null
+    private var lifecycleObserver: DefaultLifecycleObserver? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val _isEffectivelyForeground = MutableStateFlow(false)
 
@@ -113,29 +117,53 @@ class PowerAndNetworkMonitor internal constructor(
 
     /** Call once. */
     fun start(context: Context) {
+        if (screenReceiver != null) return
         val app = context.applicationContext
-        app.registerReceiver(
-            object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) {
-                    when (intent.action) {
-                        Intent.ACTION_SCREEN_ON -> setScreenOn(true)
-                        Intent.ACTION_SCREEN_OFF -> setScreenOn(false)
-                    }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_ON -> setScreenOn(true)
+                    Intent.ACTION_SCREEN_OFF -> setScreenOn(false)
                 }
-            },
+            }
+        }
+        ContextCompat.registerReceiver(
+            app,
+            receiver,
             IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        screenReceiver = receiver
         // After registering, so that no change gets lost in between. Also applies the initial policy.
         setScreenOn(app.getSystemService(PowerManager::class.java)?.isInteractive != false)
 
         // Reports ON_START at once if the app is visible already.
-        ProcessLifecycleOwner.get().lifecycle.addObserver(
-            object : DefaultLifecycleObserver {
-                override fun onStart(owner: LifecycleOwner) = setAppForeground(true)
-                override fun onStop(owner: LifecycleOwner) = setAppForeground(false)
-            },
-        )
+        val observer = object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) = setAppForeground(true)
+            override fun onStop(owner: LifecycleOwner) = setAppForeground(false)
+        }
+        lifecycleObserver = observer
+        ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
         watchNetwork(app)
+    }
+
+    /** Unregisters receivers and observers; safe to call multiple times. */
+    fun stop(context: Context) {
+        val app = context.applicationContext
+        screenReceiver?.let { receiver ->
+            runCatching { app.unregisterReceiver(receiver) }
+        }
+        screenReceiver = null
+        lifecycleObserver?.let { observer ->
+            ProcessLifecycleOwner.get().lifecycle.removeObserver(observer)
+        }
+        lifecycleObserver = null
+        networkCallback?.let { callback ->
+            runCatching {
+                app.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            }
+        }
+        networkCallback = null
     }
 
     /** Call when the battery preferences changed, so that open connections follow them at once. */
@@ -180,6 +208,7 @@ class PowerAndNetworkMonitor internal constructor(
         try {
             app.getSystemService(ConnectivityManager::class.java)
                 ?.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+            networkCallback = callback
         } catch (e: RuntimeException) {
             // Some Android 11 builds throw a SecurityException here. Mosh then notices by the silence.
             Log.w(TAG, "Couldn't watch the network", e)
