@@ -300,6 +300,85 @@ class Socks5ServerTest {
         assertTrue("expected slowloris request to be dropped by total deadline", reqWriteFailed || slowRequest.isEnded())
     }
 
+    @Test
+    fun `rejects clients beyond maxClients cap and accepts again after one leaves`() {
+        val echo = echoServer()
+        val server = server(maxClients = 3, opener = toLoopback(echo))
+
+        val active = (1..3).map {
+            connectTo(server).apply {
+                greet()
+                requestName("echo", 7)
+                assertArrayEquals(SUCCESS, read(10))
+            }
+        }
+
+        // 4th client must be dropped immediately while all 3 slots are occupied.
+        val rejected = connectTo(server)
+        rejected.soTimeout = 2_000
+        assertTrue("client beyond maxClients cap should be dropped", rejected.isEnded())
+
+        // Release one slot and verify a new client is accepted.
+        active.first().close()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        var accepted = false
+        while (!accepted && System.nanoTime() < deadline) {
+            val replacement = connectTo(server)
+            replacement.soTimeout = 2_000
+            try {
+                replacement.greet()
+                replacement.requestName("echo", 7)
+                assertArrayEquals(SUCCESS, replacement.read(10))
+                replacement.assertEchoes("back".encodeToByteArray())
+                accepted = true
+            } catch (_: IOException) {
+                Thread.sleep(20)
+            }
+        }
+        assertTrue("expected a new client to be accepted once a slot freed", accepted)
+    }
+
+    @Test
+    fun `empty domain name is refused without opening a connection`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+        val client = connectTo(server)
+        client.greet()
+
+        client.requestName("", 80)
+
+        assertArrayEquals(failure(1), client.read(10))
+        assertTrue(client.isEnded())
+        assertTrue("opener must not be called for empty domain", requested.isEmpty())
+    }
+
+    @Test
+    fun `wrong SOCKS version on the request frame drops the client`() {
+        val echo = echoServer()
+        val server = server(toLoopback(echo))
+        val client = connectTo(server)
+        client.greet()
+
+        client.send(byteArrayOf(4, 1, 0, 1, 127, 0, 0, 1, 0, 80))
+
+        assertTrue(client.isEnded())
+        assertTrue("opener must not be called for invalid request version", requested.isEmpty())
+    }
+
+    @Test
+    fun `stalled handshake closes after timeout`() {
+        val server = server(handshakeTimeoutMs = 200, opener = unused())
+
+        val silent = connectTo(server)
+        silent.soTimeout = 2_000
+        assertTrue("idle client before greeting should time out", silent.isEnded())
+
+        val stalledAfterGreeting = connectTo(server)
+        stalledAfterGreeting.soTimeout = 2_000
+        stalledAfterGreeting.greet()
+        assertTrue("idle client after greeting should time out", stalledAfterGreeting.isEnded())
+    }
+
     private fun server(
         maxClients: Int = 128,
         handshakeTimeoutMs: Int = 15_000,
