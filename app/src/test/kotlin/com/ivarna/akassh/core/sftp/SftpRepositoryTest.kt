@@ -416,6 +416,37 @@ class SftpRepositoryTest {
         assertTrue("/home/akane/a" in remote.files)
     }
 
+    @Test
+    fun `recursive delete stops with IOException instead of overflowing stack on endless nesting`() = runTest {
+        val dirAttrs = SftpAttributes(
+            isDirectory = true,
+            isSymlink = false,
+            sizeBytes = 0,
+            modifiedEpochSec = 0,
+            permissionsString = "drwxr-xr-x",
+        )
+        val endless = object : SftpChannelApi {
+            override fun pwd() = "/home/akane"
+            override fun list(path: String) = listOf(SftpItem("sub", dirAttrs))
+            override fun stat(path: String) = dirAttrs
+            override fun lstat(path: String) = dirAttrs
+            override fun realpath(path: String) = path
+            override fun openRead(path: String) = error("unused")
+            override fun openWrite(path: String) = error("unused")
+            override fun mkdir(path: String) = error("unused")
+            override fun rename(oldPath: String, newPath: String) = error("unused")
+            override fun chmod(path: String, mode: Int) = error("unused")
+            override fun chown(path: String, uid: Int, gid: Int) = error("unused")
+            override fun rm(path: String) = error("unused")
+            override fun rmdir(path: String) = error("unused")
+            override fun close() = Unit
+        }
+        val session = SftpRepository(FakeConnector(lease), UnconfinedTestDispatcher(testScheduler)) { _, _ -> endless }
+            .open(host("web"), FakeLookup(), FakeInteraction())
+
+        assertFails { session.delete("/tmp/loop", recursive = true) }
+    }
+
     // Preview
 
     @Test

@@ -378,31 +378,56 @@ class SftpSession internal constructor(
         )
     }
 
+    private data class DeleteFrame(
+        val path: String,
+        val depth: Int,
+        var expanded: Boolean = false,
+        val knownAttributes: SftpAttributes? = null,
+    )
+
     private suspend fun deleteEntry(
-        path: String,
+        root: String,
         recursive: Boolean,
         knownAttributes: SftpAttributes? = null,
     ) {
-        currentCoroutineContext().ensureActive()
-        // Asked again for every directory, as the listing it was found in may be outdated by now.
-        val attributes = knownAttributes ?: channel.lstat(path)
-        if (attributes.isSymlink || !attributes.isDirectory) {
-            channel.rm(path)
-            return
+        val stack = ArrayDeque<DeleteFrame>().apply {
+            addLast(DeleteFrame(root, depth = 0, knownAttributes = knownAttributes))
         }
-        if (recursive) {
-            for (child in channel.list(path)) {
+        while (stack.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val frame = stack.last()
+            if (frame.expanded) {
+                stack.removeLast()
+                channel.rmdir(frame.path)
+                continue
+            }
+            // Asked again for every directory, as the listing it was found in may be outdated by now.
+            val attributes = frame.knownAttributes ?: channel.lstat(frame.path)
+            if (attributes.isSymlink || !attributes.isDirectory) {
+                stack.removeLast()
+                channel.rm(frame.path)
+                continue
+            }
+            frame.expanded = true
+            if (!recursive) continue
+            if (frame.depth >= MAX_DELETE_DEPTH) {
+                throw IOException("Refusing to delete past depth $MAX_DELETE_DEPTH at ${frame.path}")
+            }
+            val subdirs = ArrayList<String>()
+            for (child in channel.list(frame.path)) {
                 currentCoroutineContext().ensureActive()
                 if (!isChild(child.name)) continue
-                val childPath = SftpPaths.join(path, child.name)
+                val childPath = SftpPaths.join(frame.path, child.name)
                 if (child.attributes.isDirectory && !child.attributes.isSymlink) {
-                    deleteEntry(childPath, recursive = true)
+                    subdirs += childPath
                 } else {
                     channel.rm(childPath)
                 }
             }
+            for (i in subdirs.lastIndex downTo 0) {
+                stack.addLast(DeleteFrame(subdirs[i], frame.depth + 1))
+            }
         }
-        channel.rmdir(path)
     }
 
     private suspend fun copy(
@@ -428,6 +453,7 @@ class SftpSession internal constructor(
     private companion object {
         const val BUFFER_BYTES = 64 * 1024
         const val CLEANUP_TIMEOUT_MS = 3_000L
+        const val MAX_DELETE_DEPTH = 256
 
         /** 0600 */
         const val OWNER_ONLY = 0x180
