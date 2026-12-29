@@ -3,11 +3,16 @@
 # (half the dex) and blocked R8's Compose optimizations.
 -dontwarn androidx.compose.**
 
-# App code.
--keep class com.ivarna.akassh.** { *; }
+# App entry points (also emitted by AAPT2 from AndroidManifest.xml).
+-keep class com.ivarna.akassh.AkaSshApp { <init>(); }
+-keep class com.ivarna.akassh.MainActivity { <init>(); }
+-keep class com.ivarna.akassh.core.service.ConnectionService { <init>(); }
 
-# Embedded terminal (terminal-view + :terminal-emulator).
--keep class com.termux.** { *; }
+# Embedded terminal: keep terminal-view View/client classes and the TerminalSessionClient
+# callback boundary. R8 traces every :terminal-emulator method/field invoked by terminal-view
+# and shrinks unreferenced emulator helpers.
+-keep class com.termux.view.** { *; }
+-keep class com.termux.terminal.TerminalSessionClient { *; }
 
 # JSch loads its ciphers, key exchanges, signatures, MACs and compression by class name from
 # its config table (Class.forName), so R8 sees no reference to them. The classes it can't find
@@ -25,9 +30,11 @@
 -keep class org.bouncycastle.crypto.**.X25519* { *; }
 -dontwarn org.bouncycastle.**
 
-# kotlinx.serialization looks serializers up through each @Serializable class's companion. The
-# library ships the general rules; these keep ours even if the app keep above is narrowed.
--keepattributes RuntimeVisibleAnnotations,AnnotationDefault,InnerClasses
+# kotlinx.serialization looks serializers up through each @Serializable class's companion and
+# serializes @Serializable enum names verbatim in the encrypted vault JSON.
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault,InnerClasses,Signature
+-keep @kotlinx.serialization.Serializable class com.ivarna.akassh.** { *; }
+-keep class com.ivarna.akassh.**$$serializer { *; }
 -keepclassmembers @kotlinx.serialization.Serializable class com.ivarna.akassh.** {
     static ** Companion;
 }

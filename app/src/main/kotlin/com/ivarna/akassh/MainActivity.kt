@@ -43,7 +43,6 @@ import com.ivarna.akassh.core.service.AppExit
 import com.ivarna.akassh.core.service.LaunchTargets
 import com.ivarna.akassh.core.terminal.OpenSessionResult
 import com.ivarna.akassh.core.utils.BatteryPreferences
-import com.ivarna.akassh.core.utils.ThemeMode
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.VaultData
@@ -111,7 +110,7 @@ class MainActivity : FragmentActivity() {
             routeLaunchIntent(intent)
         }
         setContent {
-            AkaSshTheme(themeMode = ThemeMode.DARK) {
+            AkaSshTheme {
                 AkaSshRoot(
                     activity = this,
                     externalNavigation = externalNavigation,
