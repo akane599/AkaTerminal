@@ -60,6 +60,7 @@ class SessionRegistryTest {
     /** The live sessions at each count change. */
     private val liveCounts = mutableListOf<Int>()
     private val copied = mutableListOf<String>()
+    private var appForeground = true
 
     private lateinit var vault: VaultRepository
     private lateinit var registry: SessionRegistry
@@ -97,6 +98,7 @@ class SessionRegistryTest {
             },
             onDisconnected = { disconnects++ },
             copyText = { _, text -> copied += text },
+            isAppForeground = { appForeground },
         )
     }
 
@@ -259,9 +261,16 @@ class SessionRegistryTest {
         assertEquals(1, liveCounts.last())
     }
 
+    private class FakeTerminalHost : TerminalHost {
+        var shown: TerminalSession? = null
+        override fun show(session: TerminalSession) { shown = session }
+        override fun onScreenUpdated() = Unit
+    }
+
     @Test
     fun `only the tab in view may write to the clipboard`() {
         val (a, b) = List(2) { open() }
+        registry.attachHost(FakeTerminalHost())
         tab(a).session.onCopyTextToClipboard("from the background")
         tab(b).session.onCopyTextToClipboard("in view")
         assertEquals(listOf("in view"), copied)
@@ -272,6 +281,42 @@ class SessionRegistryTest {
         registry.closeSession(ctx, 1)
         closed.onCopyTextToClipboard("closed")
         assertEquals(listOf("in view", "now in view"), copied)
+    }
+
+    @Test
+    fun `OSC 52 clipboard writes require attached view, unlocked vault, and foreground app`() {
+        val id = open()
+        // 1. Detached view (e.g., user switched to Hosts/Settings) -> blocked.
+        tab(id).session.onCopyTextToClipboard("while detached")
+        assertEquals(emptyList<String>(), copied)
+
+        // 2. Attached + unlocked + foreground -> allowed.
+        val host = FakeTerminalHost()
+        registry.attachHost(host)
+        tab(id).session.onCopyTextToClipboard("visible and unlocked")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 3. Attached + vault locked (e.g., VaultLockScreen) -> blocked.
+        vault.lock()
+        tab(id).session.onCopyTextToClipboard("while locked")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 4. Unlocked again, but app backgrounded / covered -> blocked.
+        runBlocking { vault.unlock() }
+        appForeground = false
+        tab(id).session.onCopyTextToClipboard("while backgrounded")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 5. Foreground again, then view detached -> blocked.
+        appForeground = true
+        registry.detachView()
+        tab(id).session.onCopyTextToClipboard("after detach")
+        assertEquals(listOf("visible and unlocked"), copied)
+
+        // 6. Re-attached while unlocked and foreground -> allowed again.
+        registry.attachHost(host)
+        tab(id).session.onCopyTextToClipboard("visible again")
+        assertEquals(listOf("visible and unlocked", "visible again"), copied)
     }
 
     @Test
