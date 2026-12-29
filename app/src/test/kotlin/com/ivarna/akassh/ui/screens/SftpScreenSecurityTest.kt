@@ -1,5 +1,8 @@
 package com.ivarna.akassh.ui.screens
 
+import com.ivarna.akassh.AppScreen
+import com.ivarna.akassh.ExternalNavDecision
+import com.ivarna.akassh.decideExternalNavigation
 import com.ivarna.akassh.core.sftp.SftpAttributes
 import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
@@ -218,6 +221,72 @@ class SftpScreenSecurityTest {
         assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = false, isCovered = false))
         assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = true, isCovered = true))
         assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = false, isCovered = true))
+    }
+
+    // SEC-006
+
+    @Test
+    fun `external intent navigation drops requests during active SFTP transfers and defers while locked`() {
+        assertEquals(
+            ExternalNavDecision.DROP,
+            decideExternalNavigation(
+                currentScreen = AppScreen.SFTP,
+                target = AppScreen.HOSTS,
+                isVaultUnlocked = true,
+                isCovered = false,
+                activeSftpTransferCount = 1,
+            ),
+        )
+        assertEquals(
+            ExternalNavDecision.DROP,
+            decideExternalNavigation(
+                currentScreen = AppScreen.SFTP,
+                target = AppScreen.TERMINAL,
+                isVaultUnlocked = true,
+                isCovered = true,
+                activeSftpTransferCount = 1,
+            ),
+        )
+        assertEquals(
+            ExternalNavDecision.DEFER,
+            decideExternalNavigation(
+                currentScreen = AppScreen.HOSTS,
+                target = AppScreen.TERMINAL,
+                isVaultUnlocked = false,
+                isCovered = false,
+                activeSftpTransferCount = 0,
+            ),
+        )
+        assertEquals(
+            ExternalNavDecision.DEFER,
+            decideExternalNavigation(
+                currentScreen = AppScreen.HOSTS,
+                target = AppScreen.TERMINAL,
+                isVaultUnlocked = true,
+                isCovered = true,
+                activeSftpTransferCount = 0,
+            ),
+        )
+        assertEquals(
+            ExternalNavDecision.NAVIGATE,
+            decideExternalNavigation(
+                currentScreen = AppScreen.HOSTS,
+                target = AppScreen.TERMINAL,
+                isVaultUnlocked = true,
+                isCovered = false,
+                activeSftpTransferCount = 0,
+            ),
+        )
+        assertEquals(
+            ExternalNavDecision.NAVIGATE,
+            decideExternalNavigation(
+                currentScreen = AppScreen.SFTP,
+                target = AppScreen.TERMINAL,
+                isVaultUnlocked = true,
+                isCovered = false,
+                activeSftpTransferCount = 0,
+            ),
+        )
     }
 
     private suspend fun openFakeSession(

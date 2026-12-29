@@ -70,7 +70,7 @@ import com.ivarna.akassh.ui.theme.AkaTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
-private enum class AppScreen {
+internal enum class AppScreen {
     HOSTS,
     TUNNELS,
     KEYS,
@@ -235,10 +235,26 @@ private fun AkaSshRoot(
     var sftpQuickHost by remember { mutableStateOf<HostProfile?>(null) }
     var sftpReturnScreen by rememberSaveable { mutableStateOf(AppScreen.HOSTS) }
 
-    LaunchedEffect(externalScreen) {
+    val isCovered = isUnlockDue && vaultState is VaultState.Unlocked
+
+    LaunchedEffect(externalScreen, isCovered, vaultState) {
         val target = externalScreen ?: return@LaunchedEffect
-        currentScreen = target
-        externalNavigation.value = null
+        when (
+            decideExternalNavigation(
+                currentScreen = currentScreen,
+                target = target,
+                isVaultUnlocked = vaultState is VaultState.Unlocked,
+                isCovered = isCovered,
+                activeSftpTransferCount = AppRuntime.activeSftpTransferCount,
+            )
+        ) {
+            ExternalNavDecision.NAVIGATE -> {
+                currentScreen = target
+                externalNavigation.value = null
+            }
+            ExternalNavDecision.DROP -> externalNavigation.value = null
+            ExternalNavDecision.DEFER -> Unit
+        }
     }
 
     fun toast(message: String) {
@@ -260,7 +276,6 @@ private fun AkaSshRoot(
         currentScreen = AppScreen.SFTP
     }
 
-    val isCovered = isUnlockDue && vaultState is VaultState.Unlocked
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -520,4 +535,23 @@ private fun AkaBottomNavBar(
             )
         }
     }
+}
+
+internal enum class ExternalNavDecision {
+    NAVIGATE,
+    DEFER,
+    DROP,
+}
+
+internal fun decideExternalNavigation(
+    currentScreen: AppScreen,
+    target: AppScreen,
+    isVaultUnlocked: Boolean,
+    isCovered: Boolean,
+    activeSftpTransferCount: Int,
+): ExternalNavDecision = when {
+    currentScreen == AppScreen.SFTP && target != AppScreen.SFTP && activeSftpTransferCount > 0 ->
+        ExternalNavDecision.DROP
+    isCovered || !isVaultUnlocked -> ExternalNavDecision.DEFER
+    else -> ExternalNavDecision.NAVIGATE
 }
