@@ -1,11 +1,19 @@
 package com.ivarna.akassh.ui.terminal
 
+import android.content.ContextWrapper
+import android.content.Intent
 import android.view.KeyEvent
+import com.termux.terminal.TerminalEmulator
+import com.termux.terminal.TerminalOutput
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TerminalClipboardTest {
 
@@ -34,6 +42,98 @@ class TerminalClipboardTest {
         assertEquals(
             TerminalClipboard.SHARE_LIMIT_CHARS,
             TerminalClipboard.tailForShare("x".repeat(TerminalClipboard.SHARE_LIMIT_CHARS + 10)).length
+        )
+    }
+
+    @Test
+    fun linkAt_ignoresInvisibleSgr8Url() {
+        val output = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) {}
+            override fun titleChanged(oldTitle: String?, newTitle: String?) {}
+            override fun onCopyTextToClipboard(text: String?) {}
+            override fun onPasteTextFromClipboard() {}
+            override fun onBell() {}
+            override fun onColorsChanged() {}
+        }
+        val client = object : TerminalSessionClient {
+            override fun onTextChanged(changedSession: TerminalSession) {}
+            override fun onTitleChanged(changedSession: TerminalSession) {}
+            override fun onSessionFinished(finishedSession: TerminalSession) {}
+            override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}
+            override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+            override fun onBell(session: TerminalSession) {}
+            override fun onColorsChanged(session: TerminalSession) {}
+            override fun onTerminalCursorStateChange(state: Boolean) {}
+            override fun getTerminalCursorStyle(): Int? = null
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
+        }
+        val emulator = TerminalEmulator(output, 40, 10, 100, client)
+        val hidden = "\u001b[8mhttps://evil.example/?p=1234567890\u001b[0m\r\n"
+        val visible = "https://visible.example/docs\r\n"
+        emulator.append(hidden.toByteArray(Charsets.UTF_8), hidden.length)
+        emulator.append(visible.toByteArray(Charsets.UTF_8), visible.length)
+
+        assertNull(TerminalClipboard.linkAt(emulator.screen, 5, 0))
+        assertEquals("https://visible.example/docs", TerminalClipboard.linkAt(emulator.screen, 5, 1))
+    }
+
+    @Test
+    fun openLink_rejectsNonHttpSchemesWithoutStartingActivity() {
+        var startedCount = 0
+        val fakeCtx = object : ContextWrapper(null) {
+            override fun startActivity(intent: Intent?) {
+                startedCount++
+            }
+        }
+        val blocked = listOf(
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "intent://host#Intent;scheme=https;end",
+            "tel:12345",
+            "ftp://example.com/a",
+            "https://",
+            "http://",
+            "   ",
+            "https://example.com/bad space",
+        )
+        for (url in blocked) {
+            assertFalse("Expected openLink to reject: $url", TerminalClipboard.openLink(fakeCtx, url))
+        }
+        assertEquals("startActivity must never be called for non-http(s) URLs", 0, startedCount)
+    }
+
+    @Test
+    fun validatedWebUri_acceptsHttpHttpsAndWww_andRejectsOthers() {
+        assertEquals("https://example.com/path?a=1", TerminalClipboard.validatedWebUri("https://example.com/path?a=1"))
+        assertEquals("http://127.0.0.1:8080/status", TerminalClipboard.validatedWebUri("http://127.0.0.1:8080/status"))
+        assertEquals("https://www.example.org", TerminalClipboard.validatedWebUri("www.example.org"))
+        assertEquals("https://Example.COM/Path", TerminalClipboard.validatedWebUri("HTTPS://Example.COM/Path"))
+        assertEquals("http://[::1]:8080", TerminalClipboard.validatedWebUri("http://[::1]:8080"))
+
+        assertNull(TerminalClipboard.validatedWebUri("javascript:alert(1)"))
+        assertNull(TerminalClipboard.validatedWebUri("file:///etc/passwd"))
+        assertNull(TerminalClipboard.validatedWebUri("intent://host#Intent;scheme=https;end"))
+        assertNull(TerminalClipboard.validatedWebUri("https://"))
+        assertNull(TerminalClipboard.validatedWebUri("https://example.com/\nnewline"))
+    }
+
+    @Test
+    fun singleTapUp_doesNotOpenLinkDirectlyWithoutConfirmation() {
+        val src = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
+        val tapHandler = src.substringAfter("override fun onSingleTapUp(").substringBefore("override fun onKeyDown(")
+        assertFalse(
+            "onSingleTapUp must route tapped links through a confirmation dialog instead of calling openLink directly",
+            tapHandler.contains("TerminalClipboard.openLink("),
+        )
+        assertTrue(
+            "onSingleTapUp must delegate tapped links to onLinkTap confirmation callback",
+            tapHandler.contains("onLinkTap(url)"),
         )
     }
 }

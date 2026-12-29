@@ -135,6 +135,7 @@ import com.ivarna.akassh.ui.components.aka.akaSelection
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.terminal.TerminalClipboard
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeys
+import com.ivarna.akassh.ui.terminal.TerminalLinks
 import com.ivarna.akassh.ui.terminal.TerminalModifierState
 import com.ivarna.akassh.ui.terminal.hideIme
 import com.ivarna.akassh.ui.terminal.keepTerminalGestures
@@ -180,7 +181,7 @@ private val EDGE_OPEN_DISTANCE = 48.dp
  * are in a Termux-style drawer, opened by a swipe towards it ([keepTerminalGestures],
  * [DrawerEdgeZone]) or by ☰ in the extra keys.
  *
- * Tapping a web link opens it; other taps raise the keyboard. Pasting: the Paste key, Ctrl+Shift+V or
+ * Tapping a web link asks before opening it; other taps raise the keyboard. Pasting: the Paste key, Ctrl+Shift+V or
  * the clipboard menu (long-press on Paste, or "More…" on a selection).
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -211,6 +212,8 @@ fun TerminalScreen(
     val style = remember { AppliedTerminalStyle() }
     // Links listed by the clipboard menu's "Open a link…"; null = dialog closed.
     var linkChoices by remember { mutableStateOf<List<String>?>(null) }
+    // Single link tapped in the terminal awaiting user confirmation; null = dialog closed.
+    var pendingLink by remember { mutableStateOf<String?>(null) }
 
     // Settings may have changed while the screen was away.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -348,6 +351,7 @@ fun TerminalScreen(
                                             TerminalPreferences.setFontSize(ctx, size)
                                             style.apply(this, size)
                                         },
+                                        onLinkTap = { url -> pendingLink = url },
                                     ),
                                 )
                                 TerminalClipboard.installContextMenu(this) { showLinks(this) }
@@ -417,6 +421,21 @@ fun TerminalScreen(
             onDismiss = { linkChoices = null },
         )
     }
+
+    pendingLink?.let { url ->
+        ConfirmOpenLinkDialog(
+            url = url,
+            onOpen = {
+                pendingLink = null
+                TerminalClipboard.openLink(context, url)
+            },
+            onCopy = {
+                pendingLink = null
+                TerminalClipboard.copy(context, url, R.string.terminal_link_copied)
+            },
+            onDismiss = { pendingLink = null },
+        )
+    }
 }
 
 /** What the view draws with. Both setters lay out the grid again, so they only run on a change. */
@@ -447,6 +466,7 @@ private class AkaTerminalViewClient(
     private val modState: TerminalModifierState,
     private val fontSize: () -> Int,
     private val onFontSize: (Int) -> Unit,
+    private val onLinkTap: (String) -> Unit,
 ) : TerminalViewClient {
 
     override fun onScale(scale: Float): Float {
@@ -456,10 +476,10 @@ private class AkaTerminalViewClient(
     }
 
     // Also in programs that track the mouse: TerminalView has already sent them the click, and a tap
-    // on a link (say, a login URL) means to open it.
+    // on a link prompts before leaving the app so hidden or untrusted URLs never open silently.
     override fun onSingleTapUp(e: MotionEvent) {
         val url = TerminalClipboard.linkAt(view, e)
-        if (url != null) TerminalClipboard.openLink(view.context, url) else showTerminalIme(view)
+        if (url != null) onLinkTap(url) else showTerminalIme(view)
     }
 
     override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession): Boolean {
@@ -1199,6 +1219,39 @@ internal fun TerminalLinksDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminal_links_close)) }
+        },
+    )
+}
+
+/** Confirms opening a URL tapped in the terminal, showing the full target before leaving the app. */
+@Composable
+internal fun ConfirmOpenLinkDialog(
+    url: String,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val target = TerminalLinks.toUri(url)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Open link?") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = target,
+                    style = CodeStyle,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOpen) { Text("Open") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onCopy) { Text(stringResource(R.string.terminal_link_copy)) }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
         },
     )
 }

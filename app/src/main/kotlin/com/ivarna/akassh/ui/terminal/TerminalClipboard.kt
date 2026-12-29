@@ -13,6 +13,7 @@ import android.widget.Toast
 import com.ivarna.akassh.R
 import com.termux.terminal.TerminalBuffer
 import com.termux.terminal.TerminalSession
+import com.termux.terminal.TextStyle
 import com.termux.view.TerminalView
 
 /** What a Paste request did, so the caller can say why nothing happened. */
@@ -106,12 +107,34 @@ object TerminalClipboard {
      * soft-wrapped line, also rows that have scrolled into the scrollback, so a long URL broken
      * across rows opens whole whichever of its rows is tapped.
      */
-    internal fun linkAt(screen: TerminalBuffer, column: Int, row: Int): String? =
-        TerminalLinks.urlIn(screen.getWordAtLocation(column, row))
+    internal fun linkAt(screen: TerminalBuffer, column: Int, row: Int): String? {
+        if (isInvisibleCell(screen, column, row)) return null
+        return TerminalLinks.urlIn(screen.getWordAtLocation(column, row))
+    }
+
+    private fun isInvisibleCell(screen: TerminalBuffer, column: Int, row: Int): Boolean {
+        if (column < 0 || row < -screen.activeTranscriptRows) return false
+        val style = runCatching { screen.getStyleAt(row, column) }.getOrNull() ?: return false
+        return (TextStyle.decodeEffect(style) and TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) != 0
+    }
+
+    /** Normalizes [url] and accepts only `http://` or `https://` URIs with a host (defense in depth). */
+    internal fun validatedWebUri(url: String): String? {
+        val normalized = TerminalLinks.toUri(url.trim())
+        val lower = normalized.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+        if (normalized.any { it <= ' ' || it == '\u007f' }) return null
+        val rest = normalized.substringAfter("://")
+        if (rest.isEmpty() || !(rest[0].isLetterOrDigit() || rest[0] == '[')) return null
+        return normalized
+    }
 
     /** Opens [url] in the default browser; false (with a message) when nothing can open it. */
     fun openLink(ctx: Context, url: String): Boolean {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(TerminalLinks.toUri(url)))
+        val safeUri = validatedWebUri(url) ?: return false
+        val parsed = Uri.parse(safeUri)
+        if (parsed?.scheme !in setOf("http", "https")) return false
+        val intent = Intent(Intent.ACTION_VIEW, parsed)
             .addCategory(Intent.CATEGORY_BROWSABLE)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
