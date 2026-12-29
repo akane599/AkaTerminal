@@ -13,7 +13,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class JschDialerTest {
@@ -186,5 +189,35 @@ class JschDialerTest {
         assertFalse(capturedFields[0].prompt.contains('\u0000'))
         assertTrue(capturedFields[0].echo)
         assertFalse(capturedFields[1].echo)
+    }
+
+    @Test(timeout = 10_000)
+    fun `one shot server socket rejects unexpected local client and closes immediately after accept`() {
+        val expectedPort = AtomicInteger(0)
+        var acceptedCalls = 0
+        val loopback = InetAddress.getLoopbackAddress()
+        OneShotServerSocket(0, loopback, expectedPort::get) { acceptedCalls++ }.use { server ->
+            var acceptedSocket: Socket? = null
+            val acceptor = thread { acceptedSocket = server.accept() }
+
+            // Rogue local client connects with an unexpected source port: must be closed, not accepted.
+            Socket(loopback, server.localPort).use { rogue ->
+                assertEquals(-1, rogue.getInputStream().read())
+            }
+            assertEquals(0, acceptedCalls)
+
+            // Expected client binds first, publishes its port, then connects.
+            Socket().use { client ->
+                client.bind(InetSocketAddress(loopback, 0))
+                expectedPort.set(client.localPort)
+                client.connect(InetSocketAddress(loopback, server.localPort), 2_000)
+                acceptor.join()
+
+                assertEquals(1, acceptedCalls)
+                assertTrue("listening socket must close on accept", server.isClosed)
+                assertEquals(client.localPort, acceptedSocket?.port)
+                acceptedSocket?.close()
+            }
+        }
     }
 }
