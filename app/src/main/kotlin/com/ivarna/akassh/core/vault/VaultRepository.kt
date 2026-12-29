@@ -16,9 +16,13 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 sealed interface VaultState {
     data object Locked : VaultState
@@ -221,16 +225,7 @@ class VaultRepository(
                 out.write(encrypted)
                 out.fd.sync()
             }
-            try {
-                Files.move(
-                    temp.toPath(),
-                    vaultFile.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.copy(temp.toPath(), vaultFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
+            replaceVaultFile(temp.toPath(), vaultFile.toPath())
         } finally {
             // Already gone after a move.
             temp.delete()
@@ -264,6 +259,33 @@ class VaultRepository(
 
 @Serializable
 private data class VaultVersionHeader(val version: Int = VaultData.CURRENT_VERSION)
+
+/**
+ * Replaces [target] with already-synced [temp] and best-effort fsyncs the parent directory.
+ * On filesystems without `ATOMIC_MOVE`, falls back to `Files.move(..., REPLACE_EXISTING)` +
+ * target fsync rather than a non-atomic `Files.copy`.
+ */
+internal fun replaceVaultFile(
+    temp: Path,
+    target: Path,
+    move: (Path, Path, Array<out CopyOption>) -> Unit = { src, dst, options -> Files.move(src, dst, *options) },
+    syncFile: (Path) -> Unit = { path ->
+        FileChannel.open(path, StandardOpenOption.WRITE).use { it.force(true) }
+    },
+    syncDirectory: (Path) -> Unit = { dir ->
+        runCatching {
+            FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) }
+        }
+    },
+) {
+    try {
+        move(temp, target, arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING))
+    } catch (_: AtomicMoveNotSupportedException) {
+        move(temp, target, arrayOf(StandardCopyOption.REPLACE_EXISTING))
+        syncFile(target)
+    }
+    target.toAbsolutePath().parent?.let(syncDirectory)
+}
 
 /** The app's one vault, `filesDir/vault/vault.enc`, encrypted under the Android Keystore. */
 object VaultHolder {

@@ -18,6 +18,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -311,6 +316,74 @@ class VaultRepositoryTest {
 
         assertTrue(repository.data().hosts.isEmpty())
         assertEquals(listOf("vault.enc"), file.parentFile?.list()?.toList())
+    }
+
+    @Test
+    fun replaceVaultFile_syncsParentDirectoryAfterAtomicMove() {
+        file.parentFile?.mkdirs()
+        val temp = File(file.path + ".tmp").apply { writeBytes("new-vault".encodeToByteArray()) }
+        val moveCalls = mutableListOf<List<CopyOption>>()
+        var syncedFile: Path? = null
+        var syncedDir: Path? = null
+
+        replaceVaultFile(
+            temp = temp.toPath(),
+            target = file.toPath(),
+            move = { src, dst, opts ->
+                moveCalls += opts.toList()
+                Files.move(src, dst, *opts)
+            },
+            syncFile = { syncedFile = it },
+            syncDirectory = { syncedDir = it },
+        )
+
+        assertEquals(listOf(listOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)), moveCalls)
+        assertNull(syncedFile)
+        assertEquals(file.toPath().toAbsolutePath().parent, syncedDir)
+        assertFalse(temp.exists())
+        assertEquals("new-vault", file.readText())
+    }
+
+    @Test
+    fun replaceVaultFile_onAtomicMoveUnsupported_fallsBackToMoveAndSyncsTargetAndParent() {
+        file.parentFile?.mkdirs()
+        file.writeBytes("old-vault".encodeToByteArray())
+        val temp = File(file.path + ".tmp").apply { writeBytes("new-vault".encodeToByteArray()) }
+        val moveCalls = mutableListOf<List<CopyOption>>()
+        var syncedFile: Path? = null
+        var syncedDir: Path? = null
+
+        replaceVaultFile(
+            temp = temp.toPath(),
+            target = file.toPath(),
+            move = { src, dst, opts ->
+                moveCalls += opts.toList()
+                if (StandardCopyOption.ATOMIC_MOVE in opts) {
+                    throw AtomicMoveNotSupportedException(src.toString(), dst.toString(), "simulated")
+                }
+                Files.move(src, dst, *opts)
+            },
+            syncFile = { path ->
+                syncedFile = path
+                java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.WRITE).use { it.force(true) }
+            },
+            syncDirectory = { dir ->
+                syncedDir = dir
+                java.nio.channels.FileChannel.open(dir, java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+            },
+        )
+
+        assertEquals(
+            listOf(
+                listOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING),
+                listOf(StandardCopyOption.REPLACE_EXISTING),
+            ),
+            moveCalls,
+        )
+        assertEquals(file.toPath(), syncedFile)
+        assertEquals(file.toPath().toAbsolutePath().parent, syncedDir)
+        assertFalse(temp.exists())
+        assertEquals("new-vault", file.readText())
     }
 
     @Test
