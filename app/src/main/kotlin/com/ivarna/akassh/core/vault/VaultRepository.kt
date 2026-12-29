@@ -160,6 +160,11 @@ class VaultRepository(
         )
     }
 
+    /** Removes every trusted host key in a single atomic vault write. */
+    suspend fun clearKnownHosts() = update { data ->
+        data.copy(knownHosts = emptyList())
+    }
+
     override val isUnlocked: Boolean get() = state.value is VaultState.Unlocked
 
     /** Null when there is no such host, or the vault is locked. */

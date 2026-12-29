@@ -52,6 +52,7 @@ import com.ivarna.akassh.core.utils.ThemeMode
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.VaultData
+import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import com.ivarna.akassh.ui.components.SshPromptHost
 import com.ivarna.akassh.ui.screens.HostsScreen
@@ -66,6 +67,7 @@ import com.ivarna.akassh.ui.screens.VaultLockScreen
 import com.ivarna.akassh.ui.screens.authenticateWithDeviceCredential
 import com.ivarna.akassh.ui.theme.AkaSshTheme
 import com.ivarna.akassh.ui.theme.AkaTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -494,9 +496,7 @@ private fun AkaSshRoot(
                             },
                             onClearAll = {
                                 scope.launch {
-                                    data.knownHosts.forEach { entry ->
-                                        runCatching { vault.remove(entry.hostKeyId, entry.algorithm) }
-                                    }
+                                    clearAllKnownHosts(vault, ::toast)
                                 }
                             },
                             onBack = { currentScreen = AppScreen.SETTINGS },
@@ -585,5 +585,18 @@ internal fun clearSftpQuickHostIfLocked(
 ) {
     if (vaultState !is VaultState.Unlocked) {
         quickHost.value = null
+    }
+}
+
+internal suspend fun clearAllKnownHosts(
+    vault: VaultRepository,
+    onError: (String) -> Unit,
+) {
+    try {
+        vault.clearKnownHosts()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onError(e.message ?: "Couldn't clear known hosts")
     }
 }

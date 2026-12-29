@@ -236,6 +236,52 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun clearKnownHosts_removesAllEntriesInOneWrite_andKeepsOtherVaultData() = runTest {
+        var encryptCount = 0
+        val hooked = HookedCipher { encryptCount++ }
+        val repository = unlocked(hooked)
+        repository.upsertHost(host("a"))
+        repository.upsertKey(key("k"))
+        repository.upsertTunnel(tunnel("t", "a"))
+        repository.save(known("h1:22", "ssh-ed25519", "SHA256:1"))
+        repository.save(known("h1:22", "ssh-rsa", "SHA256:2"))
+        repository.save(known("h2:2222", "ssh-ed25519", "SHA256:3"))
+
+        encryptCount = 0
+        repository.clearKnownHosts()
+
+        assertEquals(1, encryptCount)
+        assertTrue(repository.findAll().isEmpty())
+        assertEquals(listOf("a"), repository.data().hosts.map { it.id })
+        assertEquals(listOf("k"), repository.data().keys.map { it.id })
+        assertEquals(listOf("t"), repository.data().tunnels.map { it.id })
+        assertEquals(repository.data(), unlocked().data())
+
+        // Clearing an already-empty known_hosts list should not rewrite the vault file.
+        repository.clearKnownHosts()
+        assertEquals(1, encryptCount)
+    }
+
+    @Test
+    fun clearKnownHosts_whenLockedOrFailing_throwsAndLeavesEntriesIntact() = runTest {
+        val hooked = HookedCipher()
+        val repository = unlocked(hooked)
+        repository.save(known("h1:22", "ssh-ed25519", "SHA256:1"))
+        repository.save(known("h2:22", "ssh-rsa", "SHA256:2"))
+        val before = file.readBytes()
+
+        hooked.duringEncrypt = { throw VaultCryptoException("keystore error") }
+        assertFails<VaultCryptoException> { repository.clearKnownHosts() }
+        assertEquals(2, repository.findAll().size)
+        assertArrayEquals(before, file.readBytes())
+
+        hooked.duringEncrypt = {}
+        repository.lock()
+        assertFails<VaultLockedException> { repository.clearKnownHosts() }
+        assertEquals(2, unlocked().findAll().size)
+    }
+
+    @Test
     fun lookup_findsById_andNothingWhenLocked() = runTest {
         val repository = unlocked()
         repository.upsertHost(host("a"))
