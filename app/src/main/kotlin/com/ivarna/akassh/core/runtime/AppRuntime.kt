@@ -98,7 +98,14 @@ object AppRuntime {
             // What ended the session may have ended the tunnels to the same host too.
             onDisconnected = { tunnels.refreshLiveness() },
         )
-        vaultAutoLock = VaultAutoLock(scope + Dispatchers.Main, activeSftpTransfers, vault::lock)
+        vaultAutoLock = VaultAutoLock(
+            scope = scope + Dispatchers.Main,
+            activeTransfers = activeSftpTransfers,
+            lockVault = {
+                vault.lock()
+                sessions.onVaultLocked()
+            },
+        )
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
         powerMonitor.start(appContext)
         scope.launch(Dispatchers.Main) {

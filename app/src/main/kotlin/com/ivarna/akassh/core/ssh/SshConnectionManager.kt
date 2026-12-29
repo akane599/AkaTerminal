@@ -139,7 +139,7 @@ class SshConnectionManager internal constructor(
         val chain = resolveJumpChain(profile, lookup)
         val hops = chain.mapIndexed { index, host ->
             Hop(
-                profile = host,
+                profile = host.withoutSecrets(),
                 poolKey = host.id.takeIf { !options.isolated && it.isNotBlank() && lookup.findHost(it) != null },
                 route = chain.take(index + 1).map { "${it.username}@${canonicalHostKeyId(it.hostname, it.port)}" },
             )
@@ -155,8 +155,8 @@ class SshConnectionManager internal constructor(
             if (lease != null) break
             connected--
         }
-        for (hop in hops.drop(connected)) {
-            lease = connect(hop, lease, started, lookup, interaction, options)
+        for (index in connected until hops.size) {
+            lease = connect(hops[index], chain[index], lease, started, lookup, interaction, options)
         }
         return checkNotNull(lease)
     }
@@ -244,6 +244,7 @@ class SshConnectionManager internal constructor(
 
     private suspend fun connect(
         hop: Hop,
+        dialProfile: HostProfile,
         via: SshSessionLease?,
         started: Snapshot,
         lookup: HostLookup,
@@ -254,7 +255,7 @@ class SshConnectionManager internal constructor(
         try {
             return withConnectLock(hop.poolKey) {
                 reuse(hop) ?: run {
-                    val link = dialer.dial(hop.profile, lookup, interaction, options, via)
+                    val link = dialer.dial(dialProfile, lookup, interaction, options, via)
                     // Nothing below suspends, so a cancellation can't lose the connection.
                     val connection = PooledConnection(hop, link, via)
                     val lease = register(connection, started)

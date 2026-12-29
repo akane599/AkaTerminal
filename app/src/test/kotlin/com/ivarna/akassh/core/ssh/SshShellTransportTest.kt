@@ -241,6 +241,45 @@ class SshShellTransportTest {
         assertEquals(-1, pipe.source.read(ByteArray(10)))
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun connectAndClose_doNotRetainHostProfileSecrets() {
+        val secret = host("a").copy(password = "shell-secret", startupCommand = "export SHELL_TOKEN=abc")
+        val transport = transport(secret)
+        connector.connect()
+        transport.start(80, 24, listener)
+        shell.connected.await()
+
+        // Startup command was sent, and secrets are no longer retained on SshShellTransport.
+        while (!shell.written().contains("export SHELL_TOKEN=abc\n")) Thread.sleep(5)
+        val retainedAfterConnect = hostProfileFields(transport)
+        assertTrue(
+            "SshShellTransport must not retain plaintext secrets after connect: $retainedAfterConnect",
+            retainedAfterConnect.all { it.password == null && it.startupCommand.isEmpty() },
+        )
+        transport.close()
+        listener.awaitClosed()
+
+        // Closing an unstarted transport must also drop secrets.
+        val unstarted = transport(secret)
+        unstarted.close()
+        val retainedAfterClose = hostProfileFields(unstarted)
+        assertTrue(
+            "Closed unstarted SshShellTransport must not retain plaintext secrets: $retainedAfterClose",
+            retainedAfterClose.all { it.password == null && it.startupCommand.isEmpty() },
+        )
+    }
+
+    private fun hostProfileFields(transport: SshShellTransport): List<HostProfile> {
+        val found = mutableListOf<HostProfile>()
+        for (field in SshShellTransport::class.java.declaredFields) {
+            if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+            field.isAccessible = true
+            val value = field.get(transport)
+            if (value is HostProfile) found += value
+        }
+        return found
+    }
+
     private class RecordingListener : TerminalTransport.Listener {
         val output = ByteArrayOutputStream()
         val closed = CopyOnWriteArrayList<Pair<Int, String?>>()

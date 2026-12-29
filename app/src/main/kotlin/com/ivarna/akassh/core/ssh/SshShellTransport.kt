@@ -61,7 +61,7 @@ internal interface ShellChannel {
  */
 class SshShellTransport internal constructor(
     private val connector: SshConnector,
-    private val profile: HostProfile,
+    profile: HostProfile,
     private val lookup: HostLookup,
     private val interaction: SshInteraction,
     private val options: SshConnectOptions,
@@ -82,6 +82,11 @@ class SshShellTransport internal constructor(
         ioDispatcher = Dispatchers.IO,
         openShell = { JschShellChannel(it) },
     )
+
+    private val displayTitle: String = profile.displayTitle
+
+    /** Retained only until [connect] completes, [close] runs, or [scrubCredentials] strips secrets. */
+    @Volatile private var connectProfile: HostProfile? = profile
 
     /** For the main thread's short errands. The session itself runs on a thread of its own. */
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -109,10 +114,15 @@ class SshShellTransport internal constructor(
     /** The connection broke, also while the end of the shell still has to be reported. */
     internal val isConnectionLost: Boolean get() = lease?.isConnected == false
 
+    /** Strips plaintext secrets if this transport has not finished connecting yet. */
+    internal fun scrubCredentials() {
+        connectProfile = connectProfile?.withoutSecrets()
+    }
+
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
         if (!isStarted.compareAndSet(false, true)) return
         wantedSize = TerminalSize(columns, rows)
-        thread(name = "SshShell[${profile.displayTitle}]", isDaemon = true) { run(listener) }
+        thread(name = "SshShell[$displayTitle]", isDaemon = true) { run(listener) }
     }
 
     override fun write(data: ByteArray, offset: Int, length: Int) {
@@ -146,6 +156,7 @@ class SshShellTransport internal constructor(
 
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
+        connectProfile = null
         inputDecided.countDown()
         connecting?.cancel()
         scope.launch { release() }
@@ -184,28 +195,33 @@ class SshShellTransport internal constructor(
     }
 
     private fun connect(): ShellChannel {
-        runBlocking {
-            connecting = coroutineContext.job
+        val target = connectProfile ?: throw IOException("The connection is closed")
+        try {
+            runBlocking {
+                connecting = coroutineContext.job
+                throwIfClosed()
+                // Stored from inside: a cancellation at the last moment would drop a returned lease.
+                lease = connector.acquire(target, lookup, interaction, options)
+            }
+            val opened = openShell(checkNotNull(lease))
+            channel = opened
+            // [close] either saw the channel, or is seen here.
             throwIfClosed()
-            // Stored from inside: a cancellation at the last moment would drop a returned lease.
-            lease = connector.acquire(profile, lookup, interaction, options)
+            val size = wantedSize
+            opened.connect(size, options.connectTimeoutMs)
+            if (target.startupCommand.isNotBlank()) {
+                opened.output.write("${target.startupCommand}\n".encodeToByteArray())
+                opened.output.flush()
+            }
+            synchronized(resizeLock) { appliedSize = size }
+            shell = opened
+            inputDecided.countDown()
+            // The size may have changed while connecting.
+            applySize()
+            return opened
+        } finally {
+            connectProfile = null
         }
-        val opened = openShell(checkNotNull(lease))
-        channel = opened
-        // [close] either saw the channel, or is seen here.
-        throwIfClosed()
-        val size = wantedSize
-        opened.connect(size, options.connectTimeoutMs)
-        if (profile.startupCommand.isNotBlank()) {
-            opened.output.write("${profile.startupCommand}\n".encodeToByteArray())
-            opened.output.flush()
-        }
-        synchronized(resizeLock) { appliedSize = size }
-        shell = opened
-        inputDecided.countDown()
-        // The size may have changed while connecting.
-        applySize()
-        return opened
     }
 
     /** Sends the latest size unless the remote end has it. Network I/O. */

@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -389,11 +390,75 @@ class SshConnectionPoolTest {
         assertEquals("abcd", output.text())
     }
 
+    @Test
+    fun poolAndLease_stripPlaintextSecretsAfterDialing() = runTest {
+        val jump = host("j").copy(password = "jump-secret", startupCommand = "export J=1")
+        val target = host("a", jump = "j").copy(password = "target-secret", startupCommand = "export T=1")
+        val lookup = FakeLookup(target, jump)
+
+        val lease = acquire(target, lookup)
+        val reused = acquire(target, lookup)
+
+        // Dialer received the live credentials during dialing.
+        assertEquals(listOf("jump-secret", "target-secret"), dialer.dialedProfiles.map { it.password })
+
+        // Leases and jump leases must only expose redacted metadata.
+        assertNull(lease.hostProfile.password)
+        assertEquals("", lease.hostProfile.startupCommand)
+        assertNull(reused.hostProfile.password)
+        assertEquals("", reused.hostProfile.startupCommand)
+        val jumpVia = dialer.links.last().via
+        assertNull(jumpVia?.hostProfile?.password)
+        assertEquals("", jumpVia?.hostProfile?.startupCommand)
+
+        // Internal pool/live structures must not retain plaintext secrets.
+        val retainedProfiles = collectHostProfiles(manager)
+        assertTrue("Expected pooled HostProfile metadata", retainedProfiles.isNotEmpty())
+        assertTrue(
+            "Pool must not retain plaintext password or startupCommand: $retainedProfiles",
+            retainedProfiles.all { it.password == null && it.startupCommand.isEmpty() },
+        )
+
+        reused.close()
+        lease.close()
+    }
+
+    private fun collectHostProfiles(root: Any): List<HostProfile> {
+        val found = mutableListOf<HostProfile>()
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Any>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (visited.put(current, true) != null) continue
+            when (current) {
+                is HostProfile -> found += current
+                is Map<*, *> -> current.values.filterNotNull().forEach(queue::add)
+                is Iterable<*> -> current.filterNotNull().forEach(queue::add)
+                else -> {
+                    val clsName = current.javaClass.name
+                    if (!clsName.startsWith("com.ivarna.akassh.core.ssh.SshConnectionManager")) continue
+                    var cls: Class<*>? = current.javaClass
+                    while (cls != null && cls.name.startsWith("com.ivarna.akassh.")) {
+                        for (field in cls.declaredFields) {
+                            if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                            field.isAccessible = true
+                            field.get(current)?.let(queue::add)
+                        }
+                        cls = cls.superclass
+                    }
+                }
+            }
+        }
+        return found
+    }
+
     private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
         manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 
     private class FakeDialer : SshDialer {
         val dialed = mutableListOf<String>()
+        val dialedProfiles = mutableListOf<HostProfile>()
         val disconnected = mutableListOf<String>()
         val links = mutableListOf<FakeLink>()
         var beforeConnected: suspend (HostProfile) -> Unit = {}
@@ -407,6 +472,7 @@ class SshConnectionPoolTest {
             via: SshSessionLease?,
         ): SshLink {
             dialed += profile.id
+            dialedProfiles += profile
             beforeConnected(profile)
             val keepAlive = options.effectiveKeepAliveSeconds(profile.keepAliveSeconds)
             return FakeLink(profile, via, keepAlive) { disconnected += profile.id }.also {

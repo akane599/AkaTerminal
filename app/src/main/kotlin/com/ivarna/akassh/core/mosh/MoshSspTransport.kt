@@ -99,13 +99,43 @@ internal data class MoshTimings(
  *
  * The transport can't be restarted: reconnecting takes a new one.
  */
-class MoshSspTransport internal constructor(
-    private val resolveServer: suspend () -> MoshBootstrapResult,
+class MoshSspTransport private constructor(
+    resolveServer: suspend () -> MoshBootstrapResult,
     startupCommand: String,
     initialPowerState: MoshPowerState,
     private val timings: MoshTimings,
-    private val clockMs: () -> Long = DEFAULT_CLOCK,
+    private val clockMs: () -> Long,
+    private var scrubPending: (() -> Unit)?,
 ) : TerminalTransport {
+
+    internal constructor(
+        resolveServer: suspend () -> MoshBootstrapResult,
+        startupCommand: String,
+        initialPowerState: MoshPowerState,
+        timings: MoshTimings,
+        clockMs: () -> Long = DEFAULT_CLOCK,
+    ) : this(
+        resolveServer = resolveServer,
+        startupCommand = startupCommand,
+        initialPowerState = initialPowerState,
+        timings = timings,
+        clockMs = clockMs,
+        scrubPending = null,
+    )
+
+    private constructor(
+        action: SshBootstrapAction,
+        startupCommand: String,
+        initialPowerState: MoshPowerState,
+        clockMs: () -> Long,
+    ) : this(
+        resolveServer = action::resolve,
+        startupCommand = startupCommand,
+        initialPowerState = initialPowerState,
+        timings = MoshTimings(),
+        clockMs = clockMs,
+        scrubPending = action::scrub,
+    )
 
     /** Starts mosh-server on [profile]'s host over SSH, then connects to it. */
     constructor(
@@ -117,10 +147,9 @@ class MoshSspTransport internal constructor(
         initialPowerState: MoshPowerState = MoshPowerState.FOREGROUND,
         clockMs: () -> Long = DEFAULT_CLOCK,
     ) : this(
-        resolveServer = { MoshBootstrapper.bootstrap(connector, profile, lookup, interaction, options) },
+        action = SshBootstrapAction(connector, profile, lookup, interaction, options),
         startupCommand = profile.startupCommand,
         initialPowerState = initialPowerState,
-        timings = MoshTimings(),
         clockMs = clockMs,
     )
 
@@ -139,6 +168,24 @@ class MoshSspTransport internal constructor(
         clockMs = clockMs,
     )
 
+    private class SshBootstrapAction(
+        private val connector: SshConnector,
+        @Volatile private var profile: HostProfile,
+        private val lookup: HostLookup,
+        private val interaction: SshInteraction,
+        private val options: SshConnectOptions,
+    ) {
+        suspend fun resolve(): MoshBootstrapResult {
+            val target = profile
+            profile = target.withoutSecrets()
+            return MoshBootstrapper.bootstrap(connector, target, lookup, interaction, options)
+        }
+
+        fun scrub() {
+            profile = profile.withoutSecrets()
+        }
+    }
+
     /** A state of ours: the first [end] actions, counted from the start of the session. */
     private class SentState(val num: Long, val end: Long)
 
@@ -148,13 +195,14 @@ class MoshSspTransport internal constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private val resolved = CompletableDeferred<MoshBootstrapResult>()
 
     private val status = MutableStateFlow(MoshStatus())
     val statusFlow: StateFlow<MoshStatus> = status.asStateFlow()
 
     /** Guards everything down to the next blank-line comment. Never held during I/O or callbacks. */
     private val lock = Any()
+    private var serverResolver: (suspend () -> MoshBootstrapResult)? = resolveServer
+    private var resolved: CompletableDeferred<MoshBootstrapResult>? = null
     private var isStarted = false
     private var isClosing = false
     private var bootstrap: Job? = null
@@ -192,7 +240,7 @@ class MoshSspTransport internal constructor(
     private var isRebindNeeded = false
 
     // Only used by the sender coroutine; [socket] is read by the receivers.
-    private val fragmenter = Fragmenter()
+    private var fragmenter: Fragmenter? = Fragmenter()
     private val random = SecureRandom()
     private var nextSeq = 0L
     private var boundAt = 0L
@@ -237,13 +285,27 @@ class MoshSspTransport internal constructor(
     }
 
     override fun close() {
-        synchronized(lock) {
+        val pending = synchronized(lock) {
             if (isClosing) return
             isClosing = true
             bootstrap?.cancel()
+            bootstrap = null
+            serverResolver = null
+            scrubPending?.invoke()
+            scrubPending = null
+            if (!isStarted) clearPendingActions()
+            resolved.also { resolved = null }
         }
-        resolved.cancel()
+        pending?.cancel()
         wake.trySend(Unit)
+    }
+
+    /** Strips plaintext bootstrap secrets and unstarted queued commands (e.g. on vault lock). */
+    internal fun scrubCredentials() {
+        synchronized(lock) {
+            scrubPending?.invoke()
+            if (!isStarted) clearPendingActions()
+        }
     }
 
     /** Returning to [MoshPowerState.FOREGROUND] synchronizes at once. Any thread. */
@@ -458,9 +520,19 @@ class MoshSspTransport internal constructor(
         }
         val index = sentStates.indexOfFirst { it.num == num }
         if (index <= 0) return
-        repeat((sentStates[index].end - ackedEnd()).toInt()) { actions.removeFirst() }
+        repeat((sentStates[index].end - ackedEnd()).toInt()) {
+            val removed = actions.removeFirst()
+            if (removed is UserAction.Keystroke) removed.keys.fill(0)
+        }
         repeat(index) { sentStates.removeFirst() }
         backgroundRetries = 0
+    }
+
+    private fun clearPendingActions() {
+        for (action in actions) {
+            if (action is UserAction.Keystroke) action.keys.fill(0)
+        }
+        actions.clear()
     }
 
     private fun scheduleAck(now: Long) {
@@ -526,24 +598,52 @@ class MoshSspTransport internal constructor(
             if (isClosedByUser && server != null) sayGoodbye(server, listener)
         } finally {
             socket?.close()
+            fragmenter = null
+            synchronized(lock) {
+                serverResolver = null
+                scrubPending?.invoke()
+                scrubPending = null
+                resolved = null
+                bootstrap = null
+                clearPendingActions()
+            }
         }
     }
 
     private suspend fun connect(listener: TerminalTransport.Listener): Server {
-        synchronized(lock) {
+        val pending = synchronized(lock) {
             if (isClosing) throw IOException("The connection is closed")
+            val resolver = serverResolver ?: throw IOException("The connection is closed")
+            serverResolver = null
+            scrubPending = null
+            val deferred = CompletableDeferred<MoshBootstrapResult>()
+            resolved = deferred
             bootstrap = scope.launch {
                 try {
-                    resolved.complete(resolveServer())
+                    deferred.complete(resolver())
                 } catch (e: Exception) {
-                    resolved.completeExceptionally(e)
+                    deferred.completeExceptionally(e)
                 }
             }
+            deferred
         }
-        val target = resolved.await()
+        val target = try {
+            pending.await()
+        } finally {
+            synchronized(lock) {
+                if (resolved === pending) resolved = null
+                bootstrap = null
+            }
+        }
+        val keyBytes = MoshCrypto.parseBase64Key(target.keyBase64)
+        val crypto = try {
+            MoshCrypto(keyBytes)
+        } finally {
+            keyBytes.fill(0)
+        }
         val server = Server(
             InetSocketAddress(InetAddress.getByName(target.serverIp), target.udpPort),
-            MoshCrypto(MoshCrypto.parseBase64Key(target.keyBase64)),
+            crypto,
         )
         // mosh-server expects application cursor keys, and translates them for programs that don't.
         output(APPLICATION_CURSOR_KEYS, listener)
@@ -612,9 +712,10 @@ class MoshSspTransport internal constructor(
     }
 
     private fun transmit(server: Server, instruction: TransportInstruction, listener: TerminalTransport.Listener) {
+        val activeFragmenter = fragmenter ?: return
         try {
             val target = currentSocket(server, listener)
-            for (fragment in fragmenter.fragment(instruction)) {
+            for (fragment in activeFragmenter.fragment(instruction)) {
                 val datagram = server.crypto.encrypt(packet(fragment.encode()))
                 target.send(DatagramPacket(datagram, datagram.size, server.address))
             }

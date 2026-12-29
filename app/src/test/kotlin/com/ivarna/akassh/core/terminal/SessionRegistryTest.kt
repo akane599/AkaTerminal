@@ -15,6 +15,7 @@ import com.ivarna.akassh.core.ssh.SshTransportState
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.utils.FakePrefsContext
+import com.ivarna.akassh.core.vault.AuthMethod
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostLookup
@@ -57,6 +58,7 @@ class SessionRegistryTest {
     private val sshProfiles = mutableListOf<HostProfile>()
     private val moshPowerStates = mutableListOf<MoshPowerState>()
     private val startedTunnels = mutableListOf<String>()
+    private val startedTunnelHosts = mutableListOf<HostProfile>()
     private var countChanges = 0
     private var disconnects = 0
 
@@ -94,7 +96,10 @@ class SessionRegistryTest {
                 moshPowerStates += power
                 MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
             },
-            startTunnels = { _, rules -> startedTunnels += rules.map { it.id } },
+            startTunnels = { host, rules ->
+                startedTunnelHosts += host
+                startedTunnels += rules.map { it.id }
+            },
             onCountChanged = {
                 countChanges++
                 liveCounts += registry.liveSessionCount
@@ -583,5 +588,118 @@ class SessionRegistryTest {
             SessionStatus(SessionConnectionState.DISCONNECTED, "Killed", needsAttention = true, rttMs = 42),
             text(MoshConnectionState.DISCONNECTED, error = "Killed"),
         )
+    }
+
+    @Test
+    fun `deleted saved host does not retain secrets or reconnect with deleted password`() {
+        val secretHost = host("secret", name = "Secret host").copy(
+            authMethod = AuthMethod.PASSWORD,
+            password = "deleted-plaintext-password",
+            startupCommand = "export API_TOKEN=secret123",
+        )
+        val secretRule = PortForwardRule(
+            "secret-auto", "secret-auto", "secret", ForwardDirection.DYNAMIC, localPort = 1081, autoStartWithSession = true,
+        )
+        runBlocking {
+            vault.upsertHost(secretHost)
+            vault.upsertTunnel(secretRule)
+        }
+
+        val id = open(secretHost)
+        // ManagedSession metadata must never retain plaintext secrets.
+        assertNull(tab(id).hostProfile.password)
+        assertEquals("", tab(id).hostProfile.startupCommand)
+
+        // First connect still resolves the live vault profile for auto-start tunnels.
+        sshStates.last()(SshTransportState.Connected)
+        assertEquals(listOf("secret-auto"), startedTunnels)
+        assertEquals("deleted-plaintext-password", startedTunnelHosts.last().password)
+
+        // Locking the vault must scrub any pending credentials even on unstarted tabs.
+        val unstartedId = open(secretHost)
+        vault.lock()
+        assertNull(tab(unstartedId).hostProfile.password)
+        assertEquals("", tab(unstartedId).hostProfile.startupCommand)
+        val retainedProfiles = collectHostProfiles(tab(unstartedId).sshTransport)
+        assertTrue(
+            "Unstarted transport must not retain plaintext secrets after vault lock: $retainedProfiles",
+            retainedProfiles.all { it.password == null && it.startupCommand.isEmpty() },
+        )
+
+        runBlocking { vault.unlock() }
+        disconnect(id, exitStatus = -1, reason = "Lost")
+        assertNull("Disconnected SSH tab must drop sshTransport reference", tab(id).sshTransport)
+
+        // Delete the host from the vault: neither manual reconnect nor foreground auto-reconnect may dial it.
+        runBlocking { vault.deleteHost(secretHost.id) }
+        assertNull(vault.findHost(secretHost.id))
+
+        val dialsBeforeDelete = sshProfiles.size
+        registry.reconnectSession(ctx, id)
+        assertEquals(dialsBeforeDelete, sshProfiles.size)
+        assertEquals("Host was deleted", tab(id).statusNote)
+        assertTrue(tab(id).needsAttention)
+
+        registry.onForegroundReturn(ctx)
+        assertEquals(dialsBeforeDelete, sshProfiles.size)
+    }
+
+    @Test
+    fun `quick connect tab strips secrets and reconnects without cached password`() {
+        val quick = host("quick-ephemeral", name = "Quick").copy(
+            authMethod = AuthMethod.PASSWORD,
+            password = "ephemeral-password",
+            startupCommand = "export QUICK_SECRET=1",
+        )
+        val id = open(quick)
+        assertNull(tab(id).hostProfile.password)
+        assertEquals("", tab(id).hostProfile.startupCommand)
+        assertEquals("ephemeral-password", sshProfiles.last().password)
+
+        disconnect(id, exitStatus = -1, reason = "Lost")
+        assertNull(tab(id).sshTransport)
+
+        registry.reconnectSession(ctx, id)
+        assertEquals(2, sshProfiles.size)
+        assertNull(sshProfiles.last().password)
+        assertEquals("", sshProfiles.last().startupCommand)
+    }
+
+    @Test
+    fun `disconnected mosh tab clears moshTransport reference`() {
+        val id = open(web.copy(protocol = ConnectionProtocol.MOSH))
+        assertTrue(tab(id).moshTransport != null)
+
+        finish(tab(id).session, 0)
+        assertEquals(SessionConnectionState.DISCONNECTED, tab(id).connectionState)
+        assertNull("Disconnected Mosh tab must drop moshTransport reference", tab(id).moshTransport)
+    }
+
+    private fun collectHostProfiles(root: Any?): List<HostProfile> {
+        if (root == null) return emptyList()
+        val found = mutableListOf<HostProfile>()
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Any>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (visited.put(current, true) != null) continue
+            if (current is HostProfile) {
+                found += current
+                continue
+            }
+            val name = current.javaClass.name
+            if (!name.startsWith("com.ivarna.akassh.")) continue
+            var cls: Class<*>? = current.javaClass
+            while (cls != null && cls.name.startsWith("com.ivarna.akassh.")) {
+                for (field in cls.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                    field.isAccessible = true
+                    field.get(current)?.let(queue::add)
+                }
+                cls = cls.superclass
+            }
+        }
+        return found
     }
 }

@@ -1,5 +1,15 @@
 package com.ivarna.akassh.core.mosh
 
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.FakeLookup
+import com.ivarna.akassh.core.ssh.SshConnectOptions
+import com.ivarna.akassh.core.ssh.SshConnector
+import com.ivarna.akassh.core.ssh.SshExecResult
+import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.vault.HostLookup
+import com.ivarna.akassh.core.vault.HostProfile
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -352,6 +362,154 @@ class MoshSspTransportTest {
         listener.awaitClosed()
         assertEquals(-1, listener.closed.single().first)
         assertNotNull(listener.closed.single().second)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun connectAndClose_doNotRetainBootstrapKeyOrHostSecrets() {
+        val secretProfile = host("mosh-host").copy(
+            password = "mosh-ssh-password",
+            startupCommand = "export MOSH_SECRET=123",
+        )
+        val bootstrapConnector = StaticBootstrapConnector(server.port)
+        val mosh = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = FakeLookup(secretProfile),
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        transport = mosh
+        mosh.start(100, 30, listener)
+        server.awaitFirst()
+        // Acknowledge initial state containing startupCommand and let the client send its empty ACK.
+        server.send(0, 1, screen("ok"), ack = server.received.first().instruction.newNum)
+        await { listener.output.endsWith("ok") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().actions.isEmpty() }
+
+        val stringsWhileConnected = collectStringsAndBytes(mosh)
+        assertFalse(
+            "MoshSspTransport must not retain MoshBootstrapResult keyBase64 after connect",
+            stringsWhileConnected.any { it.contains(TEST_KEY) },
+        )
+        assertFalse(
+            "MoshSspTransport must not retain SSH password after connect",
+            stringsWhileConnected.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "MoshSspTransport must not retain acknowledged startupCommand",
+            stringsWhileConnected.any { it.contains("export MOSH_SECRET=123") },
+        )
+
+        mosh.close()
+        listener.awaitClosed()
+        await { server.received.last().instruction.newNum == -1L }
+        server.send(1, 2, ack = -1)
+        await {
+            collectStringsAndBytes(mosh).none {
+                it.contains(TEST_KEY) || it.contains("mosh-ssh-password") || it.contains("export MOSH_SECRET=123")
+            }
+        }
+
+        // Scrubbing credentials (e.g. on vault lock) before start must drop SSH password and startupCommand.
+        val scrubLookup = FakeLookup(secretProfile)
+        val scrubbed = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = scrubLookup,
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        scrubLookup.hosts.clear() // Simulate VaultRepository.lock() dropping VaultData.
+        scrubbed.scrubCredentials()
+        val stringsAfterScrub = collectStringsAndBytes(scrubbed)
+        assertFalse(
+            "Scrubbed unstarted MoshSspTransport must not retain SSH password",
+            stringsAfterScrub.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "Scrubbed unstarted MoshSspTransport must not retain startupCommand",
+            stringsAfterScrub.any { it.contains("export MOSH_SECRET=123") },
+        )
+
+        // Closing an unstarted transport must also drop pending SSH profile and queued startupCommand.
+        val unstarted = MoshSspTransport(
+            connector = bootstrapConnector,
+            profile = secretProfile,
+            lookup = FakeLookup(secretProfile),
+            interaction = FakeInteraction(),
+            clockMs = clock::get,
+        )
+        unstarted.close()
+        val stringsAfterUnstartedClose = collectStringsAndBytes(unstarted)
+        assertFalse(
+            "Closed unstarted MoshSspTransport must not retain SSH password",
+            stringsAfterUnstartedClose.any { it.contains("mosh-ssh-password") },
+        )
+        assertFalse(
+            "Closed unstarted MoshSspTransport must not retain startupCommand",
+            stringsAfterUnstartedClose.any { it.contains("export MOSH_SECRET=123") },
+        )
+    }
+
+    private fun collectStringsAndBytes(root: Any): List<String> {
+        val found = mutableListOf<String>()
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Any>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (visited.put(current, true) != null) continue
+            when (current) {
+                is String -> found += current
+                is ByteArray -> found += current.decodeToString()
+                is Array<*> -> current.filterNotNull().forEach(queue::add)
+                is Iterable<*> -> current.filterNotNull().forEach(queue::add)
+                is Map<*, *> -> current.values.filterNotNull().forEach(queue::add)
+                else -> {
+                    val pkg = current.javaClass.name
+                    val traverse = pkg.startsWith("com.ivarna.akassh.") ||
+                        pkg.startsWith("kotlinx.coroutines.") ||
+                        pkg.startsWith("kotlin.collections.")
+                    if (!traverse) continue
+                    var cls: Class<*>? = current.javaClass
+                    while (cls != null && cls != Any::class.java) {
+                        for (field in cls.declaredFields) {
+                            if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                            runCatching {
+                                field.isAccessible = true
+                                field.get(current)
+                            }.getOrNull()?.let(queue::add)
+                        }
+                        cls = cls.superclass
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private class StaticBootstrapConnector(private val udpPort: Int) : SshConnector {
+        override suspend fun acquire(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            options: SshConnectOptions,
+        ): SshSessionLease = error("Unused")
+
+        override suspend fun execCommand(
+            profile: HostProfile,
+            lookup: HostLookup,
+            interaction: SshInteraction,
+            command: String,
+            timeoutMs: Long,
+            options: SshConnectOptions,
+        ): SshExecResult = SshExecResult(
+            exitCode = 0,
+            stdout = "MOSH CONNECT $udpPort $TEST_KEY\n",
+            stderr = "",
+            resolvedRemoteAddress = "127.0.0.1",
+        )
     }
 
     private companion object {

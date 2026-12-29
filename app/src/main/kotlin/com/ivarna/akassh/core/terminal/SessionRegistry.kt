@@ -105,6 +105,8 @@ data class ManagedSession(
     internal val moshTransport: MoshSspTransport? = null,
     internal val statusJob: Job? = null,
     internal val startAutoTunnels: Boolean = false,
+    /** Whether this tab was opened for a host saved in the vault (not an ephemeral quick connect). */
+    internal val isSavedHost: Boolean = false,
     /** Automatic reconnects since the tab was last connected. */
     internal val autoReconnects: Int = 0,
     /** The user is back and waiting, but the terminal has yet to process the end of the session. */
@@ -120,6 +122,8 @@ data class ManagedSession(
         needsAttention = status.needsAttention,
         rttMs = status.rttMs,
         autoReconnects = if (status.state == SessionConnectionState.CONNECTED) 0 else autoReconnects,
+        sshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else sshTransport,
+        moshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else moshTransport,
     )
 }
 
@@ -179,6 +183,35 @@ class SessionRegistry internal constructor(
 
     private val client = Client()
 
+    init {
+        scope.launch {
+            vault.state.collect { state ->
+                when (state) {
+                    is VaultState.Unlocked -> scrubDeletedSavedHostCredentials(state.data.hosts)
+                    is VaultState.Locked, is VaultState.Error -> onVaultLocked()
+                }
+            }
+        }
+    }
+
+    /** Scrubs any pending plaintext credentials retained by unstarted transports. Thread-safe. */
+    fun onVaultLocked() {
+        for (managed in sessions.value) {
+            managed.sshTransport?.scrubCredentials()
+            managed.moshTransport?.scrubCredentials()
+        }
+    }
+
+    private fun scrubDeletedSavedHostCredentials(savedHosts: List<HostProfile>) {
+        val savedIds = savedHosts.mapTo(HashSet(savedHosts.size)) { it.id }
+        for (managed in sessions.value) {
+            if (managed.isSavedHost && managed.hostProfile.id !in savedIds) {
+                managed.sshTransport?.scrubCredentials()
+                managed.moshTransport?.scrubCredentials()
+            }
+        }
+    }
+
     /** Opens a tab and switches to it. */
     fun openSession(ctx: Context, profile: HostProfile, startAutoTunnels: Boolean = true): OpenSessionResult {
         if (sessionCount >= MAX_TABS) return OpenSessionResult.MaxTabs
@@ -186,7 +219,8 @@ class SessionRegistry internal constructor(
         if (!isVaultUnlocked()) return OpenSessionResult.VaultLocked
         appContext = ctx.applicationContext
 
-        val opened = create(UUID.randomUUID().toString(), profile, startAutoTunnels)
+        val isSavedHost = vault.findHost(profile.id) != null
+        val opened = create(UUID.randomUUID().toString(), profile, startAutoTunnels, isSavedHost)
         _sessions.update { it + opened }
         opened.statusJob?.start()
         activate(sessionCount - 1)
@@ -200,11 +234,15 @@ class SessionRegistry internal constructor(
      */
     fun reconnectSession(ctx: Context, sessionId: String) {
         val old = sessions.value.firstOrNull { it.id == sessionId } ?: return
-        if (isVaultUnlocked()) {
-            reconnect(ctx, old, autoReconnects = 0)
-        } else {
+        if (!isVaultUnlocked()) {
             change(old.session) { it.copy(statusNote = "Unlock the vault to reconnect") }
+            return
         }
+        if (old.isSavedHost && vault.findHost(old.hostProfile.id) == null) {
+            change(old.session) { it.copy(statusNote = "Host was deleted", needsAttention = true) }
+            return
+        }
+        reconnect(ctx, old, autoReconnects = 0)
     }
 
     fun switchSession(index: Int) {
@@ -261,6 +299,7 @@ class SessionRegistry internal constructor(
     fun onForegroundReturn(ctx: Context) {
         if (!BatteryPreferences.isAutoReconnectForeground(ctx) || !isVaultUnlocked()) return
         for (managed in sessions.value) {
+            if (managed.isSavedHost && vault.findHost(managed.hostProfile.id) == null) continue
             if (managed.session.isRunning) {
                 // Until the terminal has processed the end too, a clean exit isn't known to be one.
                 if (managed.isDisconnected || managed.sshTransport?.isConnectionLost == true) {
@@ -279,12 +318,20 @@ class SessionRegistry internal constructor(
             // Only real drops (negative exit status) reconnect automatically: a shell that ended
             // with status 1 or 130 (e.g. Ctrl-C then exit) was closed by the user.
             managed.session.exitStatus < 0 &&
-            managed.autoReconnects < MAX_AUTO_RECONNECTS
+            managed.autoReconnects < MAX_AUTO_RECONNECTS &&
+            (!managed.isSavedHost || vault.findHost(managed.hostProfile.id) != null)
 
     private fun reconnect(ctx: Context, old: ManagedSession, autoReconnects: Int) {
         appContext = ctx.applicationContext
-        val profile = vault.findHost(old.hostProfile.id) ?: old.hostProfile
-        val fresh = create(old.id, profile, old.startAutoTunnels).copy(autoReconnects = autoReconnects)
+        val profile = if (old.isSavedHost) {
+            vault.findHost(old.hostProfile.id) ?: run {
+                change(old.session) { it.copy(statusNote = "Host was deleted", needsAttention = true) }
+                return
+            }
+        } else {
+            old.hostProfile.withoutSecrets()
+        }
+        val fresh = create(old.id, profile, old.startAutoTunnels, old.isSavedHost).copy(autoReconnects = autoReconnects)
         _sessions.update { all -> all.map { if (it.id == old.id) fresh else it } }
         release(old)
         fresh.statusJob?.start()
@@ -298,17 +345,24 @@ class SessionRegistry internal constructor(
     }
 
     /** The status job is returned unstarted: what it reports is lost until the tab is listed. */
-    private fun create(id: String, profile: HostProfile, startAutoTunnels: Boolean): ManagedSession {
+    private fun create(
+        id: String,
+        profile: HostProfile,
+        startAutoTunnels: Boolean,
+        isSavedHost: Boolean,
+    ): ManagedSession {
+        val redactedProfile = profile.withoutSecrets()
         val unconnected = { session: TerminalSession ->
             ManagedSession(
                 id = id,
                 session = session,
-                hostProfile = profile,
-                title = profile.displayTitle,
-                protocol = profile.protocol,
+                hostProfile = redactedProfile,
+                title = redactedProfile.displayTitle,
+                protocol = redactedProfile.protocol,
                 connectionState = SessionConnectionState.CONNECTING,
                 statusNote = "Connecting…",
                 startAutoTunnels = startAutoTunnels,
+                isSavedHost = isSavedHost,
             )
         }
         return when (profile.protocol) {
@@ -341,8 +395,7 @@ class SessionRegistry internal constructor(
     }
 
     private fun onFirstConnected(managed: ManagedSession) {
-        val profile = managed.hostProfile
-        if (vault.findHost(profile.id) == null) return
+        val profile = vault.findHost(managed.hostProfile.id) ?: return
         scope.launch {
             try {
                 vault.markHostConnected(profile.id, System.currentTimeMillis())
@@ -368,6 +421,9 @@ class SessionRegistry internal constructor(
                 statusNote = if (it.isDisconnected) it.statusNote else endReason(it, isClean),
                 needsAttention = !isClean,
                 cleanExit = isClean,
+                sshTransport = null,
+                moshTransport = null,
+                statusJob = null,
             )
         } ?: return
         before.statusJob?.cancel()
