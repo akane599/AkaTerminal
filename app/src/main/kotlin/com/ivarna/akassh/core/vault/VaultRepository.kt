@@ -120,8 +120,8 @@ class VaultRepository(
     /** Adds everything in one write, replacing entries that have the same id. */
     suspend fun importHostsAndTunnels(hosts: List<HostProfile>, tunnels: List<PortForwardRule>) = update { data ->
         data.copy(
-            hosts = hosts.fold(data.hosts) { all, host -> all.upsert(host) { it.id } },
-            tunnels = tunnels.fold(data.tunnels) { all, rule -> all.upsert(rule) { it.id } },
+            hosts = data.hosts.upsertAll(hosts) { it.id },
+            tunnels = data.tunnels.upsertAll(tunnels) { it.id },
         )
     }
 
@@ -168,8 +168,9 @@ class VaultRepository(
     private suspend fun update(transform: (VaultData) -> VaultData) {
         fileMutex.withLock {
             val (seenLockCount, current) = synchronized(stateGuard) { lockCount to requireData() }
-            val changed = transform(current)
-            if (changed == current) return
+            val changed = withContext(ioDispatcher) {
+                transform(current).takeUnless { it == current }
+            } ?: return
             // Not cancellable in between: memory must not fall behind the file, or the next
             // change would write the old data back.
             withContext(ioDispatcher + NonCancellable) {
@@ -244,6 +245,15 @@ class VaultRepository(
         inline fun <T, K> List<T>.upsert(item: T, key: (T) -> K): List<T> {
             val index = indexOfFirst { key(it) == key(item) }
             return if (index < 0) this + item else toMutableList().also { it[index] = item }
+        }
+
+        /** Replaces items with the same key in place (last wins on duplicates), or appends. */
+        inline fun <T, K> List<T>.upsertAll(items: List<T>, key: (T) -> K): List<T> {
+            if (items.isEmpty()) return this
+            val merged = LinkedHashMap<K, T>(size + items.size)
+            for (existing in this) merged[key(existing)] = existing
+            for (item in items) merged[key(item)] = item
+            return merged.values.toList()
         }
     }
 }

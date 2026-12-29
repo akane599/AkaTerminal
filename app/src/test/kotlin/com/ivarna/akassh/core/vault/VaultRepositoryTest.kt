@@ -1,7 +1,11 @@
 package com.ivarna.akassh.core.vault
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -14,6 +18,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class VaultRepositoryTest {
 
@@ -155,6 +161,54 @@ class VaultRepositoryTest {
         )
         assertEquals(listOf("a" to 22, "b" to 2222, "c" to 22), repository.data().hosts.map { it.id to it.port })
         assertEquals(listOf("t"), repository.data().tunnels.map { it.id })
+    }
+
+    @Test
+    fun importHostsAndTunnels_runsLinearMergeOffCallerThread() = runBlocking {
+        val callerExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-caller-test") }
+        val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-io-test") }
+        val callerDispatcher = callerExecutor.asCoroutineDispatcher()
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        try {
+            val repository = VaultRepository(file, cipher, ioDispatcher = ioDispatcher)
+            repository.unlock()
+            repository.upsertHost(host("existing"))
+
+            val hosts = List(200) { host("h$it") } + host("existing").copy(port = 2222)
+            val tunnels = List(15_000) { tunnel("t$it", "h${it % 200}") }
+
+            val started = CompletableDeferred<Unit>()
+            val importStartNs = AtomicLong()
+            val callerFreeDelayMs = CompletableDeferred<Long>()
+            val importJob = launch(callerDispatcher) {
+                importStartNs.set(System.nanoTime())
+                started.complete(Unit)
+                repository.importHostsAndTunnels(hosts, tunnels)
+            }
+            val probeJob = launch(callerDispatcher) {
+                started.await()
+                callerFreeDelayMs.complete((System.nanoTime() - importStartNs.get()) / 1_000_000L)
+            }
+            val totalStartNs = System.nanoTime()
+            importJob.join()
+            probeJob.join()
+            val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+            val callerBlockedMs = callerFreeDelayMs.await()
+
+            assertEquals(201, repository.data().hosts.size)
+            assertEquals("existing" to 2222, repository.data().hosts.first().let { it.id to it.port })
+            assertEquals(15_000, repository.data().tunnels.size)
+            assertTrue(
+                "Expected caller thread to stay unblocked (< 150 ms), was blocked ${callerBlockedMs}ms",
+                callerBlockedMs < 150,
+            )
+            assertTrue("Expected O(N+M) import (< 1000 ms), took ${totalMs}ms", totalMs < 1_000)
+        } finally {
+            callerDispatcher.close()
+            ioDispatcher.close()
+            callerExecutor.shutdownNow()
+            ioExecutor.shutdownNow()
+        }
     }
 
     @Test
