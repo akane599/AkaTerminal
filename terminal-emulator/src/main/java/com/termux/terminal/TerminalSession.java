@@ -357,11 +357,29 @@ public final class TerminalSession extends TerminalOutput {
         return true;
     }
 
+    private static final int MAX_EXIT_REASON_LENGTH = 512;
+
     private static String exitMessage(int exitCode, String reason) {
         String description = exitCode < 0 ? "Disconnected" : "Session ended";
         if (exitCode > 0) description += " (code " + exitCode + ")";
-        if (reason != null && !reason.isEmpty()) description += ": " + reason;
+        String sanitized = sanitizeReason(reason);
+        if (!sanitized.isEmpty()) description += ": " + sanitized;
         return "\r\n[" + description + "]";
+    }
+
+    private static String sanitizeReason(String reason) {
+        if (reason == null || reason.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(Math.min(reason.length(), MAX_EXIT_REASON_LENGTH));
+        for (int i = 0; i < reason.length() && out.length() < MAX_EXIT_REASON_LENGTH; i++) {
+            char c = reason.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                out.append(' ');
+            } else if (c >= 0x20 && c != 0x7F && (c < 0x80 || c > 0x9F)) {
+                if (Character.isHighSurrogate(c) && out.length() + 1 >= MAX_EXIT_REASON_LENGTH) break;
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
     }
 
     /** The main thread, behind a seam so that JVM tests can run its messages by hand. */

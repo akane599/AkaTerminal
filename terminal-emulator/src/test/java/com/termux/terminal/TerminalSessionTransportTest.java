@@ -187,6 +187,46 @@ public class TerminalSessionTransportTest {
         assertEquals("[Disconnected: Connection reset]", screenText());
     }
 
+    @Test
+    public void droppedConnection_sanitizesControlSequencesInReason() {
+        session.updateSize(80, 6);
+        String malicious = "\u001b]0;spoofed-title\u0007\u001b]52;c;cHduZWQ=\u0007\u001b[2J\u001b[HFake error\u009b2J\r\nnext\tline\u007f";
+        transport.listener.onClosed(-1, malicious);
+        mainThread.runMessages(session);
+
+        assertNull("OSC 0 in disconnect reason must not set title", session.getTitle());
+        assertTrue("OSC 52 in disconnect reason must not touch clipboard", client.clipboardCopies.isEmpty());
+        assertTrue("OSC 52 in disconnect reason must not enter OSC parser", client.errors.isEmpty());
+        String screen = screenText();
+        assertTrue("CSI clear/cursor moves must not erase Disconnected prefix; got: " + screen,
+            screen.startsWith("[Disconnected: "));
+        assertFalse("C1 controls must be stripped", screen.contains("\u009b"));
+        assertTrue("newlines/tabs should become spaces", screen.contains("Fake error2J  next line]"));
+    }
+
+    @Test
+    public void droppedConnection_controlOnlyReasonOmitsColon_andBoundsLength() {
+        session.updateSize(80, 10);
+        transport.listener.onClosed(-1, "\u001b\u0007\r\n\t\u007f\u0080\u009f");
+        mainThread.runMessages(session);
+        assertEquals("[Disconnected]", screenText());
+
+        FakeTransport t2 = new FakeTransport();
+        FakeMainThread mt2 = new FakeMainThread();
+        RecordingClient c2 = new RecordingClient();
+        TerminalSession s2 = new TerminalSession(t2, 100, c2, mt2);
+        try {
+            s2.updateSize(80, 20);
+            String huge = "A".repeat(1000);
+            t2.listener.onClosed(-1, huge);
+            mt2.runMessages(s2);
+            String out = s2.getEmulator().getScreen().getTranscriptTextWithFullLinesJoined().trim();
+            assertEquals("[Disconnected: " + "A".repeat(512) + "]", out);
+        } finally {
+            s2.finishIfRunning();
+        }
+    }
+
     @Test(timeout = 4 * TIMEOUT_MS)
     public void failedWrite_endsTheSession_andTypingNeverBlocks() throws Exception {
         transport.writeError = new IOException("Broken pipe");
@@ -412,6 +452,8 @@ public class TerminalSessionTransportTest {
         int textChanges;
         int finished;
         int warnings;
+        final List<String> clipboardCopies = new ArrayList<>();
+        final List<String> errors = new ArrayList<>();
 
         @Override
         public void onTextChanged(TerminalSession changedSession) {
@@ -429,6 +471,7 @@ public class TerminalSessionTransportTest {
 
         @Override
         public void onCopyTextToClipboard(TerminalSession session, String text) {
+            clipboardCopies.add(text);
         }
 
         @Override
@@ -454,6 +497,7 @@ public class TerminalSessionTransportTest {
 
         @Override
         public void logError(String tag, String message) {
+            errors.add(message);
         }
 
         @Override
