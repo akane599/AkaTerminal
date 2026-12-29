@@ -204,7 +204,8 @@ public final class TerminalEmulator {
     /**
      * @see TerminalEmulator#mapDecSetBitToInternalBit(int)
      */
-    private int mCurrentDecSetFlags, mSavedDecSetFlags;
+    private volatile int mCurrentDecSetFlags;
+    private int mSavedDecSetFlags;
 
     /**
      * If insert mode (as opposed to replace mode) is active. In insert mode new characters are inserted, pushing

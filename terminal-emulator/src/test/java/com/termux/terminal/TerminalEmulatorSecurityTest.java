@@ -6,10 +6,16 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Security, bounds, correctness, and regression tests for {@link TerminalEmulator},
@@ -18,7 +24,7 @@ import java.util.Locale;
 public class TerminalEmulatorSecurityTest {
 
     static final class RecordingOutput extends TerminalOutput {
-        final List<String> writes = new ArrayList<>();
+        final List<String> writes = Collections.synchronizedList(new ArrayList<>());
         final List<String> clipboardCopies = new ArrayList<>();
         final List<String> titles = new ArrayList<>();
         int colorChanges;
@@ -413,5 +419,41 @@ public class TerminalEmulatorSecurityTest {
         emu.reset();
         feed(emu, "C");
         assertEquals(0, TextStyle.decodeEffect(emu.getScreen().getStyleAt(0, 2)));
+    }
+
+    @Test(timeout = 5000)
+    public void conc001_currentDecSetFlagsIsVolatile_forCrossThreadPasteReads() throws Exception {
+        Field flagsField = TerminalEmulator.class.getDeclaredField("mCurrentDecSetFlags");
+        assertTrue("mCurrentDecSetFlags must be volatile for cross-thread paste() visibility",
+            Modifier.isVolatile(flagsField.getModifiers()));
+
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+
+        Thread paster = new Thread(() -> {
+            try {
+                start.await(2, TimeUnit.SECONDS);
+                for (int i = 0; i < 200; i++) {
+                    emu.paste("hello");
+                }
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        });
+        paster.start();
+        start.countDown();
+        for (int i = 0; i < 200; i++) {
+            feed(emu, (i % 2 == 0) ? "\u001b[?2004h" : "\u001b[?2004l");
+        }
+        paster.join(2000);
+        assertFalse("paster thread should finish", paster.isAlive());
+        if (error.get() != null) throw new AssertionError(error.get());
+        assertEquals(200, out.writes.size());
+        for (String w : out.writes) {
+            assertTrue("Unexpected paste write: " + w,
+                "hello".equals(w) || "\u001b[200~hello\u001b[201~".equals(w));
+        }
     }
 }
