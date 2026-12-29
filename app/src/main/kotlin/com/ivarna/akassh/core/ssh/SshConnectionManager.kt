@@ -6,6 +6,7 @@ import com.ivarna.akassh.core.vault.KnownHostsStore
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.Session
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,6 +105,7 @@ class SshConnectionManager internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val onDeadSessionDetected: () -> Unit = {},
     private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
+    private val closeTimeoutMs: Long = CLOSE_TIMEOUT_MS,
 ) : SshConnector {
 
     constructor(knownHosts: KnownHostsStore, onDeadSessionDetected: () -> Unit = {}) :
@@ -202,8 +204,42 @@ class SshConnectionManager internal constructor(
                 live.clear()
             }
         }
-        // Targets first, while the hosts they run through can still carry the goodbye.
-        scope.launch { connections.asReversed().forEach { it.tearDown() } }
+        if (connections.isEmpty()) return
+
+        // Fan out independent teardowns concurrently so one stalled socket cannot block the rest,
+        // while still letting targets disconnect before their jump host within a bounded timeout.
+        val done = connections.associateWith { CompletableDeferred<Unit>() }
+        val children = HashMap<PooledConnection, MutableList<CompletableDeferred<Unit>>>()
+        for (connection in connections) {
+            val parentConnection = (connection.parent as? Lease)?.connection ?: continue
+            done[connection]?.let { children.getOrPut(parentConnection) { mutableListOf() } += it }
+        }
+        for (connection in connections.asReversed()) {
+            val myDone = done.getValue(connection)
+            val myChildren = children[connection].orEmpty()
+            scope.launch {
+                try {
+                    if (myChildren.isNotEmpty()) {
+                        withTimeoutOrNull(closeTimeoutMs) { myChildren.forEach { it.await() } }
+                    }
+                    tearDownBounded(connection)
+                } finally {
+                    myDone.complete(Unit)
+                }
+            }
+        }
+    }
+
+    private suspend fun tearDownBounded(connection: PooledConnection) {
+        val tearDownJob = scope.launch { connection.tearDown() }
+        if (tearDownJob.isCompleted) return
+        val finished = withTimeoutOrNull(closeTimeoutMs) {
+            tearDownJob.join()
+            true
+        }
+        if (finished == null) {
+            runCatching { connection.link.abort() }
+        }
     }
 
     private suspend fun connect(
@@ -355,7 +391,7 @@ class SshConnectionManager internal constructor(
     private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
 
     /** The mutable fields are guarded by [stateLock] (except [appliedPolicyCount], guarded by [keepAliveLock]). */
-    private class PooledConnection(val hop: Hop, val link: SshLink, private val parent: SshSessionLease?) {
+    private class PooledConnection(val hop: Hop, val link: SshLink, val parent: SshSessionLease?) {
         var leases = 0
         var isClosed = false
         val keepAliveLock = Any()
@@ -380,7 +416,7 @@ class SshConnectionManager internal constructor(
     }
 
     private inner class Lease(
-        private val connection: PooledConnection,
+        val connection: PooledConnection,
         override val hostProfile: HostProfile,
     ) : SshSessionLease {
         private val isReleased = AtomicBoolean()
@@ -402,6 +438,7 @@ class SshConnectionManager internal constructor(
         const val MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
         const val EXEC_POLL_MS = 20L
         const val PROBE_TIMEOUT_MS = 10_000L
+        const val CLOSE_TIMEOUT_MS = 2_000L
     }
 }
 

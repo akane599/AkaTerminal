@@ -17,6 +17,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -217,6 +219,41 @@ class SshConnectionPoolTest {
         assertEquals(listOf("a"), dialer.disconnected)
     }
 
+    @Test(timeout = 10_000)
+    fun closeAll_stalledConnectionDoesNotBlockClosingHealthySessions() = runTest {
+        val ioManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.IO)
+        val lookup = FakeLookup(a, host("b"))
+        val healthyDisconnected = CountDownLatch(1)
+        val releaseStalled = CountDownLatch(1)
+        val stalledAborted = CountDownLatch(1)
+
+        val healthyLease = ioManager.acquire(a, lookup, interaction)
+        val stalledLease = ioManager.acquire(host("b"), lookup, interaction)
+        val healthyLink = dialer.links[0]
+        val stalledLink = dialer.links[1]
+
+        healthyLink.onBeforeDisconnect = { healthyDisconnected.countDown() }
+        stalledLink.onBeforeDisconnect = { releaseStalled.await(5, TimeUnit.SECONDS) }
+        stalledLink.onAbort = {
+            stalledAborted.countDown()
+            releaseStalled.countDown()
+        }
+
+        // `b` is last in `live` so sequential reverse teardown hits `b` before `a`.
+        ioManager.closeAll()
+
+        assertTrue(
+            "healthy session must disconnect promptly even while another session's disconnect blocks",
+            healthyDisconnected.await(500, TimeUnit.MILLISECONDS),
+        )
+        assertTrue(
+            "stalled session must fall back to abort()",
+            stalledAborted.await(5, TimeUnit.SECONDS),
+        )
+        assertFalse(healthyLease.isConnected)
+        assertFalse(stalledLease.isConnected)
+    }
+
     @Test
     fun keepAlive_followsTheAppAndTheHostOverride() = runTest {
         val eager = host("b", keepAlive = 10)
@@ -389,13 +426,15 @@ class SshConnectionPoolTest {
         @Volatile var aborts = 0
         var answersProbes = true
         var onBeforeSetKeepAlive: (Int) -> Unit = {}
+        var onBeforeDisconnect: () -> Unit = {}
+        var onAbort: () -> Unit = {}
 
         override var lastReadAtNanos = System.nanoTime()
         override var isAwaitingData = true
 
         override val session: Session get() = error("No real session")
         override val remoteAddress = "192.0.2.1"
-        override var isConnected = true
+        @Volatile override var isConnected = true
 
         override fun setKeepAliveSeconds(seconds: Int): Boolean {
             onBeforeSetKeepAlive(seconds)
@@ -410,6 +449,7 @@ class SshConnectionPoolTest {
         }
 
         override fun disconnect() {
+            onBeforeDisconnect()
             if (isConnected) onDisconnect()
             isConnected = false
         }
@@ -417,6 +457,7 @@ class SshConnectionPoolTest {
         override fun abort() {
             aborts++
             isConnected = false
+            onAbort()
         }
     }
 }
