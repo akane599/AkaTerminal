@@ -340,4 +340,21 @@ public class TerminalEmulatorSecurityTest {
             Locale.setDefault(previous);
         }
     }
+
+    @Test
+    public void bug003_sameRowRightShift_preservesPerCellStyles() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu, "\u001b[31ma\u001b[32mb\u001b[34mc\u001b[0m\r\u001b[4hx");
+        assertEquals("xabc", emu.getScreen().getTranscriptText());
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 0)));
+        assertEquals(1, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 1)));
+        assertEquals(2, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 2)));
+        assertEquals(4, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 3)));
+
+        // Also test CSI @ (ICH) shifting right by 2 columns.
+        feed(emu, "\u001b[4l\r\u001b[2@");
+        assertEquals(1, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 3)));
+        assertEquals(2, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 4)));
+        assertEquals(4, TextStyle.decodeForeColor(emu.getScreen().getStyleAt(0, 5)));
+    }
 }
