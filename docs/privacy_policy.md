@@ -1,41 +1,46 @@
-# Privacy Policy for AkaTerminal
+# Privacy Policy for AkaSSH
 
-**Last updated:** November 5, 2026
+**Last updated:** December 29, 2026
 
-AkaTerminal runs Ubuntu on your device. This policy explains what the app does with your data.
+AkaSSH (`com.ivarna.akassh`) is a standalone SSH, Mosh, SFTP, and TCP port-forwarding client for Android. This policy explains what data the app handles, which permissions it uses, and where your data is stored.
 
-## 1. No data collection
+## 1. No Data Collection or Cloud Sync
 
-AkaTerminal works entirely on your device. There is no backend server, no account, and no analytics, tracking or crash-reporting service.
+AkaSSH operates entirely on your device. There is no developer-operated backend server, no account system, no cloud sync, no analytics, no advertising SDK, no tracking, and no third-party crash reporting.
 
-## 2. Network use
+## 2. Network Connections
 
-Nothing is downloaded until you agree in setup. Setup then contacts these servers:
+AkaSSH does not phone home or download external assets in the background. All network traffic goes exclusively to servers and endpoints that you configure and initiate:
 
-- **GitHub Releases** (`github.com` and GitHub's download servers): the Ubuntu rootfs; with the desktop, its theme assets, the JetBrains Mono Nerd Font and GPU driver archives for your phone's GPU; and, only to repair a broken install, the app's own host tools.
-- **`api.github.com`**: to find the current GPU driver release, only when the desktop is installed.
-- **`ports.ubuntu.com`**: Ubuntu's package archive, for the packages apt installs.
-- **`github.com`**: Oh My Zsh and its zsh plugins (cloned with git).
-- **`raw.githubusercontent.com`**: the agnosterzak zsh theme (one file).
-- **`gitlab.com`**: pokemon-colorscripts (the greeting in a new terminal).
+- **SSH sessions** (including multi-hop `ProxyJump` bastions you configure)
+- **Mosh UDP sessions** bootstrapped over SSH to your remote `mosh-server`
+- **SFTP file transfers** over your authenticated SSH sessions
+- **Port forwarding** (`-L` local, `-R` remote, and `-D` dynamic SOCKS5) configured by you
 
-Every download is a plain request for a public file: no account, no identifier from the app. The servers see your IP address, as with any download. Optional software you add later from the Ubuntu page, and programs you run inside Ubuntu (apt, git, curl, …), use the network as you tell them to.
+If you explicitly tap a web link (`http://` or `https://`) in terminal output, Android hands that URL to your chosen browser app.
 
-## 3. Permissions
+## 3. Permissions & Platform Capabilities
 
-- **All files access** (GitHub/F-Droid build, Android 11+) or storage read/write (Android 8–10): links your phone's folders into `~/storage` inside Ubuntu. Only when you allow it.
-- **Notifications**: the ongoing notification that keeps terminal sessions alive, with Hold wakelock and Exit.
-- **Wake lock**: only while you turn on Hold wakelock.
-- **Root** (optional): only for the chroot runtime on rooted phones.
+AkaSSH requests only the permissions declared in `AndroidManifest.xml`:
 
-## 4. Your data
+- **Network (`INTERNET`, `ACCESS_NETWORK_STATE`)**: Connects to your SSH, Mosh, and SFTP hosts, operates user-configured port forwards, and detects network changes (such as Wi-Fi to cellular handoff) to roam Mosh sessions and check tunnel liveness.
+- **Notifications (`POST_NOTIFICATIONS`)**: Displays the ongoing connection notification showing active sessions, tunnels, and transfers, with **Hold wakelock** and **Exit** controls.
+- **Foreground service (`FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`)**: Keeps user-started SSH, Mosh, SFTP, and port-forwarding connections alive while you switch to other apps.
+- **Wake lock (`WAKE_LOCK`)**: Opt-in partial wake lock (**Hold wakelock**), used only when you turn it on and released automatically when you release it or when all active sessions, tunnels, and transfers end.
+- **Biometric / device credential lock (optional)**: When enabled in Settings, AkaSSH uses Android's system `BiometricPrompt` to lock access to your vault and enables `FLAG_SECURE` to prevent screenshots and recents previews. AkaSSH never accesses or stores raw biometric data.
+- **Document picker (Storage Access Framework)**: AkaSSH does not request `MANAGE_EXTERNAL_STORAGE` or broad external storage permissions. When you choose files for SFTP uploads/downloads, import an OpenSSH config or SSH key, or select a custom monospace font, Android grants access only to the specific files you select.
 
-Everything the app creates (the Ubuntu filesystem, your home folder, settings) stays on your device. Uninstalling the app or clearing its data deletes it. Files you keep in shared storage through `~/storage` are not deleted.
+## 4. Local Storage, Encryption & Backup Exclusion
+
+- **Encrypted local vault**: Host profiles, SSH private keys, optional key passphrases, saved host passwords, startup commands, port-forwarding rules, and trusted `known_hosts` fingerprints are stored locally in app-private storage (`vault.enc`), encrypted with **AES-256-GCM** under a non-exportable, device-bound master key in `AndroidKeyStore`.
+- **Excluded from backups and device transfers**: Android backup is disabled (`android:allowBackup="false"`), and Android backup and device-to-device transfer rules (`backup_rules.xml`, `data_extraction_rules.xml`) strictly exclude the encrypted vault, connection settings, and lock settings so credentials never leave your device. Only non-sensitive terminal display preferences (`akassh_terminal_prefs.xml`) are listed in the allowlist.
+- **In-memory data**: Decrypted vault contents and terminal scrollback stay in process memory only while the vault is unlocked or sessions are open, and are cleared when the vault locks or the app exits.
+- **Deleting your data**: Uninstalling AkaSSH or clearing its app data in Android Settings permanently deletes the encrypted vault, saved keys, `known_hosts`, custom font, and preferences. Files you downloaded to shared storage through the Android document picker remain where you saved them.
 
 ## 5. Changes
 
-Changes to this policy are published in this file in the repository.
+Updates to this privacy policy are published in `docs/privacy_policy.md` in the project repository.
 
 ## 6. Contact
 
-Questions: open an issue at [github.com/akane599/AkaTerminal/issues](https://github.com/akane599/AkaTerminal/issues).
+For privacy questions or issues, please open an issue at [github.com/akane599/AkaSSH/issues](https://github.com/akane599/AkaSSH/issues).
