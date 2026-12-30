@@ -2,6 +2,15 @@ package com.ivarna.akassh.core.vault
 
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
+import org.bouncycastle.asn1.ASN1Encodable
+import org.bouncycastle.asn1.ASN1Integer
+import org.bouncycastle.asn1.ASN1ObjectIdentifier
+import org.bouncycastle.asn1.DERNull
+import org.bouncycastle.asn1.DEROctetString
+import org.bouncycastle.asn1.DERSequence
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.generators.SCrypt
+import org.bouncycastle.crypto.params.Argon2Parameters
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +19,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.Provider
 import java.security.Security
@@ -18,8 +29,12 @@ import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 /** Private keys are made on the spot, so none (not even a throwaway) is in the repository. */
 class SshKeyManagerTest {
@@ -288,6 +303,395 @@ class SshKeyManagerTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    private fun buildPpkV3(
+        keyDerivation: String = "Argon2id",
+        memoryKb: String = "8192",
+        passes: String = "2",
+        parallelism: String = "1",
+        encryption: String = "aes256-cbc",
+        extraPrefixHeader: String = "",
+        extraTrailingHeader: String = "",
+    ): String {
+        val generated = SshKeyManager.generateKey("ppk-seed", KeyAlgorithm.ED25519)
+        val pubBlob = blobOf(generated)
+        val pubB64 = Base64.getEncoder().encodeToString(pubBlob)
+        val dummyPrivB64 = Base64.getEncoder().encodeToString(ByteArray(48) { 0x42 })
+        return buildString {
+            if (extraPrefixHeader.isNotEmpty()) appendLine(extraPrefixHeader)
+            appendLine("PuTTY-User-Key-File-3: ssh-ed25519")
+            appendLine("Encryption: $encryption")
+            appendLine("Comment: test")
+            appendLine("Public-Lines: 1")
+            appendLine(pubB64)
+            if (encryption != "none") {
+                appendLine("Key-Derivation: $keyDerivation")
+                appendLine("Argon2-Memory: $memoryKb")
+                appendLine("Argon2-Passes: $passes")
+                appendLine("Argon2-Parallelism: $parallelism")
+                appendLine("Argon2-Salt: 00112233445566778899aabbccddeeff")
+            }
+            appendLine("Private-Lines: 1")
+            appendLine(dummyPrivB64)
+            if (extraTrailingHeader.isNotEmpty()) appendLine(extraTrailingHeader)
+            appendLine("Private-MAC: " + "00".repeat(32))
+        }
+    }
+
+    private fun buildValidEncryptedPpkV3(passphrase: String): String {
+        val kp = KeyPair.genKeyPair(JSch(), KeyPair.ED25519)
+        try {
+            val pubBlob = kp.publicKeyBlob
+            val openssh = ByteArrayOutputStream().also { kp.writeOpenSSHv1PrivateKey(it, null) }.toByteArray().decodeToString()
+            val body = openssh.lines().filterNot { it.startsWith("-----") }.joinToString("")
+            val raw = Base64.getDecoder().decode(body)
+            // Extract the 32-byte Ed25519 seed from the OpenSSH v1 private section:
+            // magic (15) + cipher + kdf + kdfopts + nkeys(4) + pubkey + privblob; inside privblob:
+            // check1(4) + check2(4) + keytype("ssh-ed25519") + pub(32) + priv(64 = seed32 || pub32).
+            var pos = 15
+            fun readStr(): ByteArray {
+                val len = ((raw[pos].toInt() and 0xff) shl 24) or
+                    ((raw[pos + 1].toInt() and 0xff) shl 16) or
+                    ((raw[pos + 2].toInt() and 0xff) shl 8) or
+                    (raw[pos + 3].toInt() and 0xff)
+                pos += 4
+                return raw.copyOfRange(pos, pos + len).also { pos += len }
+            }
+            readStr() // cipher
+            readStr() // kdf
+            readStr() // kdfopts
+            pos += 4 // nkeys
+            readStr() // pub
+            val privSection = readStr()
+            var p = 8 // check ints
+            fun readPrivStr(): ByteArray {
+                val len = ((privSection[p].toInt() and 0xff) shl 24) or
+                    ((privSection[p + 1].toInt() and 0xff) shl 16) or
+                    ((privSection[p + 2].toInt() and 0xff) shl 8) or
+                    (privSection[p + 3].toInt() and 0xff)
+                p += 4
+                return privSection.copyOfRange(p, p + len).also { p += len }
+            }
+            readPrivStr() // ssh-ed25519
+            readPrivStr() // pub32
+            val seed32 = readPrivStr().copyOfRange(0, 32)
+
+            val privPlain = ByteArrayOutputStream().apply {
+                DataOutputStream(this).apply {
+                    writeInt(seed32.size)
+                    write(seed32)
+                    // Pad to 16-byte AES block boundary (36 -> 48 bytes).
+                    write(ByteArray(12))
+                }
+            }.toByteArray()
+
+            val salt = ByteArray(16) { (it + 1).toByte() }
+            val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+                .withSalt(salt)
+                .withMemoryAsKB(8192)
+                .withIterations(2)
+                .withParallelism(1)
+                .build()
+            val derived = ByteArray(80)
+            Argon2BytesGenerator().apply { init(params) }.generateBytes(passphrase.encodeToByteArray(), derived)
+            val encKey = derived.copyOfRange(0, 32)
+            val iv = derived.copyOfRange(32, 48)
+            val macKey = derived.copyOfRange(48, 80)
+
+            val encryptedPriv = Cipher.getInstance("AES/CBC/NoPadding").run {
+                init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), IvParameterSpec(iv))
+                doFinal(privPlain)
+            }
+            val macData = ByteArrayOutputStream().apply {
+                DataOutputStream(this).apply {
+                    fun writeSshBytes(b: ByteArray) {
+                        writeInt(b.size)
+                        write(b)
+                    }
+                    writeSshBytes("ssh-ed25519".encodeToByteArray())
+                    writeSshBytes("aes256-cbc".encodeToByteArray())
+                    writeSshBytes("test".encodeToByteArray())
+                    writeSshBytes(pubBlob)
+                    writeSshBytes(privPlain)
+                }
+            }.toByteArray()
+            val macHex = Mac.getInstance("HmacSHA256").run {
+                init(SecretKeySpec(macKey, "HmacSHA256"))
+                doFinal(macData)
+            }.joinToString("") { "%02x".format(it) }
+
+            val pubLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(pubBlob).lines()
+            val privLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(encryptedPriv).lines()
+            val saltHex = salt.joinToString("") { "%02x".format(it) }
+            return buildString {
+                appendLine("PuTTY-User-Key-File-3: ssh-ed25519")
+                appendLine("Encryption: aes256-cbc")
+                appendLine("Comment: test")
+                appendLine("Public-Lines: ${pubLines.size}")
+                pubLines.forEach(::appendLine)
+                appendLine("Key-Derivation: Argon2id")
+                appendLine("Argon2-Memory: 8192")
+                appendLine("Argon2-Passes: 2")
+                appendLine("Argon2-Parallelism: 1")
+                appendLine("Argon2-Salt: $saltHex")
+                appendLine("Private-Lines: ${privLines.size}")
+                privLines.forEach(::appendLine)
+                appendLine("Private-MAC: $macHex")
+            }
+        } finally {
+            kp.dispose()
+        }
+    }
+
+    private fun buildEncryptedPkcs8Pem(
+        kdfOid: String,
+        kdfParams: DERSequence,
+        ciphertext: ByteArray = ByteArray(32) { 0x55 },
+        iv: ByteArray = ByteArray(16) { 0x11 },
+        outerAlgOid: String = "1.2.840.113549.1.5.13", // PBES2
+        prefix: String = "",
+    ): String {
+        val outerAlg = if (outerAlgOid == "1.2.840.113549.1.5.13") {
+            val kdfAlgId = DERSequence(arrayOf<ASN1Encodable>(ASN1ObjectIdentifier(kdfOid), kdfParams))
+            val encAlgId = DERSequence(
+                arrayOf<ASN1Encodable>(
+                    ASN1ObjectIdentifier("2.16.840.1.101.3.4.1.2"), // aes128-CBC
+                    DEROctetString(iv),
+                ),
+            )
+            val pbes2Params = DERSequence(arrayOf<ASN1Encodable>(kdfAlgId, encAlgId))
+            DERSequence(arrayOf<ASN1Encodable>(ASN1ObjectIdentifier(outerAlgOid), pbes2Params))
+        } else {
+            DERSequence(arrayOf<ASN1Encodable>(ASN1ObjectIdentifier(outerAlgOid), kdfParams))
+        }
+        val epki = DERSequence(arrayOf<ASN1Encodable>(outerAlg, DEROctetString(ciphertext)))
+        val body = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(epki.encoded)
+        return "${prefix}-----BEGIN ENCRYPTED PRIVATE KEY-----\n$body\n-----END ENCRYPTED PRIVATE KEY-----\n"
+    }
+
+    private fun buildValidEncryptedPkcs8Pbkdf2(passphrase: String, iterations: Int = 2048): String {
+        val key = KeyPairGenerator.getInstance("RSA", BouncyCastleProvider())
+            .apply { initialize(2048) }
+            .generateKeyPair().private.encoded
+        val salt = ByteArray(16) { (it + 3).toByte() }
+        val iv = ByteArray(16) { (it + 7).toByte() }
+        val derived = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(PBEKeySpec(passphrase.toCharArray(), salt, iterations, 128)).encoded
+        val ciphertext = Cipher.getInstance("AES/CBC/PKCS5Padding").run {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(derived, "AES"), IvParameterSpec(iv))
+            doFinal(key)
+        }
+        val prf = DERSequence(
+            arrayOf<ASN1Encodable>(
+                ASN1ObjectIdentifier("1.2.840.113549.2.9"), // hmacWithSHA256
+                DERNull.INSTANCE,
+            ),
+        )
+        val pbkdf2Params = DERSequence(
+            arrayOf<ASN1Encodable>(
+                DEROctetString(salt),
+                ASN1Integer(iterations.toLong()),
+                prf,
+            ),
+        )
+        return buildEncryptedPkcs8Pem("1.2.840.113549.1.5.12", pbkdf2Params, ciphertext, iv)
+    }
+
+    private fun buildValidEncryptedPkcs8Scrypt(passphrase: String, cost: Int = 16384, blockSize: Int = 8, parallel: Int = 1): String {
+        val key = KeyPairGenerator.getInstance("RSA", BouncyCastleProvider())
+            .apply { initialize(2048) }
+            .generateKeyPair().private.encoded
+        val salt = ByteArray(16) { (it + 5).toByte() }
+        val iv = ByteArray(16) { (it + 9).toByte() }
+        val derived = SCrypt.generate(passphrase.encodeToByteArray(), salt, cost, blockSize, parallel, 16)
+        val ciphertext = Cipher.getInstance("AES/CBC/PKCS5Padding").run {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(derived, "AES"), IvParameterSpec(iv))
+            doFinal(key)
+        }
+        val scryptParams = DERSequence(
+            arrayOf<ASN1Encodable>(
+                DEROctetString(salt),
+                ASN1Integer(cost.toLong()),
+                ASN1Integer(blockSize.toLong()),
+                ASN1Integer(parallel.toLong()),
+            ),
+        )
+        return buildEncryptedPkcs8Pem("1.3.6.1.4.1.11591.4.11", scryptParams, ciphertext, iv)
+    }
+
+    private fun buildOpenSshV1WithBcryptRounds(
+        rounds: Int,
+        kdfName: String = "bcrypt",
+        prefix: String = "",
+    ): String {
+        val pubBlob = blobOf(SshKeyManager.generateKey("openssh-seed", KeyAlgorithm.ED25519))
+        val kdfOpts = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                val salt = ByteArray(16) { 0x0a }
+                writeInt(salt.size)
+                write(salt)
+                writeInt(rounds)
+            }
+        }.toByteArray()
+        val payload = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                fun writeSshBytes(b: ByteArray) {
+                    writeInt(b.size)
+                    write(b)
+                }
+                write("openssh-key-v1\u0000".encodeToByteArray())
+                writeSshBytes("aes256-ctr".encodeToByteArray())
+                writeSshBytes(kdfName.encodeToByteArray())
+                writeSshBytes(kdfOpts)
+                writeInt(1)
+                writeSshBytes(pubBlob)
+                writeSshBytes(ByteArray(128) { 0x77 })
+            }
+        }.toByteArray()
+        val body = Base64.getMimeEncoder(70, "\n".encodeToByteArray()).encodeToString(payload)
+        return "${prefix}-----BEGIN OPENSSH PRIVATE KEY-----\n$body\n-----END OPENSSH PRIVATE KEY-----\n"
+    }
+
+    @Test
+    fun import_rejectsExcessivePuttyArgon2Params_sec003() {
+        val excessive = listOf(
+            "excessive memory (2 GiB)" to buildPpkV3(memoryKb = "2097152", passes = "1", parallelism = "1"),
+            "memory just above 64 MiB" to buildPpkV3(memoryKb = "65537", passes = "1", parallelism = "1"),
+            "excessive passes" to buildPpkV3(memoryKb = "8192", passes = "65", parallelism = "1"),
+            "excessive parallelism" to buildPpkV3(memoryKb = "8192", passes = "1", parallelism = "17"),
+            "zero memory" to buildPpkV3(memoryKb = "0", passes = "1", parallelism = "1"),
+            "negative passes" to buildPpkV3(memoryKb = "8192", passes = "-1", parallelism = "1"),
+            "smuggled trailing Argon2-Memory" to buildPpkV3(
+                memoryKb = "8192",
+                passes = "1",
+                parallelism = "1",
+                extraTrailingHeader = "Argon2-Memory: 2097152",
+            ),
+            "prefixed header before PPKv3" to buildPpkV3(
+                memoryKb = "2097152",
+                passes = "1",
+                parallelism = "1",
+                extraPrefixHeader = "Note: crafted",
+            ),
+            "unsupported KDF name" to buildPpkV3(keyDerivation = "Argon99", memoryKb = "8192", passes = "1", parallelism = "1"),
+        )
+        for ((label, ppk) in excessive) {
+            assertTrue(
+                "Expected InvalidKey (null passphrase) for $label, got ${import(ppk, null)}",
+                import(ppk, null) is KeyImportResult.InvalidKey,
+            )
+            assertTrue(
+                "Expected InvalidKey (with passphrase) for $label, got ${import(ppk, "pw")}",
+                import(ppk, "pw") is KeyImportResult.InvalidKey,
+            )
+        }
+    }
+
+    @Test
+    fun import_rejectsExcessivePkcs8ScryptPbkdf2AndOpensshBcrypt_sec018() {
+        val salt = DEROctetString(ByteArray(16) { 0x01 })
+        val scryptOid = "1.3.6.1.4.1.11591.4.11"
+        val pbkdf2Oid = "1.2.840.113549.1.5.12"
+
+        val excessive = listOf(
+            "PKCS#8 SCrypt 8 GiB OOM bomb" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1_048_576), ASN1Integer(64), ASN1Integer(1))),
+            ),
+            "PKCS#8 SCrypt 256 MiB via parallelism" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(65_536), ASN1Integer(8), ASN1Integer(4))),
+            ),
+            "PKCS#8 SCrypt blockSize > 32" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1024), ASN1Integer(33), ASN1Integer(1))),
+            ),
+            "PKCS#8 SCrypt parallel > 16" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1024), ASN1Integer(8), ASN1Integer(17))),
+            ),
+            "PKCS#8 SCrypt non-power-of-two cost" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(12), ASN1Integer(8), ASN1Integer(1))),
+            ),
+            "PKCS#8 SCrypt with leading text before BEGIN" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1_048_576), ASN1Integer(64), ASN1Integer(1))),
+                prefix = "Leading comment before PEM\n",
+            ),
+            "PKCS#8 PBKDF2 2B iterations" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(2_000_000_000L))),
+            ),
+            "PKCS#8 PBKDF2 iterations just above 2M cap" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(2_000_001L))),
+            ),
+            "PKCS#8 PBKDF2 zero iterations" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(0L))),
+            ),
+            "PKCS#8 PBKDF2 BigInteger overflow iterations" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(BigInteger.ONE.shiftLeft(80)))),
+            ),
+            "PKCS#8 unknown PBES2 KDF OID" to buildEncryptedPkcs8Pem(
+                "1.2.840.113549.1.5.99",
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1000L))),
+            ),
+            "PKCS#8 non-PBES2 outer OID" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1000L))),
+                outerAlgOid = "1.2.840.113549.1.5.3",
+            ),
+            "OpenSSH v1 bcrypt 1,048,576 rounds" to buildOpenSshV1WithBcryptRounds(1_048_576),
+            "OpenSSH v1 bcrypt 1,025 rounds" to buildOpenSshV1WithBcryptRounds(1_025),
+            "OpenSSH v1 bcrypt 0 rounds" to buildOpenSshV1WithBcryptRounds(0),
+            "OpenSSH v1 bcrypt negative/unsigned rounds" to buildOpenSshV1WithBcryptRounds(Int.MIN_VALUE),
+            "OpenSSH v1 bcrypt with leading text" to buildOpenSshV1WithBcryptRounds(
+                1_048_576,
+                prefix = "Comment line before PEM\n",
+            ),
+            "OpenSSH v1 unknown KDF name" to buildOpenSshV1WithBcryptRounds(16, kdfName = "argon2"),
+        )
+        for ((label, pem) in excessive) {
+            assertTrue(
+                "Expected InvalidKey (null passphrase) for $label, got ${import(pem, null)}",
+                import(pem, null) is KeyImportResult.InvalidKey,
+            )
+            assertTrue(
+                "Expected InvalidKey (with passphrase) for $label, got ${import(pem, "pw")}",
+                import(pem, "pw") is KeyImportResult.InvalidKey,
+            )
+        }
+    }
+
+    @Test
+    fun import_acceptsLegitimateEncryptedPkcs8AndPuttyV3Keys() {
+        val ppk = buildValidEncryptedPpkV3("ppk-secret")
+        assertEquals(KeyImportResult.PassphraseRequired, import(ppk, null))
+        for (i in 0 until 8) {
+            assertEquals(KeyImportResult.WrongPassphrase, import(ppk, "wrong-$i"))
+        }
+        val ppkRecord = imported(ppk, "ppk-secret")
+        assertEquals(KeyAlgorithm.ED25519, ppkRecord.algorithm)
+        assertUsable(ppkRecord)
+
+        val pbkdf2Pem = buildValidEncryptedPkcs8Pbkdf2("pkcs8-secret", iterations = 2048)
+        assertEquals(KeyImportResult.PassphraseRequired, import(pbkdf2Pem, null))
+        assertEquals(KeyImportResult.WrongPassphrase, import(pbkdf2Pem, "wrong"))
+        val pbkdf2Record = imported(pbkdf2Pem, "pkcs8-secret")
+        assertEquals(KeyAlgorithm.RSA, pbkdf2Record.algorithm)
+        assertUsable(pbkdf2Record)
+
+        val scryptPem = buildValidEncryptedPkcs8Scrypt("scrypt-secret", cost = 16384, blockSize = 8, parallel = 1)
+        assertEquals(KeyImportResult.PassphraseRequired, import(scryptPem, null))
+        assertEquals(KeyImportResult.WrongPassphrase, import(scryptPem, "wrong"))
+        val scryptRecord = imported(scryptPem, "scrypt-secret")
+        assertEquals(KeyAlgorithm.RSA, scryptRecord.algorithm)
+        assertUsable(scryptRecord)
     }
 
     @Suppress("DEPRECATION")
