@@ -26,8 +26,10 @@ import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class MoshSspTransportTest {
 
@@ -295,6 +297,126 @@ class MoshSspTransportTest {
         assertEquals(listOf<Pair<Int, String?>>(0 to "The remote session ended"), closed)
         await { runCatching { transport.type("x") }.exceptionOrNull() is IOException }
         assertTrue(server.received.none { "late" in typed(it) })
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun unacknowledgedInput_isBounded() {
+        val transport = started()
+        val text = CharArray(3 * MAX_PENDING_KEY_BYTES / 2) { '0' + it % 10 }.concatToString()
+        val writer = BlockedWriter(transport, text)
+        assertTrue(
+            "accepted ${writer.accepted.get()} bytes",
+            writer.accepted.get() in MAX_PENDING_KEY_BYTES - WRITE_BYTES..MAX_PENDING_KEY_BYTES + WRITE_BYTES,
+        )
+
+        // Acknowledged input makes room again, and all of it arrives.
+        val stream = StringBuilder()
+        val lengthAt = HashMap<Long, Int>().apply { put(0L, 0) }
+        var seen = 0
+        var remote = 0L
+        while (stream.length < text.length) {
+            advance(SEND_INTERVAL_MS)
+            await { server.received.size > seen }
+            val received = server.received[seen++]
+            stream.setLength(lengthAt.getValue(received.instruction.oldNum))
+            stream.append(typed(received))
+            lengthAt[received.instruction.newNum] = stream.length
+            server.send(remote, ++remote, ack = received.instruction.newNum)
+        }
+        writer.awaitReleased()
+        assertEquals(null, writer.failure)
+        assertTrue(text.contentEquals(stream))
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun closeDuringABlockedWrite_releasesTheWriter() {
+        val transport = started()
+        val writer = BlockedWriter(transport)
+        transport.close()
+        writer.awaitReleased()
+        assertTrue("${writer.failure}", writer.failure is IOException)
+        listener.awaitClosed()
+        assertEquals(listOf<Pair<Int, String?>>(0 to "Closed"), listener.closed)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun remoteExitDuringABlockedWrite_releasesTheWriter() {
+        val writer = BlockedWriter(started())
+        server.send(0, -1, screen("bye"), ack = 0)
+        writer.awaitReleased()
+        listener.awaitClosed()
+        assertEquals(listOf<Pair<Int, String?>>(0 to "The remote session ended"), listener.closed)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun protocolMismatchDuringABlockedWrite_releasesTheWriter() {
+        val writer = BlockedWriter(started())
+        server.send(0, 1, ack = 0, version = 3)
+        writer.awaitReleased()
+        listener.awaitClosed()
+        assertEquals(-1, listener.closed.single().first)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun failedConnectionDuringABlockedWrite_releasesTheWriter() {
+        val writer = BlockedWriter(started(timings = MoshTimings(connectTimeoutMs = 15_000)))
+        advance(15_000L)
+        writer.awaitReleased()
+        listener.awaitClosed()
+        assertEquals(-1, listener.closed.single().first)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun blockedWriteBeforeTheStart_isReleasedByScrubAndClose() {
+        fun unstarted() = server.transport().also { transport = it }
+
+        val scrubbed = unstarted()
+        val writer = BlockedWriter(scrubbed)
+        scrubbed.scrubCredentials()
+        writer.awaitReleased()
+        assertEquals(null, writer.failure)
+        scrubbed.close()
+
+        val closed = unstarted()
+        val other = BlockedWriter(closed)
+        closed.close()
+        other.awaitReleased()
+        assertTrue("${other.failure}", other.failure is IOException)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun interruptDuringABlockedWrite_failsItWithAnIOException() {
+        val writer = BlockedWriter(started())
+        writer.thread.interrupt()
+        writer.awaitReleased()
+        assertTrue("${writer.failure}", writer.failure is IOException)
+    }
+
+    /** Types [text] on a thread of its own, which is waiting for room when the constructor returns. */
+    private class BlockedWriter(transport: MoshSspTransport, text: String = "x".repeat(MAX_PENDING_KEY_BYTES + 1)) {
+        val accepted = AtomicInteger()
+        @Volatile var failure: Throwable? = null
+
+        val thread = thread(isDaemon = true) {
+            val bytes = text.encodeToByteArray()
+            failure = runCatching {
+                for (from in bytes.indices step WRITE_BYTES) {
+                    val length = minOf(WRITE_BYTES, bytes.size - from)
+                    transport.write(bytes, from, length)
+                    accepted.addAndGet(length)
+                }
+            }.exceptionOrNull()
+        }
+
+        init {
+            await { thread.state == Thread.State.WAITING || thread.state == Thread.State.TERMINATED }
+            assertEquals("write() took all of it", Thread.State.WAITING, thread.state)
+        }
+
+        fun awaitReleased() {
+            thread.join(5_000)
+            assertFalse("The writer still waits", thread.isAlive)
+        }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -1015,5 +1137,7 @@ class MoshSspTransportTest {
         const val ACK_DELAY_MS = 100L
         const val SEND_INTERVAL_MS = 250L
         const val RETRY_ADVANCE_MS = 1_200L
+        const val MAX_PENDING_KEY_BYTES = 1024 * 1024
+        const val WRITE_BYTES = 4096
     }
 }

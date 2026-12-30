@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -209,7 +210,7 @@ class MoshSspTransport private constructor(
     val statusFlow: StateFlow<MoshStatus> = status.asStateFlow()
 
     /** Guards everything down to the next blank-line comment. Never held during I/O or callbacks. */
-    private val lock = Any()
+    private val lock = Object()
     private var serverResolver: (suspend () -> MoshBootstrapResult)? = resolveServer
     private var resolved: CompletableDeferred<MoshBootstrapResult>? = null
     private var isStarted = false
@@ -221,6 +222,9 @@ class MoshSspTransport private constructor(
 
     /** What the server hasn't acknowledged: the actions from `sentStates.first().end` on. */
     private val actions = ArrayDeque<UserAction>()
+
+    /** The size of all keystrokes in [actions]. */
+    private var pendingKeyBytes = 0
 
     /** The state the server acknowledged, then the ones sent since. Never empty. */
     private val sentStates = ArrayDeque(listOf(SentState(0, 0)))
@@ -238,6 +242,11 @@ class MoshSspTransport private constructor(
     private var repaintEnd = 0L
     private var isGoodbyeAcknowledged = false
     private var end: End? = null
+        set(value) {
+            field = value
+            // A writer in [awaitRoomForKeys] waits for this too.
+            lock.notifyAll()
+        }
 
     /** The listener has been told the [end], so that an exception from [write] can't get ahead of it. */
     private var isEndDelivered = false
@@ -295,6 +304,7 @@ class MoshSspTransport private constructor(
 
     override fun write(data: ByteArray, offset: Int, length: Int) {
         synchronized(lock) {
+            awaitRoomForKeys()
             if (isClosing || isEndDelivered) throw IOException("The connection is closed")
             // Dropped: an exception would end the terminal session before the real reason gets there.
             if (end != null) return
@@ -334,6 +344,7 @@ class MoshSspTransport private constructor(
         val pending = synchronized(lock) {
             if (isClosing) return
             isClosing = true
+            lock.notifyAll()
             bootstrap?.cancel()
             bootstrap = null
             serverResolver = null
@@ -456,6 +467,19 @@ class MoshSspTransport private constructor(
         if (hasHeard && end == null) publishStatus(now, MoshConnectionState.SYNCING)
     }
 
+    /**
+     * Blocks while too much input is unacknowledged. That holds up the session's writer thread, and with
+     * it the limit of the session's own input queue takes effect.
+     */
+    private fun awaitRoomForKeys() {
+        try {
+            while (pendingKeyBytes >= MAX_PENDING_KEY_BYTES && !isClosing && end == null) lock.wait()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("Interrupted while the connection is stalled")
+        }
+    }
+
     private fun enqueueKeys(keys: ByteArray, offset: Int = 0, length: Int = keys.size) {
         if (offset < 0 || length < 0 || offset > keys.size - length) {
             throw IndexOutOfBoundsException("offset=$offset, length=$length, size=${keys.size}")
@@ -476,6 +500,7 @@ class MoshSspTransport private constructor(
             } else {
                 actions.addLast(UserAction.Keystroke(keys.copyOfRange(from, to)))
             }
+            pendingKeyBytes += chunkLen
             from = to
         }
     }
@@ -608,9 +633,13 @@ class MoshSspTransport private constructor(
         var drop = (sentStates[index].end - ackedEnd()).toInt()
         while (drop > 0 && actions.isNotEmpty()) {
             val removed = actions.removeFirst()
-            if (removed is UserAction.Keystroke) removed.keys.fill(0)
+            if (removed is UserAction.Keystroke) {
+                removed.keys.fill(0)
+                pendingKeyBytes -= removed.keys.size
+            }
             drop--
         }
+        lock.notifyAll()
         repeat(index) { sentStates.removeFirst() }
         backgroundRetries = 0
         // The server may have merged the narrowing with other resizes: then no diff shows it.
@@ -622,6 +651,8 @@ class MoshSspTransport private constructor(
             if (action is UserAction.Keystroke) action.keys.fill(0)
         }
         actions.clear()
+        pendingKeyBytes = 0
+        lock.notifyAll()
         val base = sentStates.first()
         sentStates.clear()
         sentStates.addLast(base)
@@ -1102,6 +1133,9 @@ class MoshSspTransport private constructor(
         const val RTT_PUBLISH_DELTA_MS = 5
         const val MAX_KEYSTROKE_BYTES = 1024
         const val MAX_DIFF_BYTES = 16 * 1024
+
+        /** Far more than anyone types during an outage. */
+        const val MAX_PENDING_KEY_BYTES = 1024 * 1024
         const val RESIZE_BYTES = 8
 
         val EMPTY = ByteArray(0)
