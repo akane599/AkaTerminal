@@ -58,6 +58,7 @@ import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.CodeStyle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -101,7 +102,11 @@ private fun ConfigSource(
         error = null
         scope.launch {
             val text = withContext(Dispatchers.IO) { read() }
-            val import = text?.let { withContext(Dispatchers.Default) { SshConfigParser.parse(it) } }
+            val import = text?.let {
+                withContext(Dispatchers.Default) {
+                    SshConfigParser.parse(it, checkCancelled = { ensureActive() })
+                }
+            }
             isBusy = false
             when {
                 import == null -> error = "This file can't be read as an SSH config."
