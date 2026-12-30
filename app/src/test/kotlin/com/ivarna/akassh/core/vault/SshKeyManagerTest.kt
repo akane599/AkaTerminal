@@ -694,6 +694,102 @@ class SshKeyManagerTest {
         assertUsable(scryptRecord)
     }
 
+    @Test
+    fun generateAndImport_zeroTransientKeyPassphraseAndKdfByteArrays() {
+        val bufField = ByteArrayOutputStream::class.java.getDeclaredField("buf").apply { isAccessible = true }
+        val generatedEncoded = mutableListOf<ByteArray>()
+        var capturedPemStream: ByteArrayOutputStream? = null
+
+        val generated = SshKeyManager.generateKeyInternal(
+            name = "sec019-gen",
+            algorithm = KeyAlgorithm.ED25519,
+            passphrase = "gen-secret-passphrase",
+            onBufferCreated = { capturedPemStream = it },
+            encodeBytes = { s -> s.encodeToByteArray().also { generatedEncoded += it } },
+        )
+        assertEquals(1, generatedEncoded.size)
+        assertTrue(
+            "generateKey must zero transient passphrase ByteArray",
+            generatedEncoded[0].all { it == 0.toByte() },
+        )
+        val pemBuf = bufField.get(capturedPemStream!!) as ByteArray
+        assertTrue(
+            "generateKey must zero ByteArrayOutputStream internal buffer holding private key PEM",
+            pemBuf.all { it == 0.toByte() },
+        )
+
+        // Import encrypted OpenSSH key: both text encoding (KDF check + JSch load), decoded KDF bytes, and passphrase bytes.
+        val importEncoded = mutableListOf<ByteArray>()
+        val importDecoded = mutableListOf<ByteArray>()
+        val okResult = SshKeyManager.importPrivateKeyInternal(
+            name = "sec019-imp",
+            privateKeyText = generated.privateKeyPem,
+            passphrase = "gen-secret-passphrase",
+            encodeBytes = { s -> s.encodeToByteArray().also { importEncoded += it } },
+            decodeBase64 = { b -> Base64.getDecoder().decode(b).also { importDecoded += it } },
+        )
+        assertTrue("Expected KeyImportResult.Ok, got $okResult", okResult is KeyImportResult.Ok)
+        assertTrue("Expected encoded transient arrays for key + passphrase", importEncoded.size >= 3)
+        assertTrue(
+            "importPrivateKey must zero all transient encoded key/passphrase ByteArrays",
+            importEncoded.all { arr -> arr.all { it == 0.toByte() } },
+        )
+        assertEquals(1, importDecoded.size)
+        assertTrue(
+            "importPrivateKey KDF validation must zero decoded private key ByteArray",
+            importDecoded[0].all { it == 0.toByte() },
+        )
+
+        // Import unencrypted OpenSSH key: decoded payload contains raw unencrypted private key material.
+        val plain = SshKeyManager.generateKey("sec019-plain", KeyAlgorithm.ED25519)
+        val plainDecoded = mutableListOf<ByteArray>()
+        val plainEncoded = mutableListOf<ByteArray>()
+        val plainResult = SshKeyManager.importPrivateKeyInternal(
+            name = "sec019-plain-imp",
+            privateKeyText = plain.privateKeyPem,
+            encodeBytes = { s -> s.encodeToByteArray().also { plainEncoded += it } },
+            decodeBase64 = { b -> Base64.getDecoder().decode(b).also { plainDecoded += it } },
+        )
+        assertTrue(plainResult is KeyImportResult.Ok)
+        assertTrue(
+            "importPrivateKey must zero transient encoded unencrypted key bytes",
+            plainEncoded.all { arr -> arr.all { it == 0.toByte() } },
+        )
+        assertEquals(1, plainDecoded.size)
+        assertTrue(
+            "importPrivateKey KDF validation must zero decoded unencrypted OpenSSH private key bytes",
+            plainDecoded[0].all { it == 0.toByte() },
+        )
+
+        // Wrong passphrase must also zero the passphrase buffer.
+        val wrongEncoded = mutableListOf<ByteArray>()
+        assertEquals(
+            KeyImportResult.WrongPassphrase,
+            SshKeyManager.importPrivateKeyInternal(
+                name = "sec019-wrong",
+                privateKeyText = generated.privateKeyPem,
+                passphrase = "wrong-secret-passphrase",
+                encodeBytes = { s -> s.encodeToByteArray().also { wrongEncoded += it } },
+            ),
+        )
+        assertTrue(
+            "importPrivateKey must zero passphrase ByteArray even on WrongPassphrase",
+            wrongEncoded.all { arr -> arr.all { it == 0.toByte() } },
+        )
+
+        // ZeroingByteArrayOutputStream must also zero superseded buffers on growth and final buffer on close.
+        val stream = ZeroingByteArrayOutputStream(initialSize = 8)
+        val initialBuf = bufField.get(stream) as ByteArray
+        stream.write("01234567".encodeToByteArray())
+        stream.write("89abcdef01234567".encodeToByteArray())
+        val grownBuf = bufField.get(stream) as ByteArray
+        assertFalse("expected backing buffer to grow", initialBuf === grownBuf)
+        assertTrue("superseded buffer must be zeroed on growth", initialBuf.all { it == 0.toByte() })
+        assertEquals("0123456789abcdef01234567", stream.decodeToUtf8String())
+        stream.close()
+        assertTrue("final backing buffer must be zeroed on close", grownBuf.all { it == 0.toByte() })
+    }
+
     @Suppress("DEPRECATION")
     private class CutDownBcProvider : Provider(BouncyCastleProvider.PROVIDER_NAME, 1.0, "Android BC stub")
 }

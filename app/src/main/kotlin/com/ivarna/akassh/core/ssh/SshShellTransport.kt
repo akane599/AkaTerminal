@@ -177,10 +177,14 @@ class SshShellTransport internal constructor(
             val connected = connect()
             notifyState(SshTransportState.Connected)
             val buffer = ByteArray(READ_BUFFER_BYTES)
-            while (true) {
-                val count = connected.input.read(buffer)
-                if (count < 0) break
-                if (count > 0) listener.onOutput(buffer, 0, count)
+            try {
+                while (true) {
+                    val count = connected.input.read(buffer)
+                    if (count < 0) break
+                    if (count > 0) listener.onOutput(buffer, 0, count)
+                }
+            } finally {
+                buffer.fill(0)
             }
             isRemoteEnding.set(true)
             connected.awaitExit()
@@ -219,8 +223,13 @@ class SshShellTransport internal constructor(
             val size = wantedSize
             opened.connect(size, options.connectTimeoutMs)
             if (target.startupCommand.isNotBlank()) {
-                opened.output.write("${target.startupCommand}\n".encodeToByteArray())
-                opened.output.flush()
+                val startupBytes = "${target.startupCommand}\n".encodeToByteArray()
+                try {
+                    opened.output.write(startupBytes)
+                    opened.output.flush()
+                } finally {
+                    startupBytes.fill(0)
+                }
             }
             synchronized(resizeLock) { appliedSize = size }
             shell = opened

@@ -106,6 +106,7 @@ class MoshSspTransport private constructor(
     private val timings: MoshTimings,
     private val clockMs: () -> Long,
     private var scrubPending: (() -> Unit)?,
+    encodeStartupCommand: (String) -> ByteArray = String::encodeToByteArray,
 ) : TerminalTransport {
 
     internal constructor(
@@ -114,6 +115,7 @@ class MoshSspTransport private constructor(
         initialPowerState: MoshPowerState,
         timings: MoshTimings,
         clockMs: () -> Long = DEFAULT_CLOCK,
+        encodeStartupCommand: (String) -> ByteArray = String::encodeToByteArray,
     ) : this(
         resolveServer = resolveServer,
         startupCommand = startupCommand,
@@ -121,6 +123,7 @@ class MoshSspTransport private constructor(
         timings = timings,
         clockMs = clockMs,
         scrubPending = null,
+        encodeStartupCommand = encodeStartupCommand,
     )
 
     private constructor(
@@ -253,7 +256,14 @@ class MoshSspTransport private constructor(
     private var isEndReported = false
 
     init {
-        if (startupCommand.isNotBlank()) enqueueKeys("$startupCommand\n".encodeToByteArray())
+        if (startupCommand.isNotBlank()) {
+            val startupBytes = encodeStartupCommand("$startupCommand\n")
+            try {
+                enqueueKeys(startupBytes, 0, startupBytes.size)
+            } finally {
+                startupBytes.fill(0)
+            }
+        }
     }
 
     override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {
@@ -270,7 +280,7 @@ class MoshSspTransport private constructor(
     override fun write(data: ByteArray, offset: Int, length: Int) {
         synchronized(lock) {
             if (isClosing || end != null) throw IOException("The connection is closed")
-            enqueueKeys(data.copyOfRange(offset, offset + length))
+            enqueueKeys(data, offset, length)
         }
         wake.trySend(Unit)
     }
@@ -381,17 +391,25 @@ class MoshSspTransport private constructor(
         if (hasHeard && end == null) publishStatus(now, MoshConnectionState.SYNCING)
     }
 
-    private fun enqueueKeys(keys: ByteArray) {
-        var from = 0
-        while (from < keys.size) {
-            val to = minOf(from + MAX_KEYSTROKE_BYTES, keys.size)
-            val chunk = keys.copyOfRange(from, to)
+    private fun enqueueKeys(keys: ByteArray, offset: Int = 0, length: Int = keys.size) {
+        if (offset < 0 || length < 0 || offset > keys.size - length) {
+            throw IndexOutOfBoundsException("offset=$offset, length=$length, size=${keys.size}")
+        }
+        var from = offset
+        val limit = offset + length
+        while (from < limit) {
+            val to = minOf(from + MAX_KEYSTROKE_BYTES, limit)
+            val chunkLen = to - from
             val previous = actions.lastOrNull()
             val isUnsent = ackedEnd() + actions.size > sentStates.last().end
-            if (isUnsent && previous is UserAction.Keystroke && previous.keys.size + chunk.size <= MAX_KEYSTROKE_BYTES) {
-                actions[actions.lastIndex] = UserAction.Keystroke(previous.keys + chunk)
+            if (isUnsent && previous is UserAction.Keystroke && previous.keys.size + chunkLen <= MAX_KEYSTROKE_BYTES) {
+                val merged = ByteArray(previous.keys.size + chunkLen)
+                previous.keys.copyInto(merged, 0)
+                keys.copyInto(merged, previous.keys.size, from, to)
+                previous.keys.fill(0)
+                actions[actions.lastIndex] = UserAction.Keystroke(merged)
             } else {
-                actions.addLast(UserAction.Keystroke(chunk))
+                actions.addLast(UserAction.Keystroke(keys.copyOfRange(from, to)))
             }
             from = to
         }
@@ -724,7 +742,13 @@ class MoshSspTransport private constructor(
         try {
             val target = currentSocket(server, listener)
             for (fragment in activeFragmenter.fragment(instruction)) {
-                val datagram = server.crypto.encrypt(packet(fragment.encode()))
+                val encoded = fragment.encode()
+                val datagram = try {
+                    server.crypto.encrypt(packet(encoded))
+                } finally {
+                    encoded.fill(0)
+                    fragment.contents.fill(0)
+                }
                 target.send(DatagramPacket(datagram, datagram.size, server.address))
             }
         } catch (e: IOException) {
@@ -802,7 +826,12 @@ class MoshSspTransport private constructor(
             if (isTornDown) return
             onHeard(packet, now())
         }
-        assembly.add(packet.payload)?.let { onInstruction(it, listener) }
+        val instruction = try {
+            assembly.add(packet.payload)
+        } finally {
+            packet.payload.fill(0)
+        }
+        instruction?.let { onInstruction(it, listener) }
         wake.trySend(Unit)
     }
 

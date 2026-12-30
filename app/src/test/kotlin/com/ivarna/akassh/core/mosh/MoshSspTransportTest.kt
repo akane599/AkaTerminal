@@ -456,6 +456,46 @@ class MoshSspTransportTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun startupCommandAndCoalescedKeystrokes_zeroTransientByteArrays() {
+        val capturedStartup = mutableListOf<ByteArray>()
+        val mosh = MoshSspTransport(
+            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+            startupCommand = "export MOSH_SEC019=secret",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+            clockMs = clock::get,
+            encodeStartupCommand = { s -> s.encodeToByteArray().also { capturedStartup += it } },
+        )
+        transport = mosh
+        assertEquals(1, capturedStartup.size)
+        assertTrue(
+            "MoshSspTransport init must zero transient startupCommand ByteArray after enqueuing",
+            capturedStartup[0].all { it == 0.toByte() },
+        )
+
+        // Coalescing two unsent keystrokes must zero the superseded UserAction.Keystroke.keys buffer.
+        val actionsField = MoshSspTransport::class.java.getDeclaredField("actions").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val actions = actionsField.get(mosh) as ArrayDeque<UserAction>
+        val firstActionKeys = (actions.last() as UserAction.Keystroke).keys
+        assertFalse("queued startup action must hold plaintext before coalescing", firstActionKeys.all { it == 0.toByte() })
+
+        val callerBuf = "typed-secret".encodeToByteArray()
+        val callerCopy = callerBuf.copyOf()
+        mosh.write(callerBuf, 0, callerBuf.size)
+        assertTrue("write() must not mutate caller's input buffer", callerBuf.contentEquals(callerCopy))
+        assertTrue(
+            "coalescing unsent keystrokes must zero superseded previous.keys ByteArray",
+            firstActionKeys.all { it == 0.toByte() },
+        )
+
+        val mergedKeys = (actions.last() as UserAction.Keystroke).keys
+        assertEquals("export MOSH_SEC019=secret\ntyped-secret", mergedKeys.decodeToString())
+        mosh.close()
+        assertTrue("close() must zero remaining queued keystroke bytes", mergedKeys.all { it == 0.toByte() })
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun lateAckAfterClearPendingActions_doesNotThrowNoSuchElementException() {
         val enteredHold = CountDownLatch(1)
         val releaseHold = CountDownLatch(1)

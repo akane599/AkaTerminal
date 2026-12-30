@@ -60,7 +60,16 @@ object SshKeyManager {
      *
      * @throws JSchException if the key can't be generated
      */
-    fun generateKey(name: String, algorithm: KeyAlgorithm, passphrase: String? = null): SshKeyRecord {
+    fun generateKey(name: String, algorithm: KeyAlgorithm, passphrase: String? = null): SshKeyRecord =
+        generateKeyInternal(name, algorithm, passphrase)
+
+    internal fun generateKeyInternal(
+        name: String,
+        algorithm: KeyAlgorithm,
+        passphrase: String? = null,
+        onBufferCreated: (ByteArrayOutputStream) -> Unit = {},
+        encodeBytes: (String) -> ByteArray = String::encodeToByteArray,
+    ): SshKeyRecord {
         SshCryptoSupport.ensureBouncyCastleProvider()
         val secret = passphrase?.takeIf { it.isNotEmpty() }
         val keyPair = when (algorithm) {
@@ -68,12 +77,15 @@ object SshKeyManager {
             KeyAlgorithm.RSA -> KeyPair.genKeyPair(JSch(), KeyPair.RSA, RSA_BITS)
             KeyAlgorithm.ECDSA -> KeyPair.genKeyPair(JSch(), KeyPair.ECDSA, ECDSA_BITS)
         }
+        val passphraseBytes = secret?.let(encodeBytes)
+        val pem = ZeroingByteArrayOutputStream().also(onBufferCreated)
         return try {
             keyPair.publicKeyComment = commentFor(name)
-            val pem = ByteArrayOutputStream()
-            keyPair.writeOpenSSHv1PrivateKey(pem, secret?.encodeToByteArray())
-            record(name, algorithm, keyPair, pem.toByteArray().decodeToString(), secret)
+            keyPair.writeOpenSSHv1PrivateKey(pem, passphraseBytes)
+            record(name, algorithm, keyPair, pem.decodeToUtf8String(), secret)
         } finally {
+            passphraseBytes?.fill(0)
+            pem.close()
             keyPair.dispose()
         }
     }
@@ -82,21 +94,33 @@ object SshKeyManager {
      * Reads a private key in OpenSSH, PEM, PKCS#8 or PuTTY format. The record keeps the key text
      * as given, so an encrypted key stays encrypted, next to its passphrase.
      */
-    fun importPrivateKey(name: String, privateKeyText: String, passphrase: String? = null): KeyImportResult {
+    fun importPrivateKey(name: String, privateKeyText: String, passphrase: String? = null): KeyImportResult =
+        importPrivateKeyInternal(name, privateKeyText, passphrase)
+
+    internal fun importPrivateKeyInternal(
+        name: String,
+        privateKeyText: String,
+        passphrase: String? = null,
+        encodeBytes: (String) -> ByteArray = String::encodeToByteArray,
+        decodeBase64: (ByteArray) -> ByteArray = Base64.getDecoder()::decode,
+    ): KeyImportResult {
         SshCryptoSupport.ensureBouncyCastleProvider()
         val text = normalize(privateKeyText)
         if (text.isBlank()) return KeyImportResult.InvalidKey("The key is empty")
         if (PUBLIC_KEY.containsMatchIn(text)) {
             return KeyImportResult.InvalidKey("This is a public key; the private key is needed")
         }
-        validateKeyKdfParams(text)?.let { return KeyImportResult.InvalidKey(it) }
+        validateKeyKdfParams(text, encodeBytes, decodeBase64)?.let { return KeyImportResult.InvalidKey(it) }
+        val keyBytes = encodeBytes(text)
         val keyPair = try {
-            KeyPair.load(JSch(), text.encodeToByteArray(), null)
+            KeyPair.load(JSch(), keyBytes, null)
         } catch (_: JSchException) {
             return KeyImportResult.InvalidKey(UNREADABLE_KEY_ERROR)
+        } finally {
+            keyBytes.fill(0)
         }
         return try {
-            readKey(name, text, keyPair, passphrase?.takeIf { it.isNotEmpty() })
+            readKey(name, text, keyPair, passphrase?.takeIf { it.isNotEmpty() }, encodeBytes)
         } finally {
             keyPair.dispose()
         }
@@ -106,16 +130,25 @@ object SshKeyManager {
     fun computeSha256Fingerprint(publicKeyBlob: ByteArray): String =
         SshCryptoSupport.sha256Fingerprint(publicKeyBlob)
 
-    private fun readKey(name: String, text: String, keyPair: KeyPair, passphrase: String?): KeyImportResult {
+    private fun readKey(
+        name: String,
+        text: String,
+        keyPair: KeyPair,
+        passphrase: String?,
+        encodeBytes: (String) -> ByteArray,
+    ): KeyImportResult {
         val encrypted = keyPair.isEncrypted
         if (encrypted) {
             if (passphrase == null) return KeyImportResult.PassphraseRequired
+            val passphraseBytes = encodeBytes(passphrase)
             val decrypted = try {
-                keyPair.decrypt(passphrase.encodeToByteArray())
+                keyPair.decrypt(passphraseBytes)
             } catch (_: RuntimeException) {
                 // JSch's PuTTY EdDSA parser can throw NegativeArraySizeException when parsing
                 // garbage plaintext produced by a wrong passphrase.
                 false
+            } finally {
+                passphraseBytes.fill(0)
             }
             if (!decrypted) return KeyImportResult.WrongPassphrase
         }
@@ -169,10 +202,14 @@ object SshKeyManager {
      * and encrypted OpenSSH v1 (bcrypt) private keys before JSch loads or decrypts them.
      * Returns an error message when the key must be rejected, or null if allowed to proceed.
      */
-    internal fun validateKeyKdfParams(text: String): String? {
+    internal fun validateKeyKdfParams(
+        text: String,
+        encodeBytes: (String) -> ByteArray = String::encodeToByteArray,
+        decodeBase64: (ByteArray) -> ByteArray = Base64.getDecoder()::decode,
+    ): String? {
         val ppkResult = validatePuttyPpkKdf(text)
         if (ppkResult != null) return ppkResult.ifEmpty { null }
-        return validatePemKdf(text)
+        return validatePemKdf(text, encodeBytes, decodeBase64)
     }
 
     /**
@@ -227,100 +264,117 @@ object SshKeyManager {
         return value.takeIf { it in 1..maxInclusive }
     }
 
-    private fun validatePemKdf(text: String): String? {
-        val bytes = text.encodeToByteArray()
-        val len = bytes.size
-        // Mirror JSch KeyPair.load: scan forward to the first "-----".
-        var i = 0
-        while (i < len) {
-            if (i + 4 < len &&
-                bytes[i] == '-'.code.toByte() &&
-                bytes[i + 1] == '-'.code.toByte() &&
-                bytes[i + 2] == '-'.code.toByte() &&
-                bytes[i + 3] == '-'.code.toByte() &&
-                bytes[i + 4] == '-'.code.toByte()
-            ) {
-                break
-            }
-            i++
-        }
-        if (i >= len) return null
-
-        var vendor = PemVendor.NONE
-        while (i < len) {
-            if (matchesAscii(bytes, i, "BEGI")) {
-                i += 6
-                if (i + 2 >= len) return UNREADABLE_KEY_ERROR
-                vendor = when {
-                    matchesAscii(bytes, i, "DSA") ||
-                        matchesAscii(bytes, i, "RSA") ||
-                        matchesAscii(bytes, i, "EC") ||
-                        matchesAscii(bytes, i, "SSH") -> PemVendor.OTHER
-                    matchesAscii(bytes, i, "PRIVATE") -> {
-                        i += 3
-                        PemVendor.PKCS8_PLAIN
-                    }
-                    matchesAscii(bytes, i, "ENCRYPTED") -> {
-                        i += 5
-                        PemVendor.PKCS8_ENCRYPTED
-                    }
-                    matchesAscii(bytes, i, "OPENSSH PRIVATE KEY-----") -> PemVendor.OPENSSH_V1
-                    else -> return UNREADABLE_KEY_ERROR
+    private fun validatePemKdf(
+        text: String,
+        encodeBytes: (String) -> ByteArray,
+        decodeBase64: (ByteArray) -> ByteArray,
+    ): String? {
+        val bytes = encodeBytes(text)
+        return try {
+            val len = bytes.size
+            // Mirror JSch KeyPair.load: scan forward to the first "-----".
+            var i = 0
+            while (i < len) {
+                if (i + 4 < len &&
+                    bytes[i] == '-'.code.toByte() &&
+                    bytes[i + 1] == '-'.code.toByte() &&
+                    bytes[i + 2] == '-'.code.toByte() &&
+                    bytes[i + 3] == '-'.code.toByte() &&
+                    bytes[i + 4] == '-'.code.toByte()
+                ) {
+                    break
                 }
-                i += 3
-                continue
-            }
-            if (bytes[i] == '\r'.code.toByte() && i + 1 < len && bytes[i + 1] == '\n'.code.toByte()) {
                 i++
-                continue
             }
-            if (bytes[i] == '\n'.code.toByte() && i + 1 < len) {
-                if (bytes[i + 1] == '\n'.code.toByte()) {
-                    i += 2
-                    break
-                }
-                if (bytes[i + 1] == '\r'.code.toByte() && i + 2 < len && bytes[i + 2] == '\n'.code.toByte()) {
+            if (i >= len) return null
+
+            var vendor = PemVendor.NONE
+            while (i < len) {
+                if (matchesAscii(bytes, i, "BEGI")) {
+                    i += 6
+                    if (i + 2 >= len) return UNREADABLE_KEY_ERROR
+                    vendor = when {
+                        matchesAscii(bytes, i, "DSA") ||
+                            matchesAscii(bytes, i, "RSA") ||
+                            matchesAscii(bytes, i, "EC") ||
+                            matchesAscii(bytes, i, "SSH") -> PemVendor.OTHER
+                        matchesAscii(bytes, i, "PRIVATE") -> {
+                            i += 3
+                            PemVendor.PKCS8_PLAIN
+                        }
+                        matchesAscii(bytes, i, "ENCRYPTED") -> {
+                            i += 5
+                            PemVendor.PKCS8_ENCRYPTED
+                        }
+                        matchesAscii(bytes, i, "OPENSSH PRIVATE KEY-----") -> PemVendor.OPENSSH_V1
+                        else -> return UNREADABLE_KEY_ERROR
+                    }
                     i += 3
-                    break
+                    continue
                 }
-                var hasColon = false
-                var j = i + 1
-                while (j < len && bytes[j] != '\n'.code.toByte()) {
-                    if (bytes[j] == ':'.code.toByte()) {
-                        hasColon = true
+                if (bytes[i] == '\r'.code.toByte() && i + 1 < len && bytes[i + 1] == '\n'.code.toByte()) {
+                    i++
+                    continue
+                }
+                if (bytes[i] == '\n'.code.toByte() && i + 1 < len) {
+                    if (bytes[i + 1] == '\n'.code.toByte()) {
+                        i += 2
                         break
                     }
-                    j++
+                    if (bytes[i + 1] == '\r'.code.toByte() && i + 2 < len && bytes[i + 2] == '\n'.code.toByte()) {
+                        i += 3
+                        break
+                    }
+                    var hasColon = false
+                    var j = i + 1
+                    while (j < len && bytes[j] != '\n'.code.toByte()) {
+                        if (bytes[j] == ':'.code.toByte()) {
+                            hasColon = true
+                            break
+                        }
+                        j++
+                    }
+                    if (!hasColon) {
+                        i++
+                        break
+                    }
                 }
-                if (!hasColon) {
-                    i++
-                    break
-                }
+                i++
             }
-            i++
-        }
 
-        if (vendor != PemVendor.PKCS8_ENCRYPTED && vendor != PemVendor.OPENSSH_V1) return null
+            if (vendor != PemVendor.PKCS8_ENCRYPTED && vendor != PemVendor.OPENSSH_V1) return null
 
-        val bodyStart = i
-        while (i < len && bytes[i] != '-'.code.toByte()) i++
-        if (i >= len || i <= bodyStart) return UNREADABLE_KEY_ERROR
+            val bodyStart = i
+            while (i < len && bytes[i] != '-'.code.toByte()) i++
+            if (i >= len || i <= bodyStart) return UNREADABLE_KEY_ERROR
 
-        val b64 = StringBuilder(i - bodyStart)
-        for (k in bodyStart until i) {
-            val ch = bytes[k].toInt().toChar()
-            if (ch != '\r' && ch != '\n') b64.append(ch)
-        }
-        val decoded = try {
-            Base64.getDecoder().decode(b64.toString())
-        } catch (_: IllegalArgumentException) {
-            return UNREADABLE_KEY_ERROR
-        }
+            val b64Bytes = ByteArray(i - bodyStart)
+            var b64Len = 0
+            for (k in bodyStart until i) {
+                val b = bytes[k]
+                if (b != '\r'.code.toByte() && b != '\n'.code.toByte()) b64Bytes[b64Len++] = b
+            }
+            val trimmedB64 = if (b64Len == b64Bytes.size) b64Bytes else b64Bytes.copyOf(b64Len)
+            val decoded = try {
+                decodeBase64(trimmedB64)
+            } catch (_: IllegalArgumentException) {
+                return UNREADABLE_KEY_ERROR
+            } finally {
+                b64Bytes.fill(0)
+                trimmedB64.fill(0)
+            }
 
-        return when (vendor) {
-            PemVendor.PKCS8_ENCRYPTED -> validatePkcs8Kdf(decoded)
-            PemVendor.OPENSSH_V1 -> validateOpenSshV1Kdf(decoded)
-            else -> null
+            try {
+                when (vendor) {
+                    PemVendor.PKCS8_ENCRYPTED -> validatePkcs8Kdf(decoded)
+                    PemVendor.OPENSSH_V1 -> validateOpenSshV1Kdf(decoded)
+                    else -> null
+                }
+            } finally {
+                decoded.fill(0)
+            }
+        } finally {
+            bytes.fill(0)
         }
     }
 
@@ -447,5 +501,58 @@ internal object SshCryptoSupport {
     fun sha256Fingerprint(publicKeyBlob: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(publicKeyBlob)
         return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
+    }
+}
+
+/**
+ * [ByteArrayOutputStream] that zeroes every superseded backing buffer on growth as well as its
+ * final buffer on [reset] / [close], and decodes directly to UTF-8 without an extra copy.
+ */
+internal class ZeroingByteArrayOutputStream(initialSize: Int = 4096) : ByteArrayOutputStream(initialSize) {
+
+    @Synchronized
+    override fun write(b: Int) {
+        ensureZeroingCapacity(count + 1)
+        super.write(b)
+    }
+
+    @Synchronized
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
+        if (len == 0) return
+        ensureZeroingCapacity(count + len)
+        super.write(b, off, len)
+    }
+
+    @Synchronized
+    fun decodeToUtf8String(): String = String(buf, 0, count, Charsets.UTF_8)
+
+    @Synchronized
+    fun wipe() {
+        buf.fill(0)
+        count = 0
+    }
+
+    @Synchronized
+    override fun reset() {
+        wipe()
+    }
+
+    @Synchronized
+    override fun close() {
+        wipe()
+        super.close()
+    }
+
+    private fun ensureZeroingCapacity(minCapacity: Int) {
+        if (minCapacity < 0) throw OutOfMemoryError()
+        if (minCapacity <= buf.size) return
+        var newCapacity = buf.size shl 1
+        if (newCapacity < 0 || newCapacity < minCapacity) newCapacity = minCapacity
+        val old = buf
+        val next = ByteArray(newCapacity)
+        System.arraycopy(old, 0, next, 0, count)
+        old.fill(0)
+        buf = next
     }
 }

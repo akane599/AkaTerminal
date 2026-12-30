@@ -570,4 +570,68 @@ class VaultRepositoryTest {
         assertEquals(50, repository.data().hosts.size)
         assertEquals(repository.data(), unlocked().data())
     }
+
+    @Test
+    fun persistAndRead_zeroTransientPlaintextByteArrays() = runTest {
+        val encryptedPlaintexts = mutableListOf<ByteArray>()
+        val decryptedPlaintexts = mutableListOf<ByteArray>()
+        var failEncrypt = false
+        val spyCipher = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray {
+                encryptedPlaintexts += plaintext
+                if (failEncrypt) throw VaultCryptoException("simulated keystore failure")
+                return cipher.encrypt(plaintext)
+            }
+
+            override fun decrypt(ciphertext: ByteArray): ByteArray =
+                cipher.decrypt(ciphertext).also { decryptedPlaintexts += it }
+        }
+
+        val repository = unlocked(spyCipher)
+        repository.upsertHost(host("sec019").copy(password = "vault-sec019-secret"))
+        assertEquals(1, encryptedPlaintexts.size)
+        assertTrue("persist plaintext buffer must be non-empty", encryptedPlaintexts[0].isNotEmpty())
+        assertTrue(
+            "persist must zero transient plaintext JSON ByteArray after encrypt",
+            encryptedPlaintexts[0].all { it == 0.toByte() },
+        )
+
+        val reloaded = unlocked(spyCipher)
+        assertEquals("vault-sec019-secret", reloaded.findHost("sec019")?.password)
+        assertEquals(1, decryptedPlaintexts.size)
+        assertTrue("read decrypted buffer must be non-empty", decryptedPlaintexts[0].isNotEmpty())
+        assertTrue(
+            "read must zero transient decrypted JSON ByteArray after decode",
+            decryptedPlaintexts[0].all { it == 0.toByte() },
+        )
+
+        failEncrypt = true
+        assertFails<VaultCryptoException> {
+            repository.upsertHost(host("sec019-fail").copy(password = "vault-sec019-fail-secret"))
+        }
+        assertEquals(2, encryptedPlaintexts.size)
+        assertTrue(
+            "persist must zero transient plaintext JSON ByteArray even when encrypt throws",
+            encryptedPlaintexts[1].all { it == 0.toByte() },
+        )
+
+        // Identity pass-through VaultCipher (returning the same ByteArray) must still persist readable data
+        // and wipe the transient array once disk write completes.
+        val passThroughBuffers = mutableListOf<ByteArray>()
+        val identityCipher = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray = plaintext.also { passThroughBuffers += it }
+            override fun decrypt(ciphertext: ByteArray): ByteArray = ciphertext.also { passThroughBuffers += it }
+        }
+        val identityFile = File(folder.root, "identity-vault/vault.enc")
+        val idRepo = VaultRepository(identityFile, identityCipher)
+        idRepo.unlock()
+        idRepo.upsertHost(host("id-host").copy(password = "id-secret"))
+        assertEquals(1, passThroughBuffers.size)
+        assertTrue("identity cipher persist must zero buffer after write", passThroughBuffers[0].all { it == 0.toByte() })
+        val idReloaded = VaultRepository(identityFile, identityCipher)
+        assertTrue(idReloaded.unlock() is VaultState.Unlocked)
+        assertEquals("id-secret", idReloaded.findHost("id-host")?.password)
+        assertEquals(2, passThroughBuffers.size)
+        assertTrue("identity cipher read must zero buffer after decode", passThroughBuffers[1].all { it == 0.toByte() })
+    }
 }

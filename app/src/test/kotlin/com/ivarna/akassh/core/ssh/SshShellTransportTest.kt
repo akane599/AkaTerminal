@@ -270,6 +270,45 @@ class SshShellTransportTest {
         )
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun connect_zeroesTransientStartupCommandByteArray() {
+        val secret = host("a").copy(startupCommand = "export SHELL_SEC019=secret")
+        val transport = transport(secret)
+        connector.connect()
+        transport.start(80, 24, listener)
+        shell.connected.await()
+
+        while (!shell.written().contains("export SHELL_SEC019=secret\n")) Thread.sleep(5)
+        assertTrue("expected startup command write buffer to be captured", shell.capturedWriteBuffers.isNotEmpty())
+        assertTrue(
+            "SshShellTransport.connect must zero transient startupCommand ByteArray after write",
+            shell.capturedWriteBuffers.first().all { it == 0.toByte() },
+        )
+        transport.close()
+        listener.awaitClosed()
+
+        // Also zero when output.write throws IOException.
+        val failingShell = FakeShell().apply { failNextWrite = true }
+        val failingConnector = FakeConnector().apply { connect() }
+        val failingListener = RecordingListener()
+        val failingTransport = SshShellTransport(
+            failingConnector,
+            secret,
+            FakeLookup(),
+            FakeInteraction(),
+            SshConnectOptions(),
+            null,
+            Dispatchers.IO,
+        ) { failingShell }
+        failingTransport.start(80, 24, failingListener)
+        failingListener.awaitClosed()
+        assertTrue("expected startup write attempt before failure", failingShell.capturedWriteBuffers.isNotEmpty())
+        assertTrue(
+            "SshShellTransport.connect must zero transient startupCommand ByteArray even when write throws",
+            failingShell.capturedWriteBuffers.first().all { it == 0.toByte() },
+        )
+    }
+
     @Test
     fun awaitExit_sanitizesAndCapsRemoteExitSignal() {
         val jschSession = com.jcraft.jsch.JSch().getSession("u", "127.0.0.1", 22)
@@ -398,6 +437,8 @@ class SshShellTransportTest {
         var onAwaitExit: () -> Unit = {}
         var onClose: () -> Unit = {}
         var failWritesOnceEnded = false
+        var failNextWrite = false
+        val capturedWriteBuffers = CopyOnWriteArrayList<ByteArray>()
 
         @Volatile
         var isClosed = false
@@ -411,6 +452,11 @@ class SshShellTransportTest {
             }
 
             override fun write(b: ByteArray, off: Int, len: Int) {
+                capturedWriteBuffers += b
+                if (failNextWrite) {
+                    failNextWrite = false
+                    throw IOException("Simulated write failure")
+                }
                 if (failWritesOnceEnded && isEnded) throw IOException("Channel closed")
                 writes.write(b, off, len)
             }
