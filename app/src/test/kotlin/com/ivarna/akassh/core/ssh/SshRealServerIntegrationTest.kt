@@ -11,6 +11,7 @@ import com.ivarna.akassh.core.vault.KeyAlgorithm
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshKeyManager
 import com.ivarna.akassh.core.vault.SshKeyRecord
+import com.termux.terminal.TerminalTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -221,8 +222,51 @@ class SshRealServerIntegrationTest {
         session.close()
     }
 
-    private fun awaitTrue(condition: () -> Boolean) {
-        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+    /** A shell on the server that counts the SIGWINCHs it gets, one at a time. */
+    private inner class WinchCounter : Closeable {
+        private val output = StringBuffer()
+        private val transport = SshShellTransport(manager, profile, lookup, FakeInteraction())
+
+        init {
+            val script = temp.newFile("winch.sh").apply {
+                writeText("trap 'echo WINCH' WINCH\necho READY\nwhile :; do sleep 0.05; done\n")
+            }
+            transport.start(
+                80, 24,
+                object : TerminalTransport.Listener {
+                    override fun onOutput(data: ByteArray, offset: Int, length: Int) {
+                        output.append(String(data, offset, length))
+                    }
+
+                    override fun onClosed(exitCode: Int, reason: String?) = Unit
+                },
+            )
+            val command = "exec sh ${script.path}\n".toByteArray()
+            transport.write(command, 0, command.size)
+            awaitTrue { output.contains("READY") }
+        }
+
+        /** How many signals [action] causes: waits for one, and then for any more. */
+        fun signalsOf(action: SshShellTransport.() -> Unit): Int {
+            val before = count()
+            transport.action()
+            runCatching { awaitTrue(seconds = 2) { count() > before } }
+            Thread.sleep(200)
+            return count() - before
+        }
+
+        private fun count() = Regex("WINCH").findAll(output).count()
+
+        override fun close() = transport.close()
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshSize_sendsSigwinchAtTheSameSize() = WinchCounter().use { shell ->
+        assertEquals(List(3) { 1 }, List(3) { shell.signalsOf { refreshSize(80, 24) } })
+    }
+
+    private fun awaitTrue(seconds: Long = 5, condition: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
         while (!condition()) {
             check(System.nanoTime() < end) { "Waited too long" }
             Thread.sleep(10)
