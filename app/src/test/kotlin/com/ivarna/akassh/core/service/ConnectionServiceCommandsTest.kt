@@ -273,4 +273,30 @@ class ConnectionServiceCommandsTest {
         ConnectionService.resetHostForTest()
         ConnectionService.sync(ContextWrapper(null), sessions = 0, tunnels = 0, transfers = 0)
     }
+
+    @Test
+    fun `resetHostForTest resets service state so cross-test state never leaks`() {
+        val startedWith = mutableListOf<String>()
+        val trackingContext = object : ContextWrapper(null) {
+            override fun startForegroundService(service: Intent?): android.content.ComponentName? {
+                startedWith += "startForegroundService"
+                return null
+            }
+
+            override fun startService(service: Intent?): android.content.ComponentName? {
+                startedWith += "startService"
+                return null
+            }
+        }
+
+        ConnectionService.sync(trackingContext, sessions = 1, tunnels = 0, transfers = 0)
+        assertEquals(listOf("startForegroundService"), startedWith)
+
+        ConnectionService.resetHostForTest()
+        startedWith.clear()
+
+        // After resetHostForTest(), state must be reset so a new live count calls startForegroundService again.
+        ConnectionService.sync(trackingContext, sessions = 1, tunnels = 0, transfers = 0)
+        assertEquals(listOf("startForegroundService"), startedWith)
+    }
 }

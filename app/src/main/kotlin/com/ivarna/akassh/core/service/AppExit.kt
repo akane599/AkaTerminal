@@ -12,6 +12,7 @@ object AppExit {
 
     /** Runtime-provided teardown hooks so [AppExit] stays decoupled from `core.runtime`. */
     interface RuntimeHandler {
+        fun beginExit() = Unit
         fun releaseWakeLock()
         fun stopTunnels()
         fun closeSessions(app: Context)
@@ -21,6 +22,7 @@ object AppExit {
 
     /** The side effects, behind a seam so that their order and independence are JVM-tested. */
     internal interface Actions {
+        fun beginExit() = Unit
         fun releaseWakeLock()
         fun stopTunnels()
         fun closeSessions()
@@ -52,6 +54,7 @@ object AppExit {
 
     internal fun run(actions: Actions) {
         // Each on its own: one that fails must not leave the others undone.
+        step("mark exit in progress") { actions.beginExit() }
         step("release the wakelock") { actions.releaseWakeLock() }
         step("stop tunnels") { actions.stopTunnels() }
         step("close sessions") { actions.closeSessions() }
@@ -71,6 +74,9 @@ object AppExit {
     private fun platformActions(app: Context) = object : Actions {
         private val handler = runtimeHandler
 
+        override fun beginExit() {
+            handler?.beginExit()
+        }
         override fun releaseWakeLock() {
             handler?.releaseWakeLock()
         }

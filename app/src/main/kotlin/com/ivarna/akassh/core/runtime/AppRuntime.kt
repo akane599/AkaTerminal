@@ -79,6 +79,13 @@ object AppRuntime {
     @Volatile
     private var launchActivityClass: Class<out Activity>? = null
 
+    /** Suppresses [ConnectionService] restarts while [AppExit] teardown is draining asynchronously. */
+    @Volatile
+    private var isExiting = false
+
+    /** Guarded by `AppRuntime` monitor; tracks tunnel count transitions to clear [isExiting] only on new starts. */
+    private var lastObservedTunnelCount = 0
+
     // A flow, so that the app lock can wait for the last one.
     private val activeSftpTransfers = MutableStateFlow(0)
 
@@ -115,7 +122,7 @@ object AppRuntime {
         interactionBridge = SshInteractionBridge()
         tunnels = TunnelManager(
             connector = ssh,
-            onActiveCountChanged = { syncService(appContext) },
+            onActiveCountChanged = ::onTunnelActiveCountChanged,
             cleanupScope = scope,
         )
         sftp = SftpRepository(ssh, cleanupScope = scope)
@@ -144,6 +151,7 @@ object AppRuntime {
             onDisconnected = { tunnels.refreshLiveness() },
             vaultAccessGate = vaultAccessGate,
             isAppForeground = ::isAppEffectivelyForeground,
+            onSessionStarted = ::clearExiting,
         )
         vaultAutoLock = VaultAutoLock(
             scope = scope + Dispatchers.Main,
@@ -159,9 +167,9 @@ object AppRuntime {
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
         ConnectionService.registerHost(
             object : ConnectionServiceHost {
-                override fun liveSessionCount(): Int = sessions.liveSessionCount
-                override fun liveTunnelCount(): Int = tunnels.activeCount
-                override fun liveTransferCount(): Int = activeSftpTransferCount
+                override fun liveSessionCount(): Int = if (isExiting) 0 else sessions.liveSessionCount
+                override fun liveTunnelCount(): Int = if (isExiting) 0 else tunnels.activeCount
+                override fun liveTransferCount(): Int = if (isExiting) 0 else activeSftpTransferCount
                 override fun isWakeLockHeld(): Boolean = TerminalWakeLock.held.value
                 override fun toggleWakeLock(context: Context) = TerminalWakeLock.toggle(context)
                 override fun releaseWakeLock() = TerminalWakeLock.release()
@@ -171,9 +179,10 @@ object AppRuntime {
         )
         AppExit.registerRuntimeHandler(
             object : AppExit.RuntimeHandler {
+                override fun beginExit() = this@AppRuntime.beginExit()
                 override fun releaseWakeLock() = TerminalWakeLock.release()
                 override fun stopTunnels() = stopAllTunnels()
-                override fun closeSessions(app: Context) = sessions.closeAll(app)
+                override fun closeSessions(app: Context) = sessions.closeAll(app, notify = false)
                 override fun closeConnections() {
                     sftpTransfers.cancelAll()
                     ssh.closeAll()
@@ -224,9 +233,15 @@ object AppRuntime {
         }
         AppExit.resetRuntimeHandlerForTest()
         ConnectionService.resetHostForTest()
+        TerminalWakeLock.release()
+        TerminalWakeLock.resetForTest()
         sftpQuickHost.value = null
         activeSftpTransfers.value = 0
         launchActivityClass = null
+        synchronized(this) {
+            isExiting = false
+            lastObservedTunnelCount = 0
+        }
         isInitialized = false
     }
 
@@ -249,13 +264,44 @@ object AppRuntime {
      */
     @VisibleForTesting
     internal fun beginSftpTransfer() {
-        activeSftpTransfers.update { it + 1 }
-        syncService(appContext)
+        synchronized(this) {
+            isExiting = false
+            activeSftpTransfers.update { it + 1 }
+            syncService(appContext)
+        }
     }
 
     @VisibleForTesting
     internal fun endSftpTransfer() {
-        activeSftpTransfers.update { (it - 1).coerceAtLeast(0) }
+        synchronized(this) {
+            activeSftpTransfers.update { (it - 1).coerceAtLeast(0) }
+            syncService(appContext)
+        }
+    }
+
+    @VisibleForTesting
+    internal fun replaceTunnelsForTest(create: (onActiveCountChanged: (Int) -> Unit) -> TunnelManager) {
+        synchronized(this) {
+            lastObservedTunnelCount = 0
+        }
+        tunnels = create(::onTunnelActiveCountChanged)
+    }
+
+    @Synchronized
+    private fun beginExit() {
+        isExiting = true
+    }
+
+    @Synchronized
+    private fun clearExiting() {
+        isExiting = false
+    }
+
+    @Synchronized
+    private fun onTunnelActiveCountChanged(count: Int) {
+        val increased = count > lastObservedTunnelCount
+        lastObservedTunnelCount = count
+        if (increased) isExiting = false
         syncService(appContext)
     }
 
@@ -281,8 +327,10 @@ object AppRuntime {
 
     /** Locked, so that the last call is the one with the latest counts, from whatever thread. */
     @Synchronized
-    private fun syncService(context: Context) =
+    private fun syncService(context: Context) {
+        if (isExiting) return
         ConnectionService.sync(context, sessions.liveSessionCount, tunnels.activeCount, activeSftpTransferCount)
+    }
 
     private object PowerListener : PowerAndNetworkMonitor.Listener {
 

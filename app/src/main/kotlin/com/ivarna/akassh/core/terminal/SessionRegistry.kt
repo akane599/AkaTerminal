@@ -155,6 +155,7 @@ class SessionRegistry internal constructor(
     private val copyText: (Context, String) -> Unit = ::copyToClipboard,
     private val vaultAccessGate: VaultAccessGate = VaultAccessGate { vault.state.value is VaultState.Unlocked },
     private val isAppForeground: () -> Boolean = { false },
+    private val onSessionStarted: () -> Unit = {},
     private val isDebug: Boolean = BuildConfig.DEBUG,
     private val writeLog: (Int, String?, String?, Throwable?) -> Unit = ::logToAndroid,
 ) {
@@ -223,6 +224,7 @@ class SessionRegistry internal constructor(
         _sessions.update { it + opened }
         opened.statusJob?.start()
         activate(sessionCount - 1)
+        onSessionStarted()
         onCountChanged(ctx)
         return OpenSessionResult.Opened(opened.id)
     }
@@ -264,11 +266,11 @@ class SessionRegistry internal constructor(
         onCountChanged(ctx)
     }
 
-    fun closeAll(ctx: Context) {
+    fun closeAll(ctx: Context, notify: Boolean = true) {
         val closed = _sessions.getAndUpdate { emptyList() }
         activate(NO_SESSION)
         closed.forEach(::release)
-        onCountChanged(ctx)
+        if (notify) onCountChanged(ctx)
     }
 
     /** Shows the active session in [view], now and whenever it changes, until [detachView]. */
@@ -340,6 +342,7 @@ class SessionRegistry internal constructor(
         if (emulator != null && fresh.session.emulator == null) {
             fresh.session.updateSize(emulator.mColumns, emulator.mRows)
         }
+        onSessionStarted()
         onCountChanged(ctx)
     }
 
