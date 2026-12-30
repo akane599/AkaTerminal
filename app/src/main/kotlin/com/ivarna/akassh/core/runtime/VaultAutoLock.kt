@@ -60,7 +60,6 @@ class VaultAutoLock internal constructor(
     /** Call when the app is back, before it shows anything. */
     fun onForeground() {
         val leftAt = leftAtMs ?: return
-        leftAtMs = null
         timer?.cancel()
         // Asked here too, as the timer stands still while the device sleeps.
         val wasAwayTooLong = elapsedRealtimeMs() - leftAt >= graceMs
@@ -71,6 +70,11 @@ class VaultAutoLock internal constructor(
                 _isUnlockDue.value = true
                 lockAfterTransfers()
             }
+        }
+        // Clear only after lock() or _isUnlockDue = true has transitioned state so background threads
+        // calling isLockedOrGraceExpired() never see a transient fail-open window.
+        if (leftAtMs == leftAt) {
+            leftAtMs = null
         }
     }
 

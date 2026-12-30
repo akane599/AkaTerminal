@@ -605,4 +605,31 @@ class SshConfigParserTest {
         assertTrue("Expected parse to abort promptly when checkCancelled throws", cancelled)
         assertEquals(3, checks)
     }
+
+    @Test
+    fun parseAndQuickConnect_rejectSupplementaryPlaneFormatCodePoints() {
+        val tagChar = "\uDB40\uDC01" // U+E0001 LANGUAGE TAG (Unicode Cf in Plane 14)
+        val parsed = SshConfigParser.parse(
+            """
+            Host good-alias
+              HostName good${tagChar}.example.com
+            Host bad${tagChar}alias
+              HostName 10.0.0.1
+            """.trimIndent(),
+        )
+        assertEquals(listOf("good-alias"), parsed.entries.map { it.alias })
+        assertEquals("good-alias", parsed.entries.single().host.hostname)
+        assertTrue(
+            "Expected INVALID_VALUE warning for supplementary Cf HostName: ${parsed.warnings}",
+            parsed.warnings.any { it.keyword == "hostname" && it.reason == SshConfigWarning.Reason.INVALID_VALUE },
+        )
+        assertTrue(
+            "parseQuickConnect must reject supplementary Cf hostname",
+            SshConfigParser.parseQuickConnect("user@host${tagChar}.example.com") == null,
+        )
+        assertTrue(
+            "isValidUsername must reject supplementary Cf",
+            !SshConfigParser.isValidUsername("user${tagChar}"),
+        )
+    }
 }

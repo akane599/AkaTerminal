@@ -409,12 +409,13 @@ class AppRuntimeWiringRobolectricTest {
                 tunnelReleased.set(true)
             }
         }
-        AppRuntime.replaceTunnelsForTest { onCountChanged ->
+        AppRuntime.replaceTunnelsForTest { onCountChanged, onTunnelStarted ->
             com.ivarna.akassh.core.tunnel.TunnelManager(
                 connector = fakeConnector,
                 onActiveCountChanged = onCountChanged,
                 forwarder = fakeForwarder,
                 ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+                onTunnelStarted = onTunnelStarted,
             )
         }
 

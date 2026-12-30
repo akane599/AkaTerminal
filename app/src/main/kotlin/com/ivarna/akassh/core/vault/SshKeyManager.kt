@@ -195,7 +195,7 @@ object SshKeyManager {
         return clean.joinToString("\n", postfix = "\n")
     }
 
-    private enum class PemVendor { NONE, OPENSSH_V1, PKCS8_ENCRYPTED, PKCS8_PLAIN, OTHER }
+    private enum class PemVendor { NONE, OPENSSH_V1, PKCS8_ENCRYPTED }
 
     /**
      * Pre-validates KDF cost parameters in PuTTY PPKv3, encrypted PKCS#8 (PBES2 SCrypt/PBKDF2),
@@ -217,21 +217,24 @@ object SshKeyManager {
      * or a non-empty error message if it must be rejected.
      */
     private fun validatePuttyPpkKdf(text: String): String? {
-        val lines = text.lines()
+        val lines = text.split('\n').map { it.removeSuffix("\r") }
         val initialHeaders = mutableMapOf<String, String>()
         for (line in lines) {
             val colon = line.indexOf(':')
             if (colon < 0) break
             val key = line.substring(0, colon)
             val value = line.substring(colon + 1).removePrefix(" ")
+            if (key in initialHeaders) return KDF_LIMIT_ERROR
             initialHeaders[key] = value
         }
         if ("PuTTY-User-Key-File-2" in initialHeaders) return ""
         if ("PuTTY-User-Key-File-3" !in initialHeaders) return null
 
-        // JSch's loadPPK parses headers before public lines, between public/private lines, and
-        // after private lines into a single map (last value wins). Base64 lines never contain ':'.
-        val allHeaders = mutableMapOf<String, String>()
+        // Scan every header-like line anywhere in the PPKv3 file so parser differentials with JSch
+        // (e.g., trailing `not-a-header\nEncryption: none`) can never override an earlier Encryption
+        // header or smuggle unvalidated Argon2 parameters.
+        val encryptionValues = mutableListOf<String>()
+        val kdfValues = mutableListOf<String>()
         val memoryValues = mutableListOf<String>()
         val passesValues = mutableListOf<String>()
         val parallelismValues = mutableListOf<String>()
@@ -240,21 +243,27 @@ object SshKeyManager {
             if (colon < 0) continue
             val key = line.substring(0, colon)
             val value = line.substring(colon + 1).removePrefix(" ")
-            allHeaders[key] = value
             when (key) {
+                "Encryption" -> encryptionValues += value
+                "Key-Derivation" -> kdfValues += value
                 "Argon2-Memory" -> memoryValues += value
                 "Argon2-Passes" -> passesValues += value
                 "Argon2-Parallelism" -> parallelismValues += value
             }
         }
-        if (allHeaders["Encryption"] == "none") return ""
+        // Fail closed on missing or duplicate Encryption headers (prevents trailing `Encryption: none` spoofing).
+        if (encryptionValues.size != 1) return KDF_LIMIT_ERROR
+        val hasAnyKdfHeader = kdfValues.isNotEmpty() ||
+            memoryValues.isNotEmpty() ||
+            passesValues.isNotEmpty() ||
+            parallelismValues.isNotEmpty()
+        if (encryptionValues.single() == "none" && !hasAnyKdfHeader) return ""
 
-        val kdf = allHeaders["Key-Derivation"] ?: return KDF_LIMIT_ERROR
-        if (kdf !in ALLOWED_ARGON2_VARIANTS) return KDF_LIMIT_ERROR
-        if (memoryValues.isEmpty() || passesValues.isEmpty() || parallelismValues.isEmpty()) return KDF_LIMIT_ERROR
-        if (memoryValues.any { parsePositiveAsciiInt(it, MAX_ARGON2_MEMORY_KIB) == null }) return KDF_LIMIT_ERROR
-        if (passesValues.any { parsePositiveAsciiInt(it, MAX_ARGON2_PASSES) == null }) return KDF_LIMIT_ERROR
-        if (parallelismValues.any { parsePositiveAsciiInt(it, MAX_ARGON2_PARALLELISM) == null }) return KDF_LIMIT_ERROR
+        if (kdfValues.size != 1 || kdfValues.single() !in ALLOWED_ARGON2_VARIANTS) return KDF_LIMIT_ERROR
+        if (memoryValues.size != 1 || passesValues.size != 1 || parallelismValues.size != 1) return KDF_LIMIT_ERROR
+        if (parsePositiveAsciiInt(memoryValues.single(), MAX_ARGON2_MEMORY_KIB) == null) return KDF_LIMIT_ERROR
+        if (parsePositiveAsciiInt(passesValues.single(), MAX_ARGON2_PASSES) == null) return KDF_LIMIT_ERROR
+        if (parsePositiveAsciiInt(parallelismValues.single(), MAX_ARGON2_PARALLELISM) == null) return KDF_LIMIT_ERROR
         return ""
     }
 
@@ -272,100 +281,92 @@ object SshKeyManager {
         val bytes = encodeBytes(text)
         return try {
             val len = bytes.size
-            // Mirror JSch KeyPair.load: scan forward to the first "-----".
-            var i = 0
-            while (i < len) {
-                if (i + 4 < len &&
-                    bytes[i] == '-'.code.toByte() &&
-                    bytes[i + 1] == '-'.code.toByte() &&
-                    bytes[i + 2] == '-'.code.toByte() &&
-                    bytes[i + 3] == '-'.code.toByte() &&
-                    bytes[i + 4] == '-'.code.toByte()
-                ) {
-                    break
+            // Scan EVERY `BEGI` marker in the full buffer so JSch's IV-skipping branches
+            // (`CBC,`, `AES-128-`, `AES-192-`, `AES-256-`) or a second `BEGIN RSA` line can never
+            // mask a `BEGIN ENCRYPTED PRIVATE KEY` or `BEGIN OPENSSH PRIVATE KEY` block.
+            var begiCount = 0
+            var detectedVendor = PemVendor.NONE
+            var idx = 0
+            while (idx + 3 < len) {
+                if (matchesAscii(bytes, idx, "BEGI")) {
+                    begiCount++
+                    val kindPos = idx + 6
+                    if (kindPos < len) {
+                        when {
+                            matchesAscii(bytes, kindPos, "ENCRYPTED") -> {
+                                if (detectedVendor != PemVendor.NONE && detectedVendor != PemVendor.PKCS8_ENCRYPTED) {
+                                    return UNREADABLE_KEY_ERROR
+                                }
+                                detectedVendor = PemVendor.PKCS8_ENCRYPTED
+                            }
+                            matchesAscii(bytes, kindPos, "OPENSSH") -> {
+                                if (detectedVendor != PemVendor.NONE && detectedVendor != PemVendor.OPENSSH_V1) {
+                                    return UNREADABLE_KEY_ERROR
+                                }
+                                detectedVendor = PemVendor.OPENSSH_V1
+                            }
+                        }
+                    }
                 }
-                i++
+                idx++
             }
-            if (i >= len) return null
-
-            var vendor = PemVendor.NONE
-            while (i < len) {
-                if (matchesAscii(bytes, i, "BEGI")) {
-                    i += 6
-                    if (i + 2 >= len) return UNREADABLE_KEY_ERROR
-                    vendor = when {
-                        matchesAscii(bytes, i, "DSA") ||
-                            matchesAscii(bytes, i, "RSA") ||
-                            matchesAscii(bytes, i, "EC") ||
-                            matchesAscii(bytes, i, "SSH") -> PemVendor.OTHER
-                        matchesAscii(bytes, i, "PRIVATE") -> {
-                            i += 3
-                            PemVendor.PKCS8_PLAIN
-                        }
-                        matchesAscii(bytes, i, "ENCRYPTED") -> {
-                            i += 5
-                            PemVendor.PKCS8_ENCRYPTED
-                        }
-                        matchesAscii(bytes, i, "OPENSSH PRIVATE KEY-----") -> PemVendor.OPENSSH_V1
-                        else -> return UNREADABLE_KEY_ERROR
-                    }
-                    i += 3
-                    continue
-                }
-                if (bytes[i] == '\r'.code.toByte() && i + 1 < len && bytes[i + 1] == '\n'.code.toByte()) {
-                    i++
-                    continue
-                }
-                if (bytes[i] == '\n'.code.toByte() && i + 1 < len) {
-                    if (bytes[i + 1] == '\n'.code.toByte()) {
-                        i += 2
-                        break
-                    }
-                    if (bytes[i + 1] == '\r'.code.toByte() && i + 2 < len && bytes[i + 2] == '\n'.code.toByte()) {
-                        i += 3
-                        break
-                    }
-                    var hasColon = false
-                    var j = i + 1
-                    while (j < len && bytes[j] != '\n'.code.toByte()) {
-                        if (bytes[j] == ':'.code.toByte()) {
-                            hasColon = true
-                            break
-                        }
-                        j++
-                    }
-                    if (!hasColon) {
-                        i++
-                        break
-                    }
-                }
-                i++
+            if (detectedVendor != PemVendor.PKCS8_ENCRYPTED && detectedVendor != PemVendor.OPENSSH_V1) {
+                return null
             }
 
-            if (vendor != PemVendor.PKCS8_ENCRYPTED && vendor != PemVendor.OPENSSH_V1) return null
-
-            val bodyStart = i
-            while (i < len && bytes[i] != '-'.code.toByte()) i++
-            if (i >= len || i <= bodyStart) return UNREADABLE_KEY_ERROR
-
-            val b64Bytes = ByteArray(i - bodyStart)
-            var b64Len = 0
-            for (k in bodyStart until i) {
-                val b = bytes[k]
-                if (b != '\r'.code.toByte() && b != '\n'.code.toByte()) b64Bytes[b64Len++] = b
+            // RFC 7468 PKCS#8 encrypted keys and OpenSSH v1 keys must have exactly one BEGIN marker,
+            // exact BEGIN/END boundary lines, and NO PEM header lines (no `:` / `CBC,` / `AES-*`).
+            if (begiCount != 1) return UNREADABLE_KEY_ERROR
+            val expectedBegin = if (detectedVendor == PemVendor.PKCS8_ENCRYPTED) {
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+            } else {
+                "-----BEGIN OPENSSH PRIVATE KEY-----"
             }
-            val trimmedB64 = if (b64Len == b64Bytes.size) b64Bytes else b64Bytes.copyOf(b64Len)
+            val expectedEnd = if (detectedVendor == PemVendor.PKCS8_ENCRYPTED) {
+                "-----END ENCRYPTED PRIVATE KEY-----"
+            } else {
+                "-----END OPENSSH PRIVATE KEY-----"
+            }
+
+            val lines = text.split('\n').map { it.removeSuffix("\r") }
+            val beginLineIdx = lines.indexOfFirst { it.trim() == expectedBegin }
+            if (beginLineIdx < 0) return UNREADABLE_KEY_ERROR
+            val endLineIdx = lines.indexOfFirst { it.trim() == expectedEnd }
+            if (endLineIdx <= beginLineIdx) return UNREADABLE_KEY_ERROR
+
+            // Reject any extra BEGIN/END markers or header/cipher directives anywhere in the block.
+            val b64Builder = StringBuilder()
+            for (lineIdx in (beginLineIdx + 1) until endLineIdx) {
+                val line = lines[lineIdx].trim()
+                if (line.isEmpty()) continue
+                if (':' in line || line.contains("CBC,") || line.contains("AES-")) {
+                    return UNREADABLE_KEY_ERROR
+                }
+                b64Builder.append(line)
+            }
+            if (b64Builder.isEmpty()) return UNREADABLE_KEY_ERROR
+
+            val b64Chars = CharArray(b64Builder.length) { b64Builder[it] }
+            b64Builder.setLength(0)
+            val b64Bytes = ByteArray(b64Chars.size)
             val decoded = try {
-                decodeBase64(trimmedB64)
-            } catch (_: IllegalArgumentException) {
-                return UNREADABLE_KEY_ERROR
+                for (k in b64Chars.indices) {
+                    val ch = b64Chars[k]
+                    if (ch.code > 0x7F) return UNREADABLE_KEY_ERROR
+                    b64Bytes[k] = ch.code.toByte()
+                }
+                try {
+                    decodeBase64(b64Bytes)
+                } catch (_: IllegalArgumentException) {
+                    return UNREADABLE_KEY_ERROR
+                }
             } finally {
+                b64Chars.fill('\u0000')
                 b64Bytes.fill(0)
-                trimmedB64.fill(0)
             }
 
             try {
-                when (vendor) {
+                when (detectedVendor) {
                     PemVendor.PKCS8_ENCRYPTED -> validatePkcs8Kdf(decoded)
                     PemVendor.OPENSSH_V1 -> validateOpenSshV1Kdf(decoded)
                     else -> null

@@ -78,7 +78,8 @@ object PortForwardValidation {
     fun isValidHostname(hostname: String): Boolean {
         if (hostname.isEmpty() || hostname.length > MAX_ADDRESS_LENGTH) return false
         if (hostname.startsWith("-")) return false
-        if (hostname.any { isUnsafeDisplayChar(it) || it.isWhitespace() || it == '/' || it == '@' }) return false
+        if (containsUnsafeDisplayCodePoint(hostname)) return false
+        if (hostname.any { it.isWhitespace() || it == '/' || it == '@' }) return false
         val isBareIpv6 = hostname.count { it == ':' } > 1
         return if (isBareIpv6) {
             IPV6.matches(hostname)
@@ -143,6 +144,7 @@ object PortForwardValidation {
         if (text.isBlank()) return if (isRequired) "Enter an address" else null
         val trimmed = text.trim()
         if (trimmed.any { it.isWhitespace() }) return "An address has no spaces"
+        if (containsUnsafeDisplayCodePoint(trimmed)) return "Enter a valid address"
         if (allowWildcard && trimmed == "*") return null
         if (trimmed == "*") return "Enter a valid address"
         val valid = if (trimmed.startsWith("[")) {
@@ -161,8 +163,18 @@ object PortForwardValidation {
     private fun stripIpv6Brackets(trimmed: String): String =
         if (trimmed.startsWith("[") && trimmed.endsWith("]")) trimmed.substring(1, trimmed.length - 1) else trimmed
 
-    private fun isUnsafeDisplayChar(c: Char): Boolean =
-        c.isISOControl() || Character.getType(c).toByte() == Character.FORMAT
+    /** Rejects ISO controls and all Unicode `Cf` format/BiDi code points, including supplementary planes (e.g. U+E0001). */
+    internal fun containsUnsafeDisplayCodePoint(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            if (Character.isISOControl(cp) || Character.getType(cp).toByte() == Character.FORMAT) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
+        return false
+    }
 
     private fun isIpv4Loopback(address: String): Boolean {
         val parts = address.split('.')

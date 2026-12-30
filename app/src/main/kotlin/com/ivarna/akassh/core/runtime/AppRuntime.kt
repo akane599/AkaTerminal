@@ -85,9 +85,6 @@ object AppRuntime {
     @Volatile
     private var isExiting = false
 
-    /** Guarded by `AppRuntime` monitor; tracks tunnel count transitions to clear [isExiting] only on new starts. */
-    private var lastObservedTunnelCount = 0
-
     // A flow, so that the app lock can wait for the last one.
     private val activeSftpTransfers = MutableStateFlow(0)
 
@@ -132,8 +129,9 @@ object AppRuntime {
         interactionBridge = SshInteractionBridge()
         tunnels = TunnelManager(
             connector = ssh,
-            onActiveCountChanged = ::onTunnelActiveCountChanged,
+            onActiveCountChanged = { syncService(appContext) },
             cleanupScope = scope,
+            onTunnelStarted = ::onTunnelStarted,
         )
         sftp = SftpRepository(ssh, cleanupScope = scope)
         sftpTransfers = SftpTransferManager(
@@ -259,7 +257,6 @@ object AppRuntime {
         launchActivityClass = null
         synchronized(this) {
             isExiting = false
-            lastObservedTunnelCount = 0
         }
         isInitialized = false
     }
@@ -299,11 +296,10 @@ object AppRuntime {
     }
 
     @VisibleForTesting
-    internal fun replaceTunnelsForTest(create: (onActiveCountChanged: (Int) -> Unit) -> TunnelManager) {
-        synchronized(this) {
-            lastObservedTunnelCount = 0
-        }
-        tunnels = create(::onTunnelActiveCountChanged)
+    internal fun replaceTunnelsForTest(
+        create: (onActiveCountChanged: (Int) -> Unit, onTunnelStarted: () -> Unit) -> TunnelManager,
+    ) {
+        tunnels = create({ syncService(appContext) }, ::onTunnelStarted)
     }
 
     @Synchronized
@@ -317,11 +313,10 @@ object AppRuntime {
     }
 
     @Synchronized
-    private fun onTunnelActiveCountChanged(count: Int) {
-        val increased = count > lastObservedTunnelCount
-        lastObservedTunnelCount = count
-        if (increased) isExiting = false
-        syncService(appContext)
+    private fun onTunnelStarted() {
+        val wasExiting = isExiting
+        isExiting = false
+        if (wasExiting) syncService(appContext)
     }
 
     /** Fail-closed foreground check combining ProcessLifecycleOwner, vault access gate, and power monitor. */

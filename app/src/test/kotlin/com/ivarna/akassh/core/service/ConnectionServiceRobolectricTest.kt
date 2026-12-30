@@ -276,13 +276,14 @@ class ConnectionServiceRobolectricTest {
                     allowTunnelClose.await(5, TimeUnit.SECONDS)
                 }
         }
-        AppRuntime.replaceTunnelsForTest { onCountChanged ->
+        AppRuntime.replaceTunnelsForTest { onCountChanged, onTunnelStarted ->
             TunnelManager(
                 connector = fakeConnector,
                 onActiveCountChanged = onCountChanged,
                 forwarder = fakeForwarder,
                 ioDispatcher = Dispatchers.IO,
                 cleanupScope = tunnelScope,
+                onTunnelStarted = onTunnelStarted,
             )
         }
 

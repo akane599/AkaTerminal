@@ -177,4 +177,32 @@ class VaultAutoLockTest {
         autoLock.onAuthenticated()
         assertFalse(autoLock.isLockedOrGraceExpired())
     }
+
+    @Test
+    fun `onForeground keeps grace expired while lockVault runs so background threads cannot observe a fail-open window`() = runTest {
+        var expiredDuringLockVault = false
+        lateinit var autoLock: VaultAutoLock
+        autoLock = VaultAutoLock(
+            scope = backgroundScope,
+            activeTransfers = transfers,
+            lockVault = {
+                expiredDuringLockVault = autoLock.isLockedOrGraceExpired()
+                locks++
+            },
+            graceMs = 30_000,
+            elapsedRealtimeMs = { testScheduler.currentTime + sleptMs },
+            isLockEnabled = { true },
+        )
+
+        autoLock.onBackground()
+        sleptMs = 35_000
+        autoLock.onForeground()
+
+        assertEquals(1, locks)
+        assertTrue(
+            "isLockedOrGraceExpired() must remain true throughout lockVault() execution",
+            expiredDuringLockVault,
+        )
+        assertFalse(autoLock.isLockedOrGraceExpired())
+    }
 }

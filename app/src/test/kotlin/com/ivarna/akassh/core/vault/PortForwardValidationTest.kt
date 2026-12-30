@@ -154,7 +154,21 @@ class PortForwardValidationTest {
         assertNull(base.copy(remoteHost = "2001:db8::1").check().remoteHost)
         assertNull(base.copy(remoteHost = "[2001:db8::1]").check().remoteHost)
 
-        for (bad in listOf("host:8080", "[::1", "::1]", "-bad", "bad\u0007host", "bad\u202Ehost", "a/b", "u@h")) {
+        for (
+            bad in listOf(
+                "host:8080",
+                "[::1",
+                "::1]",
+                "-bad",
+                "bad\u0007host",
+                "bad\u202Ehost",
+                "bad\uDB40\uDC01host",
+                "[fe80::1%\u202Eeth0]",
+                "[fe80::1%\uDB40\uDC01eth0]",
+                "a/b",
+                "u@h",
+            )
+        ) {
             assertNotNull("Expected bindAddress error for '$bad'", base.copy(bindAddress = bad).check().bindAddress)
             assertNotNull("Expected remoteHost error for '$bad'", base.copy(remoteHost = bad).check().remoteHost)
         }

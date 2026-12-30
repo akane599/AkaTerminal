@@ -781,6 +781,35 @@ class SshKeyManagerTest {
                 prefix = "Comment line before PEM\n",
             ),
             "OpenSSH v1 unknown KDF name" to buildOpenSshV1WithBcryptRounds(16, kdfName = "argon2"),
+            // Parser-differential bypass regression tests (SEC-003 / SEC-018):
+            "PPKv3 encrypted Argon2 bomb with trailing not-a-header + Encryption: none" to (
+                buildPpkV3(memoryKb = "2097152", passes = "1", parallelism = "1") +
+                    "\nnot-a-header\nEncryption: none\n"
+                ),
+            "PKCS#8 SCrypt OOM bomb with smuggled CBC,BEGIN RSA header" to buildEncryptedPkcs8Pem(
+                scryptOid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(1_048_576), ASN1Integer(64), ASN1Integer(1))),
+            ).replace(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\n",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nX: CBC,BEGIN RSA0000000\n\n",
+            ),
+            "PKCS#8 PBKDF2 2B iterations with smuggled CBC,BEGIN RSA header" to buildEncryptedPkcs8Pem(
+                pbkdf2Oid,
+                DERSequence(arrayOf<ASN1Encodable>(salt, ASN1Integer(2_000_000_000L))),
+            ).replace(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\n",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nX: CBC,BEGIN RSA0000000\n\n",
+            ),
+            "OpenSSH v1 bcrypt 1M rounds with smuggled CBC,BEGIN RSA header" to buildOpenSshV1WithBcryptRounds(1_048_576)
+                .replace(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nX: CBC,BEGIN RSA0000000\n\n",
+                ),
+            "OpenSSH v1 bcrypt 1M rounds with smuggled X: BEGIN RSA header" to buildOpenSshV1WithBcryptRounds(1_048_576)
+                .replace(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nX: BEGIN RSA\n\n",
+                ),
         )
         for ((label, pem) in excessive) {
             assertTrue(

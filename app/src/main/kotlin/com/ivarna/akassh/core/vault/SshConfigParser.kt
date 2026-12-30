@@ -79,7 +79,9 @@ object SshConfigParser {
      * (newlines, tabs, etc.). Spaces and Unicode letters (e.g. `"ACİL DR"`) are allowed.
      */
     fun isValidUsername(username: String): Boolean =
-        username.isNotBlank() && username.none { it.isISOControl() || (it.isWhitespace() && it != ' ') }
+        username.isNotBlank() &&
+            !PortForwardValidation.containsUnsafeDisplayCodePoint(username) &&
+            username.none { it.isWhitespace() && it != ' ' }
 }
 
 private const val DEFAULT_PORT = 22
@@ -598,13 +600,11 @@ private fun expandHostName(value: String, alias: String): String? {
     return out.toString().takeIf(::isValidHostname)
 }
 
-private fun isUnsafeDisplayChar(c: Char): Boolean =
-    c.isISOControl() || Character.getType(c).toByte() == Character.FORMAT
-
 private fun isValidAliasName(alias: String): Boolean =
     alias.isNotBlank() &&
         alias.length <= MAX_HOSTNAME_LENGTH &&
-        alias.none { isUnsafeDisplayChar(it) || (it.isWhitespace() && it != ' ') }
+        !PortForwardValidation.containsUnsafeDisplayCodePoint(alias) &&
+        alias.none { it.isWhitespace() && it != ' ' }
 
 private fun isValidHostname(hostname: String): Boolean = PortForwardValidation.isValidHostname(hostname)
 

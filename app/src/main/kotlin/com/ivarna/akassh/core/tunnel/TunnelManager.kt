@@ -58,13 +58,23 @@ class TunnelManager internal constructor(
     private val forwarder: TunnelForwarder,
     private val ioDispatcher: CoroutineDispatcher,
     private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    private val onTunnelStarted: () -> Unit = {},
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     constructor(
         connector: SshConnector,
         onActiveCountChanged: (Int) -> Unit = {},
         cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    ) : this(connector, onActiveCountChanged, JschForwarder, Dispatchers.IO, cleanupScope, System::currentTimeMillis)
+        onTunnelStarted: () -> Unit = {},
+    ) : this(
+        connector,
+        onActiveCountChanged,
+        JschForwarder,
+        Dispatchers.IO,
+        cleanupScope,
+        onTunnelStarted,
+        System::currentTimeMillis,
+    )
 
     private val lock = Any()
 
@@ -124,7 +134,12 @@ class TunnelManager internal constructor(
             val started = update(tunnel) {
                 it.copy(status = TunnelStatus.ACTIVE, boundPort = port, startedAtMs = clock())
             }
-            if (started == null) stopped() else Result.success(started)
+            if (started == null) {
+                stopped()
+            } else {
+                onTunnelStarted()
+                Result.success(started)
+            }
         } catch (e: Exception) {
             if (!currentCoroutineContext().isActive) {
                 shutDown(tunnel)
@@ -220,6 +235,7 @@ class TunnelManager internal constructor(
             }
         }
         if (isMine) {
+            notifyActiveCount()
             tunnel.attempt?.cancelAndJoin()
             withContext(ioDispatcher) { tunnel.release() }
             synchronized(lock) { closing.remove(ruleId) }
