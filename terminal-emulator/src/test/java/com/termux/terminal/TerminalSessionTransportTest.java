@@ -393,6 +393,76 @@ public class TerminalSessionTransportTest {
         }
     }
 
+    @Test
+    public void bug009_exitBanner_rendersCleanlyAfterIncompleteEscapeUtf8OrLineDrawing() {
+        // 1. Unclosed OSC must not swallow the disconnect banner or update the title.
+        TerminalSession oscSession = runExitAfterBytes(
+            bytes("\u001b]0;unclosed"), -1, "Connection reset"
+        );
+        assertNull("Unclosed OSC must not commit title", oscSession.getTitle());
+        assertEquals("[Disconnected: Connection reset]",
+            oscSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 2. Unclosed APC must not swallow the session-ended banner.
+        TerminalSession apcSession = runExitAfterBytes(
+            bytes("ok\u001b_payload"), 0, null
+        );
+        assertEquals("ok\n[Session ended]",
+            apcSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 3. Unclosed DCS must not swallow the session-ended banner.
+        TerminalSession dcsSession = runExitAfterBytes(
+            bytes("ok\u001bP+q"), 0, null
+        );
+        assertEquals("ok\n[Session ended]",
+            dcsSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 4. Trailing lone ESC must not turn "[Session ended]" or "[Disconnected..." into CSI S / CSI D.
+        TerminalSession escEndSession = runExitAfterBytes(
+            bytes("hello\u001b"), 0, null
+        );
+        assertEquals("hello\n[Session ended]",
+            escEndSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        TerminalSession escDropSession = runExitAfterBytes(
+            bytes("hello\u001b"), -1, "Reset"
+        );
+        assertEquals("hello\n[Disconnected: Reset]",
+            escDropSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 5. Active DEC Special Graphics (G0 or shifted-out G1) must not garble the banner.
+        TerminalSession ldgG0Session = runExitAfterBytes(
+            bytes("\u001b(0"), 0, null
+        );
+        assertEquals("[Session ended]",
+            ldgG0Session.getEmulator().getScreen().getTranscriptText().trim());
+
+        TerminalSession ldgG1Session = runExitAfterBytes(
+            bytes("\u001b)0\u000e"), 0, null
+        );
+        assertEquals("[Session ended]",
+            ldgG1Session.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 6. Truncated multi-byte UTF-8 sequence must not emit a stray U+FFFD before the banner.
+        TerminalSession utf8Session = runExitAfterBytes(
+            new byte[]{'h', 'i', (byte) 0xC2}, 0, null
+        );
+        assertEquals("hi\n[Session ended]",
+            utf8Session.getEmulator().getScreen().getTranscriptText().trim());
+    }
+
+    private static TerminalSession runExitAfterBytes(byte[] output, int exitCode, String reason) {
+        FakeTransport t = new FakeTransport();
+        FakeMainThread mt = new FakeMainThread();
+        RecordingClient c = new RecordingClient();
+        TerminalSession s = new TerminalSession(t, 100, c, mt);
+        s.updateSize(80, 6);
+        t.listener.onOutput(output, 0, output.length);
+        t.listener.onClosed(exitCode, reason);
+        mt.runMessages(s);
+        return s;
+    }
+
     private String screenText() {
         return session.getEmulator().getScreen().getTranscriptText().trim();
     }

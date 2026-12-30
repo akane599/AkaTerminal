@@ -2517,6 +2517,23 @@ public final class TerminalEmulator {
         mScrollCounter = 0;
     }
 
+    /**
+     * Aborts any incomplete escape/UTF-8 sequence and restores ASCII character-set designation
+     * without clearing screen contents so locally generated status banners render literally.
+     */
+    void abortPendingEscapeForStatusMessage() {
+        mEscapeState = ESC_NONE;
+        mContinueSequence = false;
+        mArgIndex = 0;
+        mArgsSubParamsBitSet = 0;
+        mUtf8ToFollow = 0;
+        mUtf8Index = 0;
+        mOSCOrDeviceControlArgs.setLength(0);
+        mUseLineDrawingG0 = false;
+        mUseLineDrawingG1 = false;
+        mUseLineDrawingUsesG0 = true;
+    }
+
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
         setCursorStyle();

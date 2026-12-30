@@ -387,6 +387,7 @@ public final class TerminalSession extends TerminalOutput {
             }
             cleanupResources(exitCode);
             if (mEmulator != null) {
+                mEmulator.abortPendingEscapeForStatusMessage();
                 byte[] message = exitMessage(exitCode, reason).getBytes(StandardCharsets.UTF_8);
                 mEmulator.append(message, message.length);
                 notifyScreenUpdate();
