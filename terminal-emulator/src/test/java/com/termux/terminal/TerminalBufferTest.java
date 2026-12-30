@@ -3,6 +3,7 @@ package com.termux.terminal;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class TerminalBufferTest {
 
@@ -253,6 +254,37 @@ public class TerminalBufferTest {
             TerminalEmulator e = emulator(10, 5);
             feed(e, s[0] + "\u001b[2;5r\u001b[5;1H\n");
             assertEquals(s[1], e.getScreen().getTranscriptText());
+        }
+    }
+
+    @Test
+    public void linesStreamedBelowFixedRows_stayWholeInTheTranscript() {
+        for (int fixedRows = 0; fixedRows <= 3; fixedRows++) {
+            TerminalEmulator e = emulator(10, 6);
+            feed(e, "\u001b[" + (fixedRows + 1) + ";6r\u001b[" + (fixedRows + 1) + ";1H");
+            StringBuilder expected = new StringBuilder();
+            // From one to four rows each.
+            for (int length = 1; length <= 35; length++) {
+                String line = "0123456789abcdefghijklmnopqrstuvwxyz".substring(0, length);
+                feed(e, line + "\r\n");
+                expected.append(line).append('\n');
+            }
+            feed(e, "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+            String text = e.getScreen().getTranscriptText();
+            assertTrue(fixedRows + " fixed rows: " + text, text.startsWith(expected.toString()));
+        }
+    }
+
+    @Test
+    public void lineBelowFixedRows_isNotJoinedToWhatReplacedItsRest() {
+        // Erase, delete and insert the line, reverse index.
+        String[] replacements = {"\u001b[2K", "\u001b[M", "\u001b[L", "\u001bM"};
+        for (String replacement : replacements) {
+            TerminalEmulator e = emulator(10, 5);
+            feed(e, "header\r\nabcdefghijKLM\r\nthree\u001b[2;5r\u001b[5;1H\n");
+            feed(e, "\u001b[2;1H" + replacement + "other\u001b[5;1H\n");
+            String text = e.getScreen().getTranscriptText();
+            assertTrue(text, text.startsWith("abcdefghij\nother\n"));
         }
     }
 

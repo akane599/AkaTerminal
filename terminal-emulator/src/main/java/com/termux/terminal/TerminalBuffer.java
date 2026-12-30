@@ -19,6 +19,8 @@ public final class TerminalBuffer {
     private int mActiveTranscriptRows = 0;
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
+    /** A wrapped row that went to the transcript from below fixed rows, and the row on the screen with its rest. */
+    private TerminalRow mCutRow, mCutRowRest;
 
     /**
      * Create a transcript screen.
@@ -471,9 +473,17 @@ public final class TerminalBuffer {
             throw new IllegalArgumentException("topMargin=" + topMargin + ", bottomMargin=" + bottomMargin + ", mScreenRows=" + mScreenRows);
 
         if (topMargin > 0) {
-            // The first line of the region goes to the transcript, above the fixed lines: it no longer follows the
-            // one before it, and what followed it, or the last line of the transcript, no longer does.
-            endLineAt(-1);
+            // The first row of the region goes to the transcript, above the fixed rows: it no longer follows the one
+            // before it, and what followed it no longer does. Except for the rest of a line whose start went there just
+            // before: in the transcript the two are neighbours again.
+            TerminalRow leaving = allocateFullLineIfNecessary(externalToInternalRow(topMargin));
+            if (mActiveTranscriptRows > 0) {
+                TerminalRow last = allocateFullLineIfNecessary(externalToInternalRow(-1));
+                last.mLineWrap = last == mCutRow && leaving == mCutRowRest;
+            }
+            boolean isCut = leaving.mLineWrap && topMargin + 1 < bottomMargin;
+            mCutRow = isCut ? leaving : null;
+            mCutRowRest = isCut ? allocateFullLineIfNecessary(externalToInternalRow(topMargin + 1)) : null;
             endLineAt(topMargin - 1);
             endLineAt(topMargin);
         }
@@ -523,6 +533,7 @@ public final class TerminalBuffer {
             if (w == mColumns) destRow.mLineWrap = sourceRow.mLineWrap;
         }
         if (w == mColumns && sy != dy) {
+            mCutRowRest = null;
             // The rows at the edges of the moved block no longer continue on the row below them. When moving down,
             // the callers clear the rows left free, so the row above the source has lost its continuation as well.
             endLineAt(dy - 1);
@@ -549,6 +560,7 @@ public final class TerminalBuffer {
         if (val == ' ' && sx == 0 && w == mColumns && w > 0) {
             for (int y = 0; y < h; y++) {
                 int internalRow = externalToInternalRow(sy + y);
+                if (mLines[internalRow] == mCutRowRest) mCutRowRest = null;
                 if (mLines[internalRow] == null) {
                     mLines[internalRow] = new TerminalRow(mColumns, style);
                 } else {
