@@ -63,6 +63,7 @@ public final class TerminalBuffer {
 
         if (selY1 < -getActiveTranscriptRows()) selY1 = -getActiveTranscriptRows();
         if (selY2 >= mScreenRows) selY2 = mScreenRows - 1;
+        if (selX1 > columns) selX1 = columns;
 
         for (int row = selY1; row <= selY2; row++) {
             int x1 = (row == selY1) ? selX1 : 0;
@@ -76,7 +77,7 @@ public final class TerminalBuffer {
             TerminalRow lineObject = mLines[externalToInternalRow(row)];
             int x1Index = lineObject.findStartOfColumn(x1);
             int x2Index = (x2 < mColumns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
-            if (x2Index == x1Index) {
+            if (x2Index == x1Index && x2 < columns) {
                 // Selected the start of a wide character.
                 x2Index = lineObject.findStartOfColumn(x2 + 1);
             }

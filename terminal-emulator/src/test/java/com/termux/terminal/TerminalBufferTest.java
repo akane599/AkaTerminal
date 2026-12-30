@@ -166,4 +166,17 @@ public class TerminalBufferTest {
         assertEquals("one\ntwo\n$", rows(e, 0, 2));
         assertCursor(e, 2, 2);
     }
+
+    @Test
+    public void getSelectedText_startBeyondTheRow_withWideCharacter() {
+        TerminalEmulator e = emulator(20, 5);
+        feed(e, "\u4e2d wide\r\nnext");
+        // Coordinates of a selection made while the screen had more columns.
+        assertEquals("", e.getScreen().getSelectedText(34, 0, 38, 0));
+        assertEquals("", e.getScreen().getSelectedText(20, 0, 20, 0));
+        assertEquals("", e.getScreen().getSelectedText(34, 0, 3, 0));
+        assertEquals("\nnext", e.getScreen().getSelectedText(34, 0, 38, 1));
+        // The end on the first cell of a wide character still selects the whole character.
+        assertEquals("\u4e2d", e.getScreen().getSelectedText(0, 0, 0, 0));
+    }
 }
