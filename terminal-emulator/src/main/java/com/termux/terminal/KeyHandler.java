@@ -251,7 +251,8 @@ public final class KeyHandler {
                 return ((keyMode & KEYMOD_ALT) == 0) ? "\r" : "\033\r";
 
             case KEYCODE_NUMPAD_ENTER:
-                return keypadApplication ? transformForModifiers("\033O", keyMode, 'M') : "\n";
+                if (keypadApplication) return transformForModifiers("\033O", keyMode, 'M');
+                return ((keyMode & KEYMOD_ALT) == 0) ? "\r" : "\033\r";
             case KEYCODE_NUMPAD_MULTIPLY:
                 return keypadApplication ? transformForModifiers("\033O", keyMode, 'j') : "*";
             case KEYCODE_NUMPAD_ADD:

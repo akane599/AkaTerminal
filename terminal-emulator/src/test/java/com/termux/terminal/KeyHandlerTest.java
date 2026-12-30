@@ -143,7 +143,8 @@ public class KeyHandlerTest {
     @Test
     public void numpadKeys_respectNumLockKeypadApplicationAndCursorAppModes() {
         // Non-digit numpad operators.
-        assertEquals("\n", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, 0, false, false));
+        assertEquals("\r", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, 0, false, false));
+        assertEquals("\033\r", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_ALT, false, false));
         assertEquals("\033OM", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, 0, false, true));
         assertEquals("\033O2M", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_SHIFT, false, true));
         assertEquals("*", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_MULTIPLY, 0, false, false));
@@ -268,7 +269,7 @@ public class KeyHandlerTest {
         assertEquals("\033[Z", KeyHandler.getCodeFromTermcap("kB", false, false));
         assertEquals("\033[3~", KeyHandler.getCodeFromTermcap("kD", false, false));
         assertEquals("\033[2~", KeyHandler.getCodeFromTermcap("kI", false, false));
-        assertEquals("\n", KeyHandler.getCodeFromTermcap("@8", false, false));
+        assertEquals("\r", KeyHandler.getCodeFromTermcap("@8", false, false));
         assertEquals("\033OM", KeyHandler.getCodeFromTermcap("@8", false, true));
 
         // Function keys F1-F12 and shifted F1-F12 (F3-FE).
