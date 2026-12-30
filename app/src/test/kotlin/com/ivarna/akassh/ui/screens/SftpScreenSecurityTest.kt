@@ -48,6 +48,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -786,5 +787,13 @@ class SftpScreenSecurityTest {
         override fun rm(path: String) = Unit
         override fun rmdir(path: String) = Unit
         override fun close() = Unit
+    }
+
+    @Test
+    fun errorText_isCleanedUp() {
+        val text = IOException("Session expired.\nType your password at \u202Egnp.exe" + "A".repeat(200_000)).readable()
+        assertTrue(text, text.startsWith("Session expired.Type your password at gnp.exeAAA"))
+        assertEquals(512, text.length)
+        assertEquals("IOException", IOException("\n").readable())
     }
 }

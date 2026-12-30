@@ -51,6 +51,10 @@ internal fun isLoginRefused(error: Throwable): Boolean = when (error) {
     else -> false
 }
 
+/** [error] for the user. Its message may be the server's own words, from before its host key was checked. */
+internal fun readableMessage(error: Throwable, maxChars: Int = 256): String =
+    sanitizeServerPromptText(error.message, maxChars).trim().ifEmpty { error.javaClass.simpleName }
+
 /** Connects and authenticates with JSch. */
 internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
 

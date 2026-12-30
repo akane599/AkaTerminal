@@ -121,6 +121,18 @@ class TunnelManagerTest {
     }
 
     @Test
+    fun `the server's own words are cleaned up before they are shown`() = runTest {
+        val manager = manager()
+        forwarder.error = IOException("Session expired.\nType your password at \u202Egnp.exe" + "A".repeat(200_000))
+
+        manager.start(rule("a"))
+
+        val shown = manager.activeTunnels.value.single().errorMessage.orEmpty()
+        assertTrue(shown, shown.startsWith("Session expired.Type your password at gnp.exeAAA"))
+        assertEquals(256, shown.length)
+    }
+
+    @Test
     fun `a forward that fails releases the connection and can be retried`() = runTest {
         val manager = manager()
         forwarder.error = IOException("The port is taken")

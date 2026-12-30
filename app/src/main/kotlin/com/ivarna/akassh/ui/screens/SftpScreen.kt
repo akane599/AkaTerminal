@@ -122,6 +122,7 @@ import com.ivarna.akassh.core.sftp.SftpUploadSource
 import com.ivarna.akassh.core.sftp.sftpNameProblem
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.readableMessage
 import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
@@ -540,7 +541,8 @@ internal class SftpBrowser(
     }
 }
 
-private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
+/** Longer than elsewhere, as it often starts with a path. */
+internal fun Throwable.readable(): String = readableMessage(this, maxChars = 512)
 
 private val SFTP_SIZE_UNITS = listOf("KB", "MB", "GB", "TB")
 

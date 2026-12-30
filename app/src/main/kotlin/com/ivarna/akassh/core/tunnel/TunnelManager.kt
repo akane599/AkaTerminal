@@ -4,6 +4,7 @@ import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnector
 import com.ivarna.akassh.core.ssh.SshInteraction
 import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.readableMessage
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
@@ -146,7 +147,7 @@ class TunnelManager internal constructor(
                 throw e
             }
             withContext(NonCancellable + ioDispatcher) { tunnel.release() }
-            val message = if (e is CancellationException) "The connection was cancelled" else describe(e)
+            val message = if (e is CancellationException) "The connection was cancelled" else readableMessage(e)
             val failed = update(tunnel) { it.copy(status = TunnelStatus.ERROR, errorMessage = message) }
             when {
                 failed == null -> stopped()
@@ -298,8 +299,5 @@ class TunnelManager internal constructor(
 
     private companion object {
         fun stopped(): Result<ActiveTunnel> = Result.failure(IOException("The tunnel was stopped"))
-
-        fun describe(error: Exception): String =
-            error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
     }
 }
