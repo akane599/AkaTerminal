@@ -5,7 +5,7 @@ import android.content.Context
 /** Terminal UI preferences: font size, the extra-keys toolbar and its key repeat. */
 object TerminalPreferences {
 
-    private const val PREFS_NAME = "akassh_terminal_prefs"
+    internal const val PREFS_NAME = "akassh_terminal_prefs"
     private const val KEY_FONT_SIZE = "font_size"
     private const val KEY_SHOW_EXTRA_KEYS = "show_extra_keys"
     private const val KEY_KEY_REPEAT_ACCELERATED = "key_repeat_accelerated"

@@ -4,7 +4,8 @@ import android.content.Context
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
-import android.provider.OpenableColumns
+import com.ivarna.akassh.core.utils.SafFileHelper
+import com.ivarna.akassh.core.utils.TerminalPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,14 +20,10 @@ import java.util.concurrent.atomic.AtomicLong
 object TerminalFont {
 
     private const val BUNDLED_ASSET = "fonts/font.ttf"
-    private const val PREFS_NAME = "akassh_terminal_prefs"
     private const val KEY_CUSTOM_NAME = "custom_font_name"
 
     /** Character widths compared by [isMonospace]: narrow, wide and punctuation glyphs. */
     const val PROBE_CHARS = "iWm.l0_"
-
-    /** Nerd Fonts are a few MB; anything this big isn't a font worth copying into app storage. */
-    private const val MAX_FONT_BYTES = 50L * 1024 * 1024
 
     sealed interface ImportResult {
         data object Ok : ImportResult
@@ -48,11 +45,20 @@ object TerminalFont {
     private fun customFile(ctx: Context) = File(ctx.applicationContext.filesDir, "terminal/font.ttf")
 
     private fun prefs(ctx: Context) =
-        ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ctx.applicationContext.getSharedPreferences(TerminalPreferences.PREFS_NAME, Context.MODE_PRIVATE)
 
     /** Display name of the picked font, or null when the bundled one is in use. */
     fun customName(ctx: Context): String? = synchronized(commitLock) {
-        if (customFile(ctx).isFile) prefs(ctx).getString(KEY_CUSTOM_NAME, null) ?: "font.ttf" else null
+        if (customFile(ctx).isFile) {
+            prefs(ctx).getString(KEY_CUSTOM_NAME, null)
+                ?.let(SafFileHelper::sanitizeDisplayName)
+                ?.let { SafFileHelper.truncateCodePoints(it, SafFileHelper.MAX_DISPLAY_NAME_CHARS) }
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && it != "." && it != ".." }
+                ?: "font.ttf"
+        } else {
+            null
+        }
     }
 
     /** Returns the already-loaded typeface without touching disk, or null if not yet loaded. */
@@ -107,6 +113,7 @@ object TerminalFont {
     fun import(ctx: Context, uri: Uri, isCancelled: () -> Boolean = { false }): ImportResult {
         val appCtx = ctx.applicationContext
         val target = customFile(appCtx)
+        var resolvedName: String? = null
         return importStreamWithTypeface(
             target = target,
             openStream = { appCtx.contentResolver.openInputStream(uri) },
@@ -119,8 +126,21 @@ object TerminalFont {
                     ImportResult.NotMonospace to null
                 }
             },
+            beforeCommit = {
+                resolvedName = SafFileHelper.queryDisplayName(appCtx, uri)
+                    ?.let { SafFileHelper.truncateCodePoints(it, SafFileHelper.MAX_DISPLAY_NAME_CHARS) }
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+            },
             onCommit = {
-                prefs(appCtx).edit().putString(KEY_CUSTOM_NAME, displayName(appCtx, uri)).apply()
+                val editor = prefs(appCtx).edit()
+                val name = resolvedName
+                if (name != null) {
+                    editor.putString(KEY_CUSTOM_NAME, name)
+                } else {
+                    editor.remove(KEY_CUSTOM_NAME)
+                }
+                editor.apply()
             },
             isCancelled = isCancelled,
         )
@@ -144,6 +164,7 @@ object TerminalFont {
         target: File,
         openStream: () -> InputStream?,
         validate: (File) -> Pair<ImportResult, Typeface?>,
+        beforeCommit: () -> Unit = {},
         onCommit: () -> Unit,
         isCancelled: () -> Boolean = { false },
     ): ImportResult {
@@ -164,7 +185,7 @@ object TerminalFont {
                         val n = input.read(buffer)
                         if (n < 0) break
                         total += n
-                        if (total > MAX_FONT_BYTES) return ImportResult.Unreadable
+                        if (total > SafFileHelper.MAX_FONT_BYTES) return ImportResult.Unreadable
                         out.write(buffer, 0, n)
                     }
                 }
@@ -174,6 +195,8 @@ object TerminalFont {
             if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
             val (validation, typeface) = validate(temp)
             if (validation != ImportResult.Ok) return validation
+            if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
+            beforeCommit()
             synchronized(commitLock) {
                 if (isCancelled() || operationGen.get() != gen) return ImportResult.Unreadable
                 if (!temp.renameTo(target)) return ImportResult.Unreadable
@@ -206,10 +229,4 @@ object TerminalFont {
             _generation.value += 1
         }
     }
-
-    private fun displayName(ctx: Context, uri: Uri): String? = runCatching {
-        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        }
-    }.getOrNull()
 }

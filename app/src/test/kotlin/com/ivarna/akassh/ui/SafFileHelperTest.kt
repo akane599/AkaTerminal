@@ -1,7 +1,7 @@
 package com.ivarna.akassh.ui
 
 import android.content.ActivityNotFoundException
-import com.ivarna.akassh.ui.components.aka.SafFileHelper
+import com.ivarna.akassh.core.utils.SafFileHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -169,16 +169,32 @@ class SafFileHelperTest {
     }
 
     @Test
-    fun sanitizeDisplayName_stripsPathsAndControlChars() {
+    fun sanitizeDisplayName_stripsPathsControlAndBidiChars() {
         assertEquals("id_ed25519", SafFileHelper.sanitizeDisplayName("id_ed25519"))
         assertEquals("id_ed25519", SafFileHelper.sanitizeDisplayName("../../.ssh/id_ed25519"))
         assertEquals("key.pem", SafFileHelper.sanitizeDisplayName("C:\\Users\\akane\\key.pem"))
         assertEquals("mykey", SafFileHelper.sanitizeDisplayName("my\nkey\t"))
+        assertEquals("notes[31m.txt", SafFileHelper.sanitizeDisplayName("notes\u001b[31m\r\n.txt"))
+        assertEquals("invoicefdp.exe", SafFileHelper.sanitizeDisplayName("invoice\u202efdp.exe"))
+        assertEquals("safe.txt", SafFileHelper.sanitizeDisplayName("\ufeff\u2066safe\u2069\u200f\u061c.txt"))
+        assertEquals("tag.txt", SafFileHelper.sanitizeDisplayName("tag\uDB40\uDC01.txt"))
+        assertEquals("line.txt", SafFileHelper.sanitizeDisplayName("line\u2028\u2029.txt"))
         assertNull(SafFileHelper.sanitizeDisplayName(null))
         assertNull(SafFileHelper.sanitizeDisplayName(""))
         assertNull(SafFileHelper.sanitizeDisplayName("   "))
         assertNull(SafFileHelper.sanitizeDisplayName("."))
         assertNull(SafFileHelper.sanitizeDisplayName(".."))
+        assertNull(SafFileHelper.sanitizeDisplayName(".\u202e."))
+        assertNull(SafFileHelper.sanitizeDisplayName("\u001b\r\n\u202e"))
         assertNull(SafFileHelper.sanitizeDisplayName("bad\u0000name"))
+    }
+
+    @Test
+    fun truncateCodePoints_preservesSurrogatePairsAtBoundary() {
+        assertEquals("abc", SafFileHelper.truncateCodePoints("abc", 5))
+        assertEquals("abc", SafFileHelper.truncateCodePoints("abcdef", 3))
+        val emoji = "\uD83D\uDE00" // 2 UTF-16 code units
+        assertEquals("a", SafFileHelper.truncateCodePoints("a${emoji}z", 2))
+        assertEquals("a$emoji", SafFileHelper.truncateCodePoints("a${emoji}z", 3))
     }
 }

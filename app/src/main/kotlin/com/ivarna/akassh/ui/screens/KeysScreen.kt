@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.ivarna.akassh.R
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.KeyAlgorithm
 import com.ivarna.akassh.core.vault.KeyImportResult
 import com.ivarna.akassh.core.vault.SshKeyManager
@@ -50,7 +51,6 @@ import com.ivarna.akassh.ui.components.aka.AkaDialog
 import com.ivarna.akassh.ui.components.aka.AkaSegments
 import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.MarkState
-import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.StatusMark
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile

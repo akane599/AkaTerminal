@@ -32,13 +32,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.terminal.TerminalFont
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
-import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.SectionLabel
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile
@@ -170,6 +171,8 @@ private fun FontTile(vaultAccessGate: VaultAccessGate) {
                 ?: stringResource(R.string.terminal_settings_font_bundled),
             style = CodeStyle,
             color = MaterialTheme.colorScheme.secondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
         // Stacked: two labelled buttons side by side don't fit a 360dp phone.
         AkaButton(

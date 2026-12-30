@@ -1,6 +1,7 @@
-package com.ivarna.akassh.ui.components.aka
+package com.ivarna.akassh.core.utils
 
 import android.content.ActivityNotFoundException
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -8,10 +9,16 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 
+/** Metadata queried from a SAF document provider via [SafFileHelper.queryDisplayNameAndSize]. */
+data class SafFileMetadata(
+    val displayName: String?,
+    val sizeBytes: Long,
+)
+
 /**
  * Shared Storage Access Framework (SAF) helpers for launching document pickers safely,
  * reading bounded UTF-8 text streams without loading oversized or binary files into memory,
- * and querying sanitized display names.
+ * and querying sanitized display names and sizes.
  */
 object SafFileHelper {
 
@@ -23,6 +30,9 @@ object SafFileHelper {
 
     /** Upper bound for custom terminal font files copied into app storage. */
     const val MAX_FONT_BYTES: Long = 50L * 1024 * 1024
+
+    /** Upper bound for persisted/displayed SAF filenames. */
+    const val MAX_DISPLAY_NAME_CHARS: Int = 255
 
     private const val READ_CHUNK_BYTES: Int = 8 * 1024
 
@@ -99,8 +109,15 @@ object SafFileHelper {
      * Queries [OpenableColumns.DISPLAY_NAME] for [uri] using `getColumnIndex` and returns a
      * sanitized leaf file name, or `null` if unavailable or invalid.
      */
-    fun queryDisplayName(context: Context, uri: Uri): String? = try {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+    fun queryDisplayName(context: Context, uri: Uri): String? =
+        queryDisplayName(context.contentResolver, uri)
+
+    /**
+     * Queries [OpenableColumns.DISPLAY_NAME] for [uri] via [resolver] using `getColumnIndex` and
+     * returns a sanitized leaf file name, or `null` if unavailable or invalid.
+     */
+    fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? = try {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (!cursor.moveToFirst()) return null
             val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (index < 0 || cursor.isNull(index)) return null
@@ -110,11 +127,83 @@ object SafFileHelper {
         null
     }
 
-    /** Strips directory prefixes, NUL bytes, and control characters from an untrusted display name. */
+    /**
+     * Queries [OpenableColumns.DISPLAY_NAME] and [OpenableColumns.SIZE] for [uri] using
+     * `getColumnIndex` and null guards. Returns a sanitized leaf display name (or `null`) and a
+     * non-negative byte size (or `-1L` when unavailable).
+     */
+    fun queryDisplayNameAndSize(resolver: ContentResolver, uri: Uri): SafFileMetadata {
+        var name: String? = null
+        var size = -1L
+        try {
+            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            resolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                        name = sanitizeDisplayName(cursor.getString(nameIndex))
+                    }
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        size = cursor.getLong(sizeIndex).takeIf { it >= 0L } ?: -1L
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Content providers can throw SecurityException or provider-specific errors.
+        }
+        return SafFileMetadata(displayName = name, sizeBytes = size)
+    }
+
+    /**
+     * True when [codePoint] is an ISO control character, a Unicode format/BiDi character
+     * (`\p{Cf}`), or a Unicode line/paragraph separator.
+     */
+    internal fun isDisallowedNameCodePoint(codePoint: Int): Boolean {
+        if (Character.isISOControl(codePoint)) return true
+        return when (Character.getType(codePoint).toByte()) {
+            Character.FORMAT,
+            Character.LINE_SEPARATOR,
+            Character.PARAGRAPH_SEPARATOR,
+            -> true
+            else -> false
+        }
+    }
+
+    /** True when [value] contains any code point rejected by [isDisallowedNameCodePoint]. */
+    internal fun containsDisallowedNameChars(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            val cp = value.codePointAt(i)
+            if (isDisallowedNameCodePoint(cp)) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
+    /** Truncates [value] to at most [maxChars] UTF-16 code units without splitting a surrogate pair. */
+    internal fun truncateCodePoints(value: String, maxChars: Int): String {
+        require(maxChars >= 0) { "maxChars must be non-negative" }
+        if (value.length <= maxChars) return value
+        val end = if (maxChars > 0 && value[maxChars - 1].isHighSurrogate()) maxChars - 1 else maxChars
+        return value.substring(0, end)
+    }
+
+    /** Strips directory prefixes, NUL bytes, ISO control chars, and Unicode BiDi/format chars. */
     internal fun sanitizeDisplayName(raw: String?): String? {
         if (raw.isNullOrEmpty() || '\u0000' in raw) return null
         val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
-        val cleaned = leaf.filter { !it.isISOControl() }.trim()
+        val cleaned = buildString(leaf.length) {
+            var i = 0
+            while (i < leaf.length) {
+                val cp = leaf.codePointAt(i)
+                val count = Character.charCount(cp)
+                if (!isDisallowedNameCodePoint(cp)) {
+                    append(leaf, i, i + count)
+                }
+                i += count
+            }
+        }.trim()
         if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return null
         return cleaned
     }

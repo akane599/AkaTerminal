@@ -1191,6 +1191,40 @@ class SftpTransferManagerTest {
         }
     }
 
+    @Test
+    fun sanitizeSftpUploadName_stripsControlAndBidiChars_andSftpNameProblemRejectsThem() {
+        assertEquals("notes[31m.txt", sanitizeSftpUploadName("notes\u001b[31m\r\n.txt", null))
+        assertEquals("ab.txt", sanitizeSftpUploadName("a\u007f\u009bb.txt", null))
+        assertEquals("invoicefdp.exe", sanitizeSftpUploadName("invoice\u202efdp.exe", null))
+        assertEquals("taga.txt", sanitizeSftpUploadName("\ufefftag\u2066a\u2069\u200f.txt", null))
+        assertEquals("line.txt", sanitizeSftpUploadName("line\u2028\u2029.txt", null))
+        assertEquals("upload", sanitizeSftpUploadName("\u001b\r\n\u202e", null))
+        assertEquals("upload", sanitizeSftpUploadName(".\u202e.", null))
+        assertEquals("report.pdf", sanitizeSftpUploadName(null, "primary:dir/sub/report\u001b\r\n.pdf"))
+
+        val rejectedNames = listOf(
+            "notes\u001b[31m.txt",
+            "line1\nline2.txt",
+            "line1\rline2.txt",
+            "tab\tname.txt",
+            "del\u007fname.txt",
+            "c1\u009bname.txt",
+            "invoice\u202efdp.exe",
+            "iso\u2066name\u2069.txt",
+            "mark\u200fname.txt",
+            "alm\u061cname.txt",
+            "bom\ufeffname.txt",
+            "sep\u2028name.txt",
+            "para\u2029name.txt",
+            "sup\uDB40\uDC01name.txt",
+        )
+        for (bad in rejectedNames) {
+            assertNotNull("sftpNameProblem must reject disallowed chars in $bad", sftpNameProblem(bad))
+        }
+        assertNull(sftpNameProblem("report-2026.txt"))
+        assertNull(sftpNameProblem("café 茜色.log"))
+    }
+
     private suspend fun openFakeSession(
         dispatcher: CoroutineDispatcher,
         cleanupScope: CoroutineScope,

@@ -5,7 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultAccessGate
 import kotlinx.coroutines.CancellationException
@@ -560,22 +560,10 @@ class SftpTransferManager internal constructor(
     }
 
     private fun describe(resolver: ContentResolver, uri: Uri): SftpUploadSource {
-        var name: String? = null
-        var size = -1L
-        runCatching {
-            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-            resolver.query(uri, columns, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameColumn >= 0) name = cursor.getString(nameColumn)
-                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
-                }
-            }
-        }
+        val meta = SafFileHelper.queryDisplayNameAndSize(resolver, uri)
         // The name comes from another app: it must not lead out of the folder.
-        val safeName = sanitizeSftpUploadName(name, uri.lastPathSegment)
-        return SftpUploadSource(uri, safeName, size)
+        val safeName = sanitizeSftpUploadName(meta.displayName, uri.lastPathSegment)
+        return SftpUploadSource(uri, safeName, meta.sizeBytes)
     }
 
     private companion object {
@@ -584,10 +572,8 @@ class SftpTransferManager internal constructor(
 }
 
 internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String {
-    val raw = (displayName ?: lastPathSegment).orEmpty()
-    if ('\u0000' in raw) return "upload"
-    val safeName = raw.substringAfterLast('/').substringAfterLast('\\')
-    return safeName.takeIf { sftpNameProblem(it) == null } ?: "upload"
+    val safeName = SafFileHelper.sanitizeDisplayName(displayName ?: lastPathSegment)
+    return safeName?.takeIf { sftpNameProblem(it) == null } ?: "upload"
 }
 
 /** Why [name] can't be the name of a file, or null if it can. */
@@ -595,6 +581,7 @@ internal fun sftpNameProblem(name: String): String? = when {
     name.isBlank() -> "Enter a name"
     '/' in name || '\\' in name -> "A name can't contain / or \\"
     '\u0000' in name -> "A name can't contain NUL"
+    SafFileHelper.containsDisallowedNameChars(name) -> "A name can't contain control characters"
     name == "." || name == ".." -> "This name is reserved"
     else -> null
 }

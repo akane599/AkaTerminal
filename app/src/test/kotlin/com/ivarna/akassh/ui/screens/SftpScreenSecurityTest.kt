@@ -16,6 +16,8 @@ import com.ivarna.akassh.core.sftp.SftpSession
 import com.ivarna.akassh.core.sftp.SftpSort
 import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.sftp.SftpUploadSource
+import com.ivarna.akassh.core.sftp.sanitizeSftpUploadName
+import com.ivarna.akassh.core.sftp.sftpNameProblem
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeLease
 import com.ivarna.akassh.core.ssh.FakeLookup
@@ -245,6 +247,30 @@ class SftpScreenSecurityTest {
         assertNotNull(sftpNameProblem(".."))
         assertNotNull(sftpNameProblem("   "))
         assertNull(sftpNameProblem("report-2026.txt"))
+    }
+
+    // ARCH-002
+
+    @Test
+    fun sftpScreen_usesSharedSafFileHelperWithoutLocalPickOrForwardingShims() {
+        val sftpSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/SftpScreen.kt").readText()
+        assertFalse(
+            "SftpScreen must not keep local pick() wrapper duplicating SafFileHelper.launchSafPicker",
+            sftpSrc.contains("fun pick("),
+        )
+        assertFalse(
+            "SftpScreen must not keep forwarding shim for sanitizeSftpUploadName",
+            sftpSrc.contains("internal fun sanitizeSftpUploadName("),
+        )
+        assertFalse(
+            "SftpScreen must not keep forwarding shim for sftpNameProblem",
+            sftpSrc.contains("internal fun sftpNameProblem("),
+        )
+        assertTrue(
+            "SftpScreen must launch SAF pickers through core.utils.SafFileHelper",
+            sftpSrc.contains("import com.ivarna.akassh.core.utils.SafFileHelper") &&
+                sftpSrc.contains("SafFileHelper.launchSafPicker("),
+        )
     }
 
     // SEC-015

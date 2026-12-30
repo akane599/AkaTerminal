@@ -1,6 +1,5 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
 import android.widget.Toast
@@ -120,8 +119,10 @@ import com.ivarna.akassh.core.sftp.SftpTransferEvent
 import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.sftp.SftpTransferState
 import com.ivarna.akassh.core.sftp.SftpUploadSource
+import com.ivarna.akassh.core.sftp.sftpNameProblem
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultAccessGate
@@ -539,14 +540,7 @@ internal class SftpBrowser(
     }
 }
 
-internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String =
-    com.ivarna.akassh.core.sftp.sanitizeSftpUploadName(displayName, lastPathSegment)
-
 private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
-
-/** Why [name] can't be the name of a file, or null if it can. */
-internal fun sftpNameProblem(name: String): String? =
-    com.ivarna.akassh.core.sftp.sftpNameProblem(name)
 
 private val SFTP_SIZE_UNITS = listOf("KB", "MB", "GB", "TB")
 
@@ -693,13 +687,6 @@ private fun SftpBrowserContent(
             browser.upload(uris, dir)
         }
     }
-    fun pick(launch: () -> Unit) {
-        try {
-            launch()
-        } catch (_: ActivityNotFoundException) {
-            browser.say("This device has no file picker")
-        }
-    }
 
     BackHandler {
         if (browser.phase != SftpPhase.Ready || !browser.goBack()) onBack()
@@ -727,7 +714,10 @@ private fun SftpBrowserContent(
                     onNewFolder = { isNamingFolder = true },
                     onUpload = {
                         uploadDir = browser.path
-                        pick { uploadPicker.launch(arrayOf("*/*")) }
+                        SafFileHelper.launchSafPicker(
+                            launch = { uploadPicker.launch(arrayOf("*/*")) },
+                            onActivityNotFound = { browser.say("This device has no file picker") },
+                        )
                     },
                     onSort = { browser.sortBy(it) },
                     onToggleHidden = { browser.toggleHidden() },
@@ -788,7 +778,10 @@ private fun SftpBrowserContent(
             onOpen = { browser.open(entry.path) },
             onDownload = {
                 downloadPath = entry.path
-                pick { downloadPicker.launch(entry.name) }
+                SafFileHelper.launchSafPicker(
+                    launch = { downloadPicker.launch(entry.name) },
+                    onActivityNotFound = { browser.say("This device has no file picker") },
+                )
             },
             onPreview = { browser.openPreview(entry) },
             onRename = { renaming = entry },
