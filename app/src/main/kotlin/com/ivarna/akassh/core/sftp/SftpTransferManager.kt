@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -104,7 +105,7 @@ class SftpTransferManager internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val beginTransfer: () -> Unit = {},
     private val endTransfer: () -> Unit = {},
-    private val isOverwriteAllowed: () -> Boolean = { true },
+    private val isTransferAllowed: VaultAccessGate = VaultAccessGate { true },
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
     private val progressIntervalMs: Long = PROGRESS_INTERVAL_MS,
 ) {
@@ -112,13 +113,13 @@ class SftpTransferManager internal constructor(
         scope: CoroutineScope,
         beginTransfer: () -> Unit,
         endTransfer: () -> Unit,
-        isOverwriteAllowed: () -> Boolean = { true },
+        isTransferAllowed: VaultAccessGate = VaultAccessGate { true },
     ) : this(
         scope = scope,
         ioDispatcher = Dispatchers.IO,
         beginTransfer = beginTransfer,
         endTransfer = endTransfer,
-        isOverwriteAllowed = isOverwriteAllowed,
+        isTransferAllowed = isTransferAllowed,
     )
 
     private val _transferState = MutableStateFlow<SftpTransferState?>(null)
@@ -181,6 +182,9 @@ class SftpTransferManager internal constructor(
             var isComplete = false
             try {
                 withTransferSession(openSession) { session ->
+                    if (!isTransferAllowed.isVaultAccessible()) {
+                        throw CancellationException("Transfer cancelled: vault locked")
+                    }
                     trackActiveTransfer {
                         openOutput().use { output ->
                             isWritten = true
@@ -246,6 +250,9 @@ class SftpTransferManager internal constructor(
                 files - taken.toSet()
             }
             if (chosen.isEmpty()) return@withTransferSession "Nothing uploaded"
+            if (!isTransferAllowed.isVaultAccessible()) {
+                throw CancellationException("Transfer cancelled: vault locked")
+            }
             trackActiveTransfer {
                 chosen.forEachIndexed { index, file ->
                     reporter.reset()
@@ -334,6 +341,15 @@ class SftpTransferManager internal constructor(
         val transferId: Long
         val job: Job
         synchronized(lock) {
+            if (!isTransferAllowed.isVaultAccessible()) {
+                _events.tryEmit(
+                    SftpTransferEvent.Rejected(
+                        hostId = initial.hostId,
+                        message = "Unlock the vault to transfer files",
+                    ),
+                )
+                return false
+            }
             if (_transferState.value != null) {
                 _events.tryEmit(
                     SftpTransferEvent.Rejected(
@@ -446,7 +462,10 @@ class SftpTransferManager internal constructor(
             canSkip = taken.size < all.size,
         )
         synchronized(lock) {
-            if (activeTransferId != transferId || _transferState.value?.isCancelling == true || !isOverwriteAllowed()) {
+            if (activeTransferId != transferId ||
+                _transferState.value?.isCancelling == true ||
+                !isTransferAllowed.isVaultAccessible()
+            ) {
                 throw CancellationException("Overwrite prompt cancelled")
             }
             _overwritePrompt.value = prompt

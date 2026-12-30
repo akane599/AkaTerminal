@@ -339,4 +339,42 @@ class AppRuntimeWiringRobolectricTest {
             com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, false)
         }
     }
+
+    @Test
+    fun sftpTransfer_preOnStartAfterSleepGrace_isRejectedWithoutStartingSessionOrDeferringAutoLock() {
+        com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, true)
+        try {
+            runBlocking { AppRuntime.vault.unlock() }
+            ShadowLooper.idleMainLooper()
+
+            // Simulate SAF picker launch (onStop -> onBackground) followed by >= 30s sleep,
+            // where onActivityResult runs before MainActivity.onStart() calls onForeground() (API 26-30).
+            AppRuntime.vaultAutoLock.onBackground()
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(35))
+
+            var openSessionCalled = false
+            val started = AppRuntime.sftpTransfers.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/secret.txt",
+                openSession = {
+                    openSessionCalled = true
+                    error("Must not dial SSH after auto-lock grace expired")
+                },
+                openOutput = { java.io.ByteArrayOutputStream() },
+            )
+            assertFalse("Transfer callback after grace expiry must be rejected before onStart", started)
+            assertFalse("openSession must not run after grace expiry", openSessionCalled)
+            assertEquals(0, AppRuntime.activeSftpTransferCount)
+
+            // Subsequent onStart -> onForeground locks the vault immediately instead of deferring.
+            AppRuntime.vaultAutoLock.onForeground()
+            assertTrue(
+                "Vault must lock on foreground return when grace expired",
+                AppRuntime.vault.state.value is VaultState.Locked,
+            )
+        } finally {
+            com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, false)
+        }
+    }
 }

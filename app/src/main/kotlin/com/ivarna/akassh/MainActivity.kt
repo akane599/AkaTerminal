@@ -479,6 +479,7 @@ private fun AkaSshRoot(
                                 connectOptions = AppRuntime::connectOptions,
                                 transferManager = sftpTransfers,
                                 onBack = { closeSftp() },
+                                vaultAccessGate = AppRuntime.vaultAccessGate,
                                 isCovered = isCovered,
                             )
                         }
@@ -486,6 +487,7 @@ private fun AkaSshRoot(
 
                     AppScreen.SETTINGS_TERMINAL -> TerminalSettingsScreen(
                         onBack = { currentScreen = AppScreen.SETTINGS },
+                        vaultAccessGate = AppRuntime.vaultAccessGate,
                     )
 
                     AppScreen.SETTINGS_KNOWN_HOSTS -> KnownHostsScreen(

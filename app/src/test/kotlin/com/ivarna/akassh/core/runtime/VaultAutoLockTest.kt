@@ -142,4 +142,39 @@ class VaultAutoLockTest {
         assertEquals(0, locks)
         assertFalse(autoLock.isUnlockDue.value)
     }
+
+    @Test
+    fun `isLockedOrGraceExpired reports grace expiry synchronously before onForeground or timer`() = runTest {
+        var lockEnabled = true
+        val autoLock = VaultAutoLock(
+            scope = backgroundScope,
+            activeTransfers = transfers,
+            lockVault = { locks++ },
+            graceMs = 30_000,
+            elapsedRealtimeMs = { testScheduler.currentTime + sleptMs },
+            isLockEnabled = { lockEnabled },
+        )
+
+        assertFalse(autoLock.isLockedOrGraceExpired())
+        autoLock.onBackground()
+        sleptMs = 29_999
+        assertFalse("Within grace window must remain accessible", autoLock.isLockedOrGraceExpired())
+
+        sleptMs = 30_000
+        assertTrue(
+            "Elapsed sleep >= graceMs must report locked synchronously before onForeground runs",
+            autoLock.isLockedOrGraceExpired(),
+        )
+
+        lockEnabled = false
+        assertFalse("Disabled app lock must not report grace expired", autoLock.isLockedOrGraceExpired())
+
+        lockEnabled = true
+        transfers.value = 1
+        autoLock.onForeground()
+        assertTrue("Active transfer keeping vault covered must report locked/due", autoLock.isLockedOrGraceExpired())
+
+        autoLock.onAuthenticated()
+        assertFalse(autoLock.isLockedOrGraceExpired())
+    }
 }

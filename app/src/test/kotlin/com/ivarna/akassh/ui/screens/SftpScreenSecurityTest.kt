@@ -251,6 +251,16 @@ class SftpScreenSecurityTest {
         assertFalse(isSftpTopBarMenuExpanded(isMenuOpen = false, isCovered = true))
     }
 
+    // SEC-012
+
+    @Test
+    fun `SAF transfer callbacks require uncovered screen and accessible vault`() {
+        assertTrue(canDispatchSafTransfer(isCovered = false, vaultAccessGate = { true }))
+        assertFalse(canDispatchSafTransfer(isCovered = true, vaultAccessGate = { true }))
+        assertFalse(canDispatchSafTransfer(isCovered = false, vaultAccessGate = { false }))
+        assertFalse(canDispatchSafTransfer(isCovered = true, vaultAccessGate = { false }))
+    }
+
     // SEC-006
 
     @Test

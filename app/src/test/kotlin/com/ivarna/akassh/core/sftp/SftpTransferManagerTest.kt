@@ -72,7 +72,9 @@ class SftpTransferManagerTest {
                 elapsedRealtimeMs = { clock.addAndGet(200L) },
             )
             val events = mutableListOf<SftpTransferEvent>()
-            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+            val collector = launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                manager.events.collect { events += it }
+            }
             val observedStates = mutableListOf<SftpTransferState?>()
             val stateCollector = launch(dispatcher) { manager.transferState.collect { observedStates += it } }
             val output = ByteArrayOutputStream()
@@ -129,7 +131,9 @@ class SftpTransferManagerTest {
                 elapsedRealtimeMs = { 0L },
             )
             val events = mutableListOf<SftpTransferEvent>()
-            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+            val collector = launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                manager.events.collect { events += it }
+            }
 
             val started = manager.uploadSources(
                 hostId = "web",
@@ -344,7 +348,9 @@ class SftpTransferManagerTest {
                 elapsedRealtimeMs = { 0L },
             )
             val events = mutableListOf<SftpTransferEvent>()
-            val collector = launch(dispatcher) { manager.events.collect { events += it } }
+            val collector = launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                manager.events.collect { events += it }
+            }
 
             manager.uploadSources(
                 hostId = "web",
@@ -547,7 +553,7 @@ class SftpTransferManagerTest {
                 ioDispatcher = dispatcher,
                 beginTransfer = { begins.incrementAndGet() },
                 endTransfer = { ends.incrementAndGet() },
-                isOverwriteAllowed = { overwriteAllowed.get() },
+                isTransferAllowed = { overwriteAllowed.get() },
                 elapsedRealtimeMs = { 0L },
             )
 
@@ -830,6 +836,77 @@ class SftpTransferManagerTest {
             assertEquals(0, activeTransfers.get())
             assertArrayEquals(payload, output.toByteArray())
             assertNull(manager.transferState.value)
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun startTransfer_rejectedWhenLockedOrGraceExpired() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val activeTransfers = AtomicInteger(0)
+            var openSessionCalled = false
+            var deleteTargetCalled = false
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                beginTransfer = { activeTransfers.incrementAndGet() },
+                endTransfer = { activeTransfers.decrementAndGet() },
+                isTransferAllowed = { false },
+                elapsedRealtimeMs = { 0L },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                manager.events.collect { events += it }
+            }
+
+            val downloadStarted = manager.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/secret.txt",
+                openSession = {
+                    openSessionCalled = true
+                    openFakeSession(dispatcher, runtimeScope, FakeSftpChannel())
+                },
+                openOutput = { ByteArrayOutputStream() },
+                isTargetEmpty = { true },
+                deleteTarget = { deleteTargetCalled = true },
+            )
+            advanceUntilIdle()
+
+            assertFalse("Download must be rejected when vault access is denied", downloadStarted)
+            assertFalse("openSession must not be called when transfer is rejected", openSessionCalled)
+            assertFalse("Empty SAF target must not be deleted when transfer never started", deleteTargetCalled)
+            assertEquals(0, activeTransfers.get())
+            assertNull(manager.transferState.value)
+
+            val uploadStarted = manager.uploadSources(
+                hostId = "web",
+                hostTitle = "web",
+                dir = "/remote",
+                openSession = {
+                    openSessionCalled = true
+                    openFakeSession(dispatcher, runtimeScope, FakeSftpChannel())
+                },
+                resolveSources = { listOf(SftpUploadSource(null, "new.txt", 3L)) },
+                openInput = { ByteArrayInputStream("abc".toByteArray()) },
+            )
+            advanceUntilIdle()
+
+            assertFalse("Upload must be rejected when vault access is denied", uploadStarted)
+            assertFalse("openSession must not be called for rejected upload", openSessionCalled)
+            assertEquals(0, activeTransfers.get())
+            assertNull(manager.transferState.value)
+            assertEquals(
+                listOf(
+                    SftpTransferEvent.Rejected("web", "Unlock the vault to transfer files"),
+                    SftpTransferEvent.Rejected("web", "Unlock the vault to transfer files"),
+                ),
+                events,
+            )
+            collector.cancel()
         } finally {
             runtimeScope.cancel()
         }

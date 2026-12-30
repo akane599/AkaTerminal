@@ -123,9 +123,7 @@ object AppRuntime {
             scope = scope,
             beginTransfer = ::beginSftpTransfer,
             endTransfer = ::endSftpTransfer,
-            isOverwriteAllowed = {
-                vault.state.value is VaultState.Unlocked && !vaultAutoLock.isUnlockDue.value
-            },
+            isTransferAllowed = vaultAccessGate,
         )
         sessions = SessionRegistry(
             vault = vault,

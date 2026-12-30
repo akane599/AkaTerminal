@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.semantics
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.terminal.TerminalFont
 import com.ivarna.akassh.core.utils.TerminalPreferences
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
 import com.ivarna.akassh.ui.components.aka.SafFileHelper
@@ -65,6 +66,7 @@ private val FontMimeTypes = arrayOf(
 fun TerminalSettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    vaultAccessGate: VaultAccessGate = VaultAccessGate { true },
 ) {
     val context = LocalContext.current
     var extraKeys by remember { mutableStateOf(TerminalPreferences.isExtraKeysEnabled(context)) }
@@ -74,7 +76,7 @@ fun TerminalSettingsScreen(
         SettingsPageColumn(padding) {
             SectionLabel("Text")
             FontSizeTile()
-            FontTile()
+            FontTile(vaultAccessGate = vaultAccessGate)
 
             SectionLabel("Keyboard")
             SettingsPageSwitchRow(
@@ -134,14 +136,14 @@ private fun FontSizeTile() {
 }
 
 @Composable
-private fun FontTile() {
+private fun FontTile(vaultAccessGate: VaultAccessGate) {
     val context = LocalContext.current
     val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
     var customFont by remember { mutableStateOf(TerminalFont.customName(appContext)) }
     var isBusy by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || !vaultAccessGate.isVaultAccessible()) return@rememberLauncherForActivityResult
         isBusy = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {

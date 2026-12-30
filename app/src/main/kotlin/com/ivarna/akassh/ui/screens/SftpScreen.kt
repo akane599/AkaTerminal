@@ -125,6 +125,7 @@ import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
 import com.ivarna.akassh.ui.components.aka.AkaRow
@@ -175,6 +176,7 @@ fun SftpScreen(
     transferManager: SftpTransferManager,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    vaultAccessGate: VaultAccessGate = VaultAccessGate { true },
     isCovered: Boolean = false,
 ) {
     // Another host starts from scratch, with the old one's browsing session closed.
@@ -215,7 +217,7 @@ fun SftpScreen(
             }
         }
         DisposableEffect(browser) { onDispose { browser.close() } }
-        SftpBrowserContent(browser, isCovered, onBack, modifier)
+        SftpBrowserContent(browser, vaultAccessGate, isCovered, onBack, modifier)
     }
 }
 
@@ -509,9 +511,13 @@ private fun sftpDetails(entry: RemoteFileEntry): String = listOfNotNull(
     if (entry.modifiedEpochSec > 0) sftpDateLabel(entry.modifiedEpochSec) else null,
 ).joinToString(" · ")
 
+internal fun canDispatchSafTransfer(isCovered: Boolean, vaultAccessGate: VaultAccessGate): Boolean =
+    !isCovered && vaultAccessGate.isVaultAccessible()
+
 @Composable
 private fun SftpBrowserContent(
     browser: SftpBrowser,
+    vaultAccessGate: VaultAccessGate,
     isCovered: Boolean,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -529,12 +535,16 @@ private fun SftpBrowserContent(
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val path = downloadPath
         downloadPath = null
-        if (uri != null && path != null) browser.download(path, uri)
+        if (uri != null && path != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+            browser.download(path, uri)
+        }
     }
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val dir = uploadDir
         uploadDir = null
-        if (dir != null) browser.upload(uris, dir)
+        if (dir != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+            browser.upload(uris, dir)
+        }
     }
     fun pick(launch: () -> Unit) {
         try {
