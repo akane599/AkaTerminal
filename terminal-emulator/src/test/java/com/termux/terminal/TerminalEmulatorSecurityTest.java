@@ -1139,4 +1139,19 @@ public class TerminalEmulatorSecurityTest {
         assertFalse("Excess 33rd DECSET param must not merge into 1000 (mouse tracking)",
             decsetEmu.isMouseTrackingActive());
     }
+
+    @Test
+    public void dec1003_reportsDrags_and1000DoesNot() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        feed(emu, "\u001b[?1003h\u001b[?1006h");
+        emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, 3, 4, true);
+        assertEquals("\u001b[<32;3;4M", out.joinedWrites());
+
+        out.writes.clear();
+        feed(emu, "\u001b[?1000h");
+        emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, 3, 4, true);
+        assertEquals("", out.joinedWrites());
+    }
 }

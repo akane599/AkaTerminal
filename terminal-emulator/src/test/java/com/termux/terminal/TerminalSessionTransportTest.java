@@ -495,8 +495,10 @@ public class TerminalSessionTransportTest {
         transport.receive("\u001b[?2026h\r\nhung-frame");
         mainThread.runMessages(session);
         assertEquals(0, client.textChanges);
-        mainThread.runDelayed();
-        assertEquals(1, client.textChanges);
+        mainThread.advance(99);
+        assertEquals(0, client.textChanges);
+        mainThread.advance(1);
+        assertEquals("Output may stay hidden for 100 ms, not longer", 1, client.textChanges);
         assertTrue(screenText().contains("hung-frame"));
     }
 
@@ -558,6 +560,10 @@ public class TerminalSessionTransportTest {
     }
 
     private String screenText() {
+        return screenText(session);
+    }
+
+    private static String screenText(TerminalSession session) {
         return session.getEmulator().getScreen().getTranscriptText().trim();
     }
 
@@ -646,8 +652,12 @@ public class TerminalSessionTransportTest {
         private record Sent(int what, int exitCode, String reason) {
         }
 
+        private record Delayed(Runnable task, long dueMs) {
+        }
+
         private final BlockingQueue<Sent> messages = new LinkedBlockingQueue<>();
-        private final List<Runnable> delayed = new ArrayList<>();
+        private final List<Delayed> delayed = new ArrayList<>();
+        long nowMs;
 
         @Override
         public void send(int what, int exitCode, String reason) {
@@ -656,12 +666,12 @@ public class TerminalSessionTransportTest {
 
         @Override
         public void postDelayed(Runnable task, long delayMs) {
-            delayed.add(task);
+            delayed.add(new Delayed(task, nowMs + delayMs));
         }
 
         @Override
         public void cancel(Runnable task) {
-            delayed.remove(task);
+            delayed.removeIf(entry -> entry.task == task);
         }
 
         void runMessages(TerminalSession session) {
@@ -681,9 +691,18 @@ public class TerminalSessionTransportTest {
         }
 
         void runDelayed() {
-            List<Runnable> due = new ArrayList<>(delayed);
+            List<Delayed> due = new ArrayList<>(delayed);
             delayed.clear();
-            due.forEach(Runnable::run);
+            due.forEach(entry -> entry.task.run());
+        }
+
+        /** Moves the clock on and runs what is due by then. */
+        void advance(long ms) {
+            nowMs += ms;
+            List<Delayed> due = new ArrayList<>(delayed);
+            due.removeIf(entry -> entry.dueMs > nowMs);
+            delayed.removeAll(due);
+            due.forEach(entry -> entry.task.run());
         }
 
         boolean awaitMessage() throws InterruptedException {
