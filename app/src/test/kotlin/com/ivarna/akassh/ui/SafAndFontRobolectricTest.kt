@@ -163,6 +163,39 @@ class SafAndFontRobolectricTest {
         assertNull(TerminalFont.customName(app))
     }
 
+    @Test
+    fun terminalFont_import_retainsValidatedTypefaceInCacheWithoutReStat() {
+        val fontBytes = app.assets.open("fonts/font.ttf").use { it.readBytes() }
+        val fontUri = uriFor("bundled-copy.ttf")
+        Shadows.shadowOf(app.contentResolver).registerInputStream(fontUri, ByteArrayInputStream(fontBytes))
+
+        val genBefore = TerminalFont.generation.value
+        val result = TerminalFont.import(app, fontUri)
+        assertEquals(TerminalFont.ImportResult.Ok, result)
+        assertEquals(genBefore + 1, TerminalFont.generation.value)
+
+        // The validated Typeface is retained directly in cache on import (not cleared to null),
+        // so load() returns it directly without re-stat()ing or re-parsing filesDir/terminal/font.ttf.
+        val cachedAfterImport = TerminalFont.cached()
+        assertTrue("Expected validated Typeface to be cached immediately after import", cachedAfterImport != null)
+        val cachedBeforeDelete = TerminalFont.load(app)
+        assertTrue(cachedAfterImport === cachedBeforeDelete)
+
+        val diskFile = File(app.filesDir, "terminal/font.ttf")
+        assertTrue(diskFile.isFile)
+        assertTrue(diskFile.delete())
+
+        val loadedAfterDiskChange = TerminalFont.load(app)
+        assertTrue(
+            "TerminalFont.load must serve the cached Typeface without re-stat()ing disk",
+            cachedBeforeDelete === loadedAfterDiskChange,
+        )
+
+        TerminalFont.reset(app)
+        assertNull(TerminalFont.cached())
+        assertEquals(genBefore + 2, TerminalFont.generation.value)
+    }
+
     /** Streams [totalBytes] deterministic non-zero bytes without allocating a large buffer in memory. */
     private fun syntheticSizedStream(totalBytes: Long): InputStream = object : InputStream() {
         private var remaining = totalBytes

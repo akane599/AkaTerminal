@@ -214,6 +214,17 @@ fun TerminalScreen(
     var accelerateKeys by remember { mutableStateOf(TerminalPreferences.isKeyRepeatAccelerated(context)) }
     var terminalViewRef by remember { mutableStateOf<TerminalView?>(null) }
     val style = remember { AppliedTerminalStyle() }
+    val fontGeneration by TerminalFont.generation.collectAsState()
+    var terminalTypeface by remember { mutableStateOf(TerminalFont.cached() ?: Typeface.MONOSPACE) }
+    LaunchedEffect(fontGeneration) {
+        val cached = TerminalFont.cached()
+        if (cached != null) {
+            terminalTypeface = cached
+        } else {
+            val appCtx = context.applicationContext
+            terminalTypeface = withContext(Dispatchers.IO) { TerminalFont.load(appCtx) }
+        }
+    }
     // Links listed by the clipboard menu's "Open a link…"; null = dialog closed.
     var linkChoices by remember { mutableStateOf<List<String>?>(null) }
     var linksJob by remember { mutableStateOf<Job?>(null) }
@@ -228,7 +239,7 @@ fun TerminalScreen(
                 fontSize = TerminalPreferences.getFontSize(context)
                 showExtraKeys = TerminalPreferences.isExtraKeysEnabled(context)
                 accelerateKeys = TerminalPreferences.isKeyRepeatAccelerated(context)
-                terminalViewRef?.let { style.apply(it, fontSize) }
+                terminalViewRef?.let { style.apply(it, fontSize, terminalTypeface) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -355,7 +366,7 @@ fun TerminalScreen(
                     AndroidView(
                         factory = { ctx ->
                             TerminalView(ctx, null).apply {
-                                style.apply(this, fontSize)
+                                style.apply(this, fontSize, terminalTypeface)
                                 setTerminalViewClient(
                                     AkaTerminalViewClient(
                                         view = this,
@@ -364,7 +375,7 @@ fun TerminalScreen(
                                         onFontSize = { size ->
                                             fontSize = size
                                             TerminalPreferences.setFontSize(ctx, size)
-                                            style.apply(this, size)
+                                            style.apply(this, size, terminalTypeface)
                                         },
                                         onLinkTap = { url -> pendingLink = url },
                                     ),
@@ -374,7 +385,7 @@ fun TerminalScreen(
                             }
                         },
                         update = { view ->
-                            style.apply(view, fontSize)
+                            style.apply(view, fontSize, terminalTypeface)
                             // Only for a session the view doesn't show yet: attaching takes the focus.
                             if (activeTerminal != null && view.currentSession !== activeTerminal) {
                                 sessionRegistry.attachView(view)
@@ -460,7 +471,7 @@ private class AppliedTerminalStyle {
     private var textSize = 0
     private var typeface: Typeface? = null
 
-    fun apply(target: TerminalView, size: Int) {
+    fun apply(target: TerminalView, size: Int, font: Typeface) {
         val isNew = view !== target
         view = target
         // First, as it creates the renderer that the typeface is set on.
@@ -468,7 +479,6 @@ private class AppliedTerminalStyle {
             textSize = size
             target.setTextSize(size)
         }
-        val font = TerminalFont.load(target.context)
         if (isNew || font !== typeface) {
             typeface = font
             target.setTypeface(font)

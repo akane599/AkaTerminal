@@ -184,4 +184,47 @@ class TerminalFontTest {
         assertNull(committedName.get())
         assertEquals(emptyList<String>(), dir.list()?.toList().orEmpty())
     }
+
+    @Test
+    fun generation_incrementsOnImportAndReset_andNotOnFailedImport() {
+        val dir = File(temp.root, "terminal")
+        val target = File(dir, "font.ttf")
+        val initialGen = TerminalFont.generation.value
+
+        val failed = TerminalFont.importStream(
+            target = target,
+            openStream = { ByteArrayInputStream("BAD".toByteArray()) },
+            validate = { TerminalFont.ImportResult.NotMonospace },
+            onCommit = {},
+        )
+        assertEquals(TerminalFont.ImportResult.NotMonospace, failed)
+        assertEquals(initialGen, TerminalFont.generation.value)
+
+        val ok = TerminalFont.importStream(
+            target = target,
+            openStream = { ByteArrayInputStream("GOOD".toByteArray()) },
+            validate = { TerminalFont.ImportResult.Ok },
+            onCommit = {},
+        )
+        assertEquals(TerminalFont.ImportResult.Ok, ok)
+        assertEquals(initialGen + 1, TerminalFont.generation.value)
+
+        TerminalFont.resetTarget(target) {}
+        assertEquals(initialGen + 2, TerminalFont.generation.value)
+    }
+
+    @Test
+    fun terminalScreen_offloadsFontLoadOffMainThreadAndDoesNotStatInAppliedStyle() {
+        val screenSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
+        val appliedStyle = screenSrc.substringAfter("private class AppliedTerminalStyle")
+            .substringBefore("private class AkaTerminalViewClient")
+        assertFalse(
+            "AppliedTerminalStyle.apply must not call TerminalFont.load synchronously on the main thread",
+            appliedStyle.contains("TerminalFont.load("),
+        )
+        assertTrue(
+            "TerminalScreen must resolve TerminalFont.load asynchronously on Dispatchers.IO",
+            screenSrc.contains("withContext(Dispatchers.IO)") && screenSrc.contains("TerminalFont.load("),
+        )
+    }
 }
