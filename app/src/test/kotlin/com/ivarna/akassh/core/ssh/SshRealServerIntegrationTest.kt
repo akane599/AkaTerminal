@@ -265,6 +265,17 @@ class SshRealServerIntegrationTest {
         assertEquals(List(3) { 1 }, List(3) { shell.signalsOf { refreshSize(80, 24) } })
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshAfterRefreshAndResize_sendsSigwinch() = WinchCounter().use { shell ->
+        val signals = listOf(
+            shell.signalsOf { refreshSize(80, 24) },
+            shell.signalsOf { resize(80, 12) },
+            shell.signalsOf { refreshSize(80, 12) },
+            shell.signalsOf { refreshSize(80, 12) },
+        )
+        assertEquals(listOf(1, 1, 1, 1), signals)
+    }
+
     private fun awaitTrue(seconds: Long = 5, condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
         while (!condition()) {

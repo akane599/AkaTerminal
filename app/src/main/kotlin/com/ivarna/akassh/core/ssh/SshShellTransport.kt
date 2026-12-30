@@ -316,15 +316,18 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
         channel.connect(timeoutMs)
     }
 
-    private var refreshPixelParity = false
+    /** The pixel width the server has, whoever sent it. */
+    private var sentXPixel = 0
 
-    override fun resize(size: TerminalSize) = channel.setPtySize(size.columns, size.rows, 0, 0)
+    override fun resize(size: TerminalSize) = send(size, xPixel = 0)
 
-    override fun refresh(size: TerminalSize) {
-        // Toggling ws_xpixel (0 <-> 1) leaves ws_col/ws_row unchanged (zero reflow) while ensuring
-        // Linux tty_do_resize sees a different winsize struct and sends a fresh SIGWINCH to tmux/TUIs.
-        refreshPixelParity = !refreshPixelParity
-        channel.setPtySize(size.columns, size.rows, if (refreshPixelParity) 1 else 0, 0)
+    // Toggling ws_xpixel (0 <-> 1) leaves ws_col/ws_row unchanged (zero reflow) while ensuring
+    // Linux tty_do_resize sees a different winsize struct and sends a fresh SIGWINCH to tmux/TUIs.
+    override fun refresh(size: TerminalSize) = send(size, xPixel = 1 - sentXPixel)
+
+    private fun send(size: TerminalSize, xPixel: Int) {
+        channel.setPtySize(size.columns, size.rows, xPixel, 0)
+        sentXPixel = xPixel
     }
 
     override fun awaitExit(): ShellExit {
