@@ -442,6 +442,11 @@ public final class TerminalView extends View {
             void sendTextToTerminal(CharSequence text) {
                 stopTextSelectionMode();
                 final int textLengthInChars = text.length();
+                if (mEmulator != null && isPastedBlock(text)) {
+                    beforeUserInput();
+                    mEmulator.paste(text.toString());
+                    return;
+                }
                 for (int i = 0; i < textLengthInChars; i++) {
                     char firstChar = text.charAt(i);
                     int codePoint;
@@ -493,6 +498,18 @@ public final class TerminalView extends View {
 
                     inputCodePoint(codePoint, ctrlHeld, false);
                 }
+            }
+
+            /**
+             * Keyboards deliver their own clipboard as text too. A single control character is a key press (enter,
+             * escape, ctrl input), but inside a longer text it was not typed and needs the treatment of a paste.
+             */
+            private boolean isPastedBlock(CharSequence text) {
+                if (Character.codePointCount(text, 0, text.length()) < 2) return false;
+                for (int i = 0; i < text.length(); i++) {
+                    if (Character.isISOControl(text.charAt(i))) return true;
+                }
+                return false;
             }
 
         };
