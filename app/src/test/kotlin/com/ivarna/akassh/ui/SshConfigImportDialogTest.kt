@@ -4,10 +4,17 @@ import android.content.ActivityNotFoundException
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshConfigParser
+import com.ivarna.akassh.core.vault.SshConfigWarning
+import com.ivarna.akassh.ui.screens.MAX_DISPLAYED_TUNNELS_PER_HOST
+import com.ivarna.akassh.ui.screens.MAX_DISPLAYED_WARNINGS
+import com.ivarna.akassh.ui.screens.MAX_WARNING_KEYWORD_LENGTH
 import com.ivarna.akassh.ui.screens.formatTunnelPreview
+import com.ivarna.akassh.ui.screens.formatWarning
 import com.ivarna.akassh.ui.screens.importButtonLabel
 import com.ivarna.akassh.ui.screens.isNonLoopbackBind
 import com.ivarna.akassh.ui.screens.launchConfigFilePicker
+import com.ivarna.akassh.ui.screens.selectDisplayedTunnels
+import com.ivarna.akassh.ui.screens.selectDisplayedWarnings
 import com.ivarna.akassh.ui.screens.selectImportedTunnels
 import com.ivarna.akassh.ui.screens.tunnelWarnings
 import org.junit.Assert.assertEquals
@@ -164,5 +171,74 @@ class SshConfigImportDialogTest {
         } catch (_: IllegalStateException) {
             // Expected.
         }
+    }
+
+    @Test
+    fun configPreview_rendersWarningsLazilyAndBoundsPerHostTunnels_perf005() {
+        val src = dialogSource()
+        assertFalse(
+            "ConfigPreview must not eagerly render all warnings in a non-lazy Column",
+            src.contains("import.warnings.forEach"),
+        )
+        assertFalse(
+            "EntryRow must not eagerly render unbounded entry.tunnels in one item",
+            src.contains("entry.tunnels.forEach"),
+        )
+        assertTrue(
+            "ConfigPreview must render warnings lazily via LazyColumn items",
+            src.contains("itemsIndexed(shownWarnings") || src.contains("items(shownWarnings") ||
+                src.contains("items = shownWarnings"),
+        )
+    }
+
+    @Test
+    fun formatWarning_truncatesLongKeyword_andCapsDisplayedWarnings_perf005() {
+        val hugeKeyword = "x".repeat(50_000)
+        val formatted = formatWarning(SshConfigWarning(42, hugeKeyword, SshConfigWarning.Reason.INVALID_VALUE))
+        assertTrue(
+            "Formatted warning should stay bounded, was ${formatted.length} chars",
+            formatted.length <= MAX_WARNING_KEYWORD_LENGTH + 64,
+        )
+        assertTrue("Truncated keyword should include ellipsis", formatted.contains("\u2026"))
+        assertTrue(formatted.startsWith("Line 42: "))
+
+        val shortFormatted = formatWarning(SshConfigWarning(3, "proxycommand", SshConfigWarning.Reason.UNSUPPORTED))
+        assertEquals("Line 3: proxycommand isn't supported here", shortFormatted)
+
+        val manyWarnings = List(5_000) { idx ->
+            SshConfigWarning(idx + 1, "port", SshConfigWarning.Reason.INVALID_VALUE)
+        }
+        val slice = selectDisplayedWarnings(manyWarnings)
+        assertEquals(MAX_DISPLAYED_WARNINGS, slice.shown.size)
+        assertEquals(5_000 - MAX_DISPLAYED_WARNINGS, slice.hiddenCount)
+
+        val smallSlice = selectDisplayedWarnings(manyWarnings.take(5))
+        assertEquals(5, smallSlice.shown.size)
+        assertEquals(0, smallSlice.hiddenCount)
+    }
+
+    @Test
+    fun selectDisplayedTunnels_capsPerHostAndCountsHiddenRiskyTunnels_perf005() {
+        val tunnels = List(25) { idx ->
+            PortForwardRule(
+                id = "t-$idx",
+                name = "t-$idx",
+                hostId = "h1",
+                direction = if (idx == 20) ForwardDirection.REMOTE else ForwardDirection.LOCAL,
+                bindAddress = if (idx == 22) "0.0.0.0" else "127.0.0.1",
+                localPort = 8000 + idx,
+                remoteHost = "db.internal",
+                remotePort = 5432,
+            )
+        }
+        val slice = selectDisplayedTunnels(tunnels)
+        assertEquals(MAX_DISPLAYED_TUNNELS_PER_HOST, slice.shown.size)
+        assertEquals(25 - MAX_DISPLAYED_TUNNELS_PER_HOST, slice.hiddenCount)
+        assertEquals(2, slice.hiddenRiskyCount)
+
+        val smallSlice = selectDisplayedTunnels(tunnels.take(4))
+        assertEquals(4, smallSlice.shown.size)
+        assertEquals(0, smallSlice.hiddenCount)
+        assertEquals(0, smallSlice.hiddenRiskyCount)
     }
 }
