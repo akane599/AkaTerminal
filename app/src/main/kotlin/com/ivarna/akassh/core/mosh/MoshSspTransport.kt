@@ -400,6 +400,8 @@ class MoshSspTransport private constructor(
     internal val transmittedPacketCountForTest: Long
         get() = synchronized(lock) { transmittedPackets }
 
+    internal val powerStateForTest: MoshPowerState get() = synchronized(lock) { power }
+
     /** Whether [run] has completed teardown; for deterministic tests. */
     internal val isTornDownForTest: Boolean
         get() = synchronized(lock) { isTornDown }

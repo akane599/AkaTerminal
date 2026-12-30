@@ -6,9 +6,16 @@ import androidx.test.core.app.ApplicationProvider
 import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.MainActivity
 import com.ivarna.akassh.core.mosh.MoshPowerState
+import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
 import com.ivarna.akassh.core.service.AppExit
+import com.ivarna.akassh.core.ssh.FakeInteraction
+import com.ivarna.akassh.core.ssh.FakeLookup
+import com.ivarna.akassh.core.ssh.SshConnectionManager
+import com.ivarna.akassh.core.ssh.SshDialer
+import com.ivarna.akassh.core.ssh.SshLink
 import com.ivarna.akassh.core.terminal.OpenSessionResult
+import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineStart
@@ -189,6 +196,86 @@ class AppRuntimeWiringRobolectricTest {
         app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
         ShadowLooper.idleMainLooper()
         assertTrue(monitor.isEffectivelyForeground.value)
+    }
+
+    /** Opened, but never started: no terminal is laid out. */
+    private fun openMoshTab(): MoshSspTransport {
+        runBlocking { AppRuntime.vault.unlock() }
+        val profile = HostProfile(
+            id = "mosh-1",
+            name = "Mosh Server",
+            hostname = "127.0.0.1",
+            username = "akane",
+            protocol = ConnectionProtocol.MOSH,
+        )
+        assertTrue(AppRuntime.sessions.openSession(app, profile) is OpenSessionResult.Opened)
+        return checkNotNull(AppRuntime.sessions.activeSession?.moshTransport)
+    }
+
+    private class KeepAliveLink(@Volatile var keepAliveSeconds: Int) : SshLink {
+        override val session: com.jcraft.jsch.Session get() = error("No real session")
+        override val remoteAddress = "192.0.2.1"
+        @Volatile override var isConnected = true
+        override val lastReadAtNanos: Long get() = System.nanoTime()
+        override val isAwaitingData = true
+
+        override fun setKeepAliveSeconds(seconds: Int): Boolean {
+            keepAliveSeconds = seconds
+            return false
+        }
+
+        override fun probe() = Unit
+
+        override fun disconnect() {
+            isConnected = false
+        }
+
+        override fun abort() = disconnect()
+    }
+
+    @Test
+    fun screenOff_putsOpenMoshAndSshConnectionsIntoTheBackground_andScreenOnBack() {
+        val links = mutableListOf<KeepAliveLink>()
+        AppRuntime.replaceSshForTest(
+            SshConnectionManager(
+                SshDialer { profile, _, _, options, _ ->
+                    KeepAliveLink(options.effectiveKeepAliveSeconds(profile.keepAliveSeconds)).also { links += it }
+                },
+            ),
+        )
+        AppRuntime.powerMonitor.setAppForeground(true)
+        val mosh = openMoshTab()
+        val profile = com.ivarna.akassh.core.ssh.host("web")
+        runBlocking {
+            AppRuntime.ssh.acquire(profile, FakeLookup(profile), FakeInteraction(), AppRuntime.connectOptions())
+        }
+        val ssh = links.single()
+        assertEquals(MoshPowerState.FOREGROUND, mosh.powerStateForTest)
+        assertEquals(45, ssh.keepAliveSeconds)
+
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        ShadowLooper.idleMainLooper()
+        assertEquals(MoshPowerState.BACKGROUND_ECO, mosh.powerStateForTest)
+        assertEquals(0, ssh.keepAliveSeconds)
+
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        ShadowLooper.idleMainLooper()
+        assertEquals(MoshPowerState.FOREGROUND, mosh.powerStateForTest)
+        assertEquals(45, ssh.keepAliveSeconds)
+    }
+
+    @Test
+    fun anotherDefaultNetwork_movesOpenMoshSessionsToAFreshPort() {
+        val mosh = openMoshTab()
+        val rebind = MoshSspTransport::class.java.getDeclaredField("isRebindNeeded").apply { isAccessible = true }
+        val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
+        val callback = Shadows.shadowOf(connectivity).networkCallbacks.single()
+
+        callback.onAvailable(org.robolectric.shadows.ShadowNetwork.newInstance(1))
+        assertFalse("the first network is only the baseline", rebind.getBoolean(mosh))
+
+        callback.onAvailable(org.robolectric.shadows.ShadowNetwork.newInstance(2))
+        assertTrue(rebind.getBoolean(mosh))
     }
 
     @Test

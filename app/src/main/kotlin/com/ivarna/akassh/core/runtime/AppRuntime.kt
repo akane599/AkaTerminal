@@ -302,6 +302,11 @@ object AppRuntime {
         tunnels = create({ syncService(appContext) }, ::onTunnelStarted)
     }
 
+    @VisibleForTesting
+    internal fun replaceSshForTest(manager: SshConnectionManager) {
+        ssh = manager
+    }
+
     @Synchronized
     private fun beginExit() {
         isExiting = true
