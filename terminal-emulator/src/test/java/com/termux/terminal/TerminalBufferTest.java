@@ -238,4 +238,45 @@ public class TerminalBufferTest {
         }
         assertEquals("", e.getScreen().getWordAtLocation(16, 0, offset));
     }
+
+    @Test
+    public void lineFeedBelowFixedRows_doesNotGlueRows() {
+        String[][] screenAndText = {
+            // The row that leaves the region was wrapped, now a fixed row follows it.
+            {"header\r\nabcdefghijKLM\r\nthree", "abcdefghij\nheader\nKLM\nthree"},
+            // The fixed row was wrapped into the region.
+            {"0123456789HDR\r\nthree", "HDR\n0123456789\nthree"},
+            // The last row of the transcript was wrapped into the fixed row.
+            {"0123456789HDR\r\na\r\nb\r\nc\r\nd", "0123456789\na\nHDR\nb\nc\nd"},
+        };
+        for (String[] s : screenAndText) {
+            TerminalEmulator e = emulator(10, 5);
+            feed(e, s[0] + "\u001b[2;5r\u001b[5;1H\n");
+            assertEquals(s[1], e.getScreen().getTranscriptText());
+        }
+    }
+
+    @Test
+    public void widthChange_keepsTheCombiningMarksUnderTheCursor() {
+        for (int columns : new int[]{20, 8}) {
+            TerminalEmulator e = emulator(10, 5);
+            feed(e, "012345678e\u0301");
+            e.resize(columns, 5);
+            feed(e, "X");
+            assertEquals("012345678e\u0301X", e.getScreen().getTranscriptText());
+        }
+    }
+
+    @Test
+    public void widthChangeAfterMovingBackFromAFullLine_leavesTheCursor() {
+        // Back tab and back index.
+        String[] moves = {"\u001b[Z", "\u001b6"};
+        for (String move : moves) {
+            TerminalEmulator e = emulator(10, 5);
+            feed(e, "0123456789" + move);
+            assertCursor(e, 0, 8);
+            e.resize(20, 5);
+            assertCursor(e, 0, 8);
+        }
+    }
 }

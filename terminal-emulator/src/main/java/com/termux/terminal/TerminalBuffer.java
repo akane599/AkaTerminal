@@ -386,6 +386,8 @@ public final class TerminalBuffer {
                     char c = oldLine.mText[i];
                     int codePoint = (Character.isHighSurrogate(c)) ? Character.toCodePoint(c, oldLine.mText[++i]) : c;
                     int displayWidth = WcWidth.width(codePoint);
+                    // Not before the combining characters of the cell with the cursor:
+                    if (displayWidth > 0 && justToCursor && newCursorPlaced) break;
                     // Use the last style if this is a zero-width character:
                     if (displayWidth > 0) styleAtCol = oldLine.getStyle(currentOldCol);
 
@@ -414,7 +416,6 @@ public final class TerminalBuffer {
                         }
                         currentOldCol += displayWidth;
                         currentOutputExternalColumn += displayWidth;
-                        if (justToCursor && newCursorPlaced) break;
                     }
                 }
                 // Old row has been copied. Check if we need to insert newline if old line was not wrapping:
@@ -468,6 +469,14 @@ public final class TerminalBuffer {
     public void scrollDownOneLine(int topMargin, int bottomMargin, long style) {
         if (topMargin > bottomMargin - 1 || topMargin < 0 || bottomMargin > mScreenRows)
             throw new IllegalArgumentException("topMargin=" + topMargin + ", bottomMargin=" + bottomMargin + ", mScreenRows=" + mScreenRows);
+
+        if (topMargin > 0) {
+            // The first line of the region goes to the transcript, above the fixed lines: it no longer follows the
+            // one before it, and what followed it, or the last line of the transcript, no longer does.
+            endLineAt(-1);
+            endLineAt(topMargin - 1);
+            endLineAt(topMargin);
+        }
 
         // Copy the fixed topMargin lines one line down so that they remain on screen in same position:
         blockCopyLinesDown(mScreenFirstRow, topMargin);

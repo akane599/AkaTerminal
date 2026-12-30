@@ -1527,6 +1527,7 @@ public final class TerminalEmulator {
             case '6': // Back index (http://www.vt100.net/docs/vt510-rm/DECBI). Move left, insert blank column if start.
                 if (mCursorCol > mLeftMargin) {
                     mCursorCol--;
+                    mAboutToAutoWrap = false;
                 } else {
                     int rows = mBottomMargin - mTopMargin;
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin - 1, rows, mLeftMargin + 1, mTopMargin);
@@ -1824,6 +1825,7 @@ public final class TerminalEmulator {
                         }
                     }
                 mCursorCol = newCol;
+                mAboutToAutoWrap = false;
                 break;
             case '?': // Esc [ ? -- start of a private parameter byte
                 continueSequence(ESC_CSI_QUESTIONMARK);
