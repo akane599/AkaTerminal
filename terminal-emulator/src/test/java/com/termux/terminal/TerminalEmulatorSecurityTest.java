@@ -659,4 +659,198 @@ public class TerminalEmulatorSecurityTest {
         assertTrue("XTRESTORE must restore saved ON mouse tracking", emu.isMouseTrackingActive());
         assertTrue("XTRESTORE must restore saved ON DECCKM", emu.isCursorKeysApplicationMode());
     }
+
+    private static void fillDenseCombiningGrid(TerminalEmulator emu, int cols, int rows) {
+        String cell = "a" + "\u0301".repeat(15);
+        String rowText = cell.repeat(cols);
+        for (int r = 0; r < rows; r++) {
+            feed(emu, "\u001b[" + (r + 1) + ";1H" + rowText);
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void sec015_declrmmSuDecicDecdcDeccraAndIrmRep_completeWithoutQuadraticStall() {
+        // 1. Functional correctness of coalesced horizontal-margin SU (CSI Ps S).
+        TerminalEmulator marginEmu = new TerminalEmulator(new RecordingOutput(), 6, 4, 100, new RecordingClient());
+        feed(marginEmu, "1aaaa2\r\n3bbbb4\r\n5cccc6\r\n7dddd8");
+        feed(marginEmu, "\u001b[?69h\u001b[2;5s\u001b[42m");
+        marginEmu.clearScrollCounter();
+        feed(marginEmu, "\u001b[2S");
+        assertEquals("1cccc2\n3dddd4\n5    6\n7    8", marginEmu.getScreen().getTranscriptText());
+        assertEquals(2, marginEmu.getScrollCounter());
+        assertEquals(2, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(2, 1)));
+        assertEquals(2, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(3, 4)));
+        assertEquals(TextStyle.COLOR_INDEX_BACKGROUND, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(3, 0)));
+        // Full-region scroll clears all rows inside margins without touching outside columns.
+        feed(marginEmu, "\u001b[4S");
+        assertEquals("1    2\n3    4\n5    6\n7    8", marginEmu.getScreen().getTranscriptText());
+
+        // 2. Worst-case dense combining grid: DECLRMM + CSI 24 S, CSI 1 S/T, DECIC/DECDC, DECCRA, IRM+REP.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        fillDenseCombiningGrid(emu, 80, 24);
+
+        long startNs = System.nanoTime();
+        // DECLRMM + single CSI 24 S (previously ~9-12 s) and alternating SU/SD.
+        feed(emu, "\u001b[?69h\u001b[1;79s");
+        feed(emu, "\u001b[1S\u001b[1T".repeat(10));
+        feed(emu, "\u001b[24S");
+        feed(emu, "\u001b[?69l");
+
+        // Refill dense rows and exercise DECIC/DECDC, DECCRA (self-copy & shifted), and IRM + REP.
+        fillDenseCombiningGrid(emu, 80, 24);
+        feed(emu, "\u001b[1;1H" + "\u001b['}\u001b['~".repeat(10));
+        feed(emu, "\u001b[$v".repeat(20));
+        feed(emu, "\u001b[1;1;24;79;1;1;2$v".repeat(5));
+        feed(emu, "\u001b[4h" + "\rA\u001b[80b".repeat(20) + "\u001b[4l");
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertTrue("SEC-015 vectors must finish well under 500 ms, took " + elapsedMs + " ms", elapsedMs < 500L);
+    }
+
+    @Test(timeout = 5000)
+    public void perf007_plainRepOverWideAndCombiningRows_isBoundedAndLinear() {
+        // 1. Semantic checks: REP repeats graphic chars within current line, ignores combining marks,
+        //    and coalesces IRM shifts accurately.
+        TerminalEmulator sem = new TerminalEmulator(new RecordingOutput(), 10, 3, 100, new RecordingClient());
+        feed(sem, "A\u001b[4b");
+        assertEquals("AAAAA", sem.getScreen().getTranscriptText());
+        // Bound to remaining columns on current line (does not wrap onto row 1).
+        feed(sem, "\u001b[9999b");
+        assertEquals("AAAAAAAAAA", sem.getScreen().getTranscriptText());
+        assertEquals(0, sem.getCursorRow());
+        // Another REP at right margin while about to wrap must not spill onto next row.
+        feed(sem, "\u001b[9999b");
+        assertEquals("AAAAAAAAAA", sem.getScreen().getTranscriptText());
+        assertEquals(0, sem.getCursorRow());
+
+        // Combining mark must not be repeated by REP.
+        TerminalEmulator comb = new TerminalEmulator(new RecordingOutput(), 10, 2, 100, new RecordingClient());
+        feed(comb, "a\u0301\u001b[10b");
+        TerminalRow combRow = comb.getScreen().mLines[comb.getScreen().externalToInternalRow(0)];
+        assertEquals("REP must ignore zero-width combining marks", 11, combRow.getSpaceUsed());
+
+        // IRM + REP must shift existing text right accurately (including styles).
+        TerminalEmulator irm = new TerminalEmulator(new RecordingOutput(), 8, 2, 100, new RecordingClient());
+        feed(irm, "\u001b[31m123456\u001b[0m\r\u001b[2G\u001b[4hX\u001b[2b\u001b[4l");
+        assertEquals("1XXX2345", irm.getScreen().getTranscriptText());
+        assertEquals(1, TextStyle.decodeForeColor(irm.getScreen().getStyleAt(0, 4)));
+
+        // 2. Worst-case PERF-007 vectors: emoji REP and combining REP on 140x40 (previously 4-46+ s).
+        TerminalEmulator wide = new TerminalEmulator(new RecordingOutput(), 140, 40, 100, new RecordingClient());
+        long startNs = System.nanoTime();
+        feed(wide, "\uD83D\uDE00" + "\u001b[9999b".repeat(200));
+        // Adversarial variant resetting to column 0 before each REP across ~16 KiB.
+        feed(wide, ("\r\uD83D\uDE00\u001b[9999b").repeat(1200));
+        // Combining-mark REP flood.
+        TerminalEmulator dense = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(dense, "a\u0301" + "\u001b[9999b".repeat(500));
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertTrue("PERF-007 REP vectors must finish well under 500 ms, took " + elapsedMs + " ms", elapsedMs < 500L);
+    }
+
+    @Test
+    public void sec015_terminalRowCopyIntervalAndSetChar_preserveWideCombiningOverlapAndInvariants() {
+        // 1. Double-wide-split same-row overlap: ['中'(0..1), '文'(2..3)] copying [0, 2) -> col 1.
+        TerminalRow row = new TerminalRow(4, TextStyle.NORMAL);
+        long sRed = TextStyle.encode(1, TextStyle.COLOR_INDEX_BACKGROUND, 0);
+        long sBlue = TextStyle.encode(4, TextStyle.COLOR_INDEX_BACKGROUND, 0);
+        row.setChar(0, '中', sRed);
+        row.setChar(2, '文', sBlue);
+        row.copyInterval(row, 0, 2, 1);
+        assertRowInvariants(row, 4);
+        assertEquals(" 中 ", new String(row.mText, 0, row.getSpaceUsed()));
+        assertEquals(sRed, row.getStyle(1));
+
+        // 2. Source wide char split at sourceX1 (second half -> ' ') and sourceX2 (first half -> ' ').
+        TerminalRow src = new TerminalRow(4, TextStyle.NORMAL);
+        src.setChar(0, '中', sRed);
+        src.setChar(0, 0x0301, sRed);
+        src.setChar(2, '文', sBlue);
+        TerminalRow dst = new TerminalRow(4, TextStyle.NORMAL);
+        dst.setChar(0, 'x', TextStyle.NORMAL);
+        dst.setChar(1, 'y', TextStyle.NORMAL);
+        dst.setChar(2, 'z', TextStyle.NORMAL);
+        dst.setChar(3, 'w', TextStyle.NORMAL);
+        dst.copyInterval(src, 1, 3, 1);
+        assertRowInvariants(dst, 4);
+        assertEquals("x  w", new String(dst.mText, 0, dst.getSpaceUsed()));
+
+        // 3. Same-row right shift splitting trailing wide char into last column and preserving combining marks.
+        TerminalRow shift = new TerminalRow(5, TextStyle.NORMAL);
+        shift.setChar(0, 'a', sRed);
+        shift.setChar(0, 0x0301, sRed);
+        shift.setChar(1, 0x1F600, sBlue); // surrogate wide emoji at cols 1..2
+        shift.setChar(3, '中', sRed);     // wide char at cols 3..4
+        shift.copyInterval(shift, 0, 4, 1);
+        assertRowInvariants(shift, 5);
+        // Col 0 unchanged ('a'+'\u0301'), col 1 = 'a'+'\u0301', cols 2..3 = emoji, col 4 = ' ' (split '中').
+        assertEquals("a\u0301a\u0301\uD83D\uDE00 ", new String(shift.mText, 0, shift.getSpaceUsed()));
+
+        // 4. Wide char overwriting adjacent cell that has combining marks drops old combining marks.
+        TerminalRow overwrite = new TerminalRow(4, TextStyle.NORMAL);
+        overwrite.setChar(0, 'a', TextStyle.NORMAL);
+        overwrite.setChar(1, 'b', TextStyle.NORMAL);
+        overwrite.setChar(1, 0x0301, TextStyle.NORMAL);
+        overwrite.setChar(2, 'c', TextStyle.NORMAL);
+        overwrite.setChar(0, '中', sRed);
+        assertRowInvariants(overwrite, 4);
+        assertEquals("中c ", new String(overwrite.mText, 0, overwrite.getSpaceUsed()));
+
+        // 5. Deterministic randomized stress over fast/slow rows, wide/surrogate/combining chars, and copyInterval.
+        java.util.Random rng = new java.util.Random(42L);
+        int cols = 12;
+        TerminalRow[] rows = new TerminalRow[]{
+            new TerminalRow(cols, TextStyle.NORMAL),
+            new TerminalRow(cols, TextStyle.NORMAL)
+        };
+        int[] alphabet = new int[]{'a', 'b', ' ', '中', '文', 0x1F600, 0x0301, 0xE0100};
+        for (int step = 0; step < 500; step++) {
+            TerminalRow target = rows[rng.nextInt(2)];
+            int op = rng.nextInt(10);
+            if (op < 6) {
+                int c = rng.nextInt(cols);
+                int cp = alphabet[rng.nextInt(alphabet.length)];
+                if (WcWidth.width(cp) == 2 && c == cols - 1) c = cols - 2;
+                target.setChar(c, cp, TextStyle.encode(step % 8, TextStyle.COLOR_INDEX_BACKGROUND, 0));
+            } else if (op < 9) {
+                TerminalRow source = rows[rng.nextInt(2)];
+                int x1 = rng.nextInt(cols);
+                int x2 = x1 + rng.nextInt(cols - x1 + 1);
+                int dest = rng.nextInt(cols - (x2 - x1) + 1);
+                target.copyInterval(source, x1, x2, dest);
+            } else {
+                target.clear(TextStyle.NORMAL);
+            }
+            assertRowInvariants(target, cols);
+        }
+    }
+
+    /** Verifies TerminalRow column offsets match a linear scan from index 0 and total width equals cols. */
+    private static void assertRowInvariants(TerminalRow row, int cols) {
+        int spaceUsed = row.getSpaceUsed();
+        assertTrue("spaceUsed must be positive and <= mText.length", spaceUsed >= 0 && spaceUsed <= row.mText.length);
+        assertEquals(spaceUsed, row.findStartOfColumn(cols));
+        int currentCol = 0;
+        int idx = 0;
+        while (idx < spaceUsed) {
+            int cellStart = idx;
+            int cp = Character.codePointAt(row.mText, idx);
+            int w = WcWidth.width(cp);
+            assertTrue("Cell base char must have positive width at idx=" + idx, w == 1 || w == 2);
+            idx += Character.charCount(cp);
+            while (idx < spaceUsed) {
+                int nextCp = Character.codePointAt(row.mText, idx);
+                if (WcWidth.width(nextCp) > 0) break;
+                idx += Character.charCount(nextCp);
+            }
+            assertEquals("findStartOfColumn mismatch at col " + currentCol, cellStart, row.findStartOfColumn(currentCol));
+            if (w == 2) {
+                assertEquals("findStartOfColumn mismatch at second half of wide col " + (currentCol + 1),
+                    cellStart, row.findStartOfColumn(currentCol + 1));
+            }
+            currentCol += w;
+        }
+        assertEquals("Total column display width must equal mColumns", cols, currentCol);
+    }
 }

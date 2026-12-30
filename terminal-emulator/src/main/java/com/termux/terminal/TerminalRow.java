@@ -30,6 +30,12 @@ public final class TerminalRow {
     final long[] mStyle;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
     boolean mHasNonOneWidthOrSurrogateChars;
+    /**
+     * Column-to-{@link #mText} start index map, lazily allocated and maintained whenever
+     * {@link #mHasNonOneWidthOrSurrogateChars} is true. For a wide (width-2) character starting
+     * at column {@code c}, {@code mColumnStart[c] == mColumnStart[c + 1]}.
+     */
+    private int[] mColumnStart;
 
     /** Construct a blank row (containing only whitespace, ' ') with a specified style. */
     public TerminalRow(int columns, long style) {
@@ -39,31 +45,137 @@ public final class TerminalRow {
         clear(style);
     }
 
+    private void enableSlowPath() {
+        if (mColumnStart == null) {
+            mColumnStart = new int[mColumns];
+        }
+        for (int i = 0; i < mColumns; i++) {
+            mColumnStart[i] = i;
+        }
+        mHasNonOneWidthOrSurrogateChars = true;
+    }
+
+    private void ensureCapacityAndShift(int fromIndex, int delta) {
+        if (delta == 0) return;
+        int tailLen = mSpaceUsed - fromIndex;
+        int newSpaceUsed = mSpaceUsed + delta;
+        if (delta > 0 && newSpaceUsed > mText.length) {
+            char[] newText = new char[Math.max(mText.length * 2, newSpaceUsed)];
+            System.arraycopy(mText, 0, newText, 0, fromIndex);
+            if (tailLen > 0) {
+                System.arraycopy(mText, fromIndex, newText, fromIndex + delta, tailLen);
+            }
+            mText = newText;
+        } else if (tailLen > 0) {
+            System.arraycopy(mText, fromIndex, mText, fromIndex + delta, tailLen);
+        }
+        mSpaceUsed = newSpaceUsed;
+    }
+
+    private void shiftColumnStarts(int fromColumn, int delta) {
+        if (delta == 0) return;
+        final int[] colStarts = mColumnStart;
+        for (int i = fromColumn; i < mColumns; i++) {
+            colStarts[i] += delta;
+        }
+    }
+
     /** NOTE: The sourceX2 is exclusive. */
     public void copyInterval(TerminalRow line, int sourceX1, int sourceX2, int destinationX) {
-        mHasNonOneWidthOrSurrogateChars |= line.mHasNonOneWidthOrSurrogateChars;
-        final int x1 = line.findStartOfColumn(sourceX1);
-        final int x2 = line.findStartOfColumn(sourceX2);
-        boolean startingFromSecondHalfOfWideChar = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
-        final char[] sourceChars = (this == line) ? Arrays.copyOf(line.mText, line.mText.length) : line.mText;
-        final long[] sourceStyles = (this == line) ? Arrays.copyOf(line.mStyle, line.mStyle.length) : line.mStyle;
-        int latestNonCombiningWidth = 0;
-        for (int i = x1; i < x2; i++) {
-            char sourceChar = sourceChars[i];
-            int codePoint = Character.isHighSurrogate(sourceChar) ? Character.toCodePoint(sourceChar, sourceChars[++i]) : sourceChar;
-            if (startingFromSecondHalfOfWideChar) {
-                // Just treat copying second half of wide char as copying whitespace.
-                codePoint = ' ';
-                startingFromSecondHalfOfWideChar = false;
-            }
-            int w = WcWidth.width(codePoint);
-            if (w > 0) {
-                destinationX += latestNonCombiningWidth;
-                sourceX1 += latestNonCombiningWidth;
-                latestNonCombiningWidth = w;
-            }
-            setChar(destinationX, codePoint, sourceStyles[sourceX1]);
+        final int width = sourceX2 - sourceX1;
+        if (width <= 0) return;
+
+        if (!mHasNonOneWidthOrSurrogateChars && !line.mHasNonOneWidthOrSurrogateChars) {
+            if (this == line && sourceX1 == destinationX) return;
+            System.arraycopy(line.mText, sourceX1, mText, destinationX, width);
+            System.arraycopy(line.mStyle, sourceX1, mStyle, destinationX, width);
+            return;
         }
+
+        final boolean leadingSpace = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
+        final boolean trailingSpace = (sourceX2 < mColumns && line.wideDisplayCharacterStartingAt(sourceX2 - 1));
+
+        if (this == line && sourceX1 == destinationX && !leadingSpace && !trailingSpace) {
+            return;
+        }
+
+        final int srcStartCol = leadingSpace ? sourceX1 + 1 : sourceX1;
+        final int srcEndCol = trailingSpace ? sourceX2 - 1 : sourceX2;
+        final int srcCharStart = line.findStartOfColumn(srcStartCol);
+        final int srcCharEnd = line.findStartOfColumn(srcEndCol);
+        final int srcCharLen = srcCharEnd - srcCharStart;
+        final int leadingOffset = leadingSpace ? 1 : 0;
+        final int insertCharLen = leadingOffset + srcCharLen + (trailingSpace ? 1 : 0);
+
+        char[] copiedChars = null;
+        long[] copiedStyles = null;
+        int[] copiedRelColStarts = null;
+        if (this == line) {
+            copiedChars = new char[insertCharLen];
+            if (leadingSpace) copiedChars[0] = ' ';
+            if (srcCharLen > 0) System.arraycopy(line.mText, srcCharStart, copiedChars, leadingOffset, srcCharLen);
+            if (trailingSpace) copiedChars[leadingOffset + srcCharLen] = ' ';
+            copiedStyles = Arrays.copyOfRange(line.mStyle, sourceX1, sourceX2);
+            copiedRelColStarts = new int[width];
+            if (leadingSpace) copiedRelColStarts[0] = 0;
+            final int[] lineColStarts = line.mColumnStart;
+            for (int c = srcStartCol; c < srcEndCol; c++) {
+                copiedRelColStarts[c - sourceX1] = leadingOffset + (lineColStarts[c] - srcCharStart);
+            }
+            if (trailingSpace) copiedRelColStarts[width - 1] = leadingOffset + srcCharLen;
+        }
+
+        if (!mHasNonOneWidthOrSurrogateChars) {
+            enableSlowPath();
+        }
+
+        final int destX1 = destinationX;
+        final int destX2 = destinationX + width;
+        if (destX1 > 0 && wideDisplayCharacterStartingAt(destX1 - 1)) {
+            long boundaryStyle = (this == line) ? copiedStyles[0] : line.mStyle[sourceX1];
+            setChar(destX1 - 1, ' ', boundaryStyle);
+        }
+        if (destX2 < mColumns && wideDisplayCharacterStartingAt(destX2 - 1)) {
+            setChar(destX2 - 1, ' ', mStyle[destX2 - 1]);
+        }
+
+        final int destCharStart = mColumnStart[destX1];
+        final int destCharEnd = (destX2 < mColumns) ? mColumnStart[destX2] : mSpaceUsed;
+        final int delta = insertCharLen - (destCharEnd - destCharStart);
+        ensureCapacityAndShift(destCharEnd, delta);
+
+        if (this == line) {
+            System.arraycopy(copiedChars, 0, mText, destCharStart, insertCharLen);
+            System.arraycopy(copiedStyles, 0, mStyle, destX1, width);
+            for (int k = 0; k < width; k++) {
+                mColumnStart[destX1 + k] = destCharStart + copiedRelColStarts[k];
+            }
+        } else {
+            int pos = destCharStart;
+            if (leadingSpace) mText[pos++] = ' ';
+            if (srcCharLen > 0) {
+                System.arraycopy(line.mText, srcCharStart, mText, pos, srcCharLen);
+                pos += srcCharLen;
+            }
+            if (trailingSpace) mText[pos] = ' ';
+            System.arraycopy(line.mStyle, sourceX1, mStyle, destX1, width);
+
+            if (leadingSpace) mColumnStart[destX1] = destCharStart;
+            final int baseOffset = destCharStart + leadingOffset - srcCharStart;
+            if (line.mHasNonOneWidthOrSurrogateChars) {
+                final int[] lineColStarts = line.mColumnStart;
+                for (int c = srcStartCol; c < srcEndCol; c++) {
+                    mColumnStart[destX1 + (c - sourceX1)] = baseOffset + lineColStarts[c];
+                }
+            } else {
+                for (int c = srcStartCol; c < srcEndCol; c++) {
+                    mColumnStart[destX1 + (c - sourceX1)] = baseOffset + c;
+                }
+            }
+            if (trailingSpace) mColumnStart[destX2 - 1] = destCharStart + leadingOffset + srcCharLen;
+        }
+
+        shiftColumnStarts(destX2, delta);
     }
 
     public int getSpaceUsed() {
@@ -72,55 +184,14 @@ public final class TerminalRow {
 
     /** Note that the column may end of second half of wide character. */
     public int findStartOfColumn(int column) {
-        if (column == mColumns) return getSpaceUsed();
-
-        int currentColumn = 0;
-        int currentCharIndex = 0;
-        while (true) { // 0<2 1 < 2
-            int newCharIndex = currentCharIndex;
-            char c = mText[newCharIndex++]; // cci=1, cci=2
-            boolean isHigh = Character.isHighSurrogate(c);
-            int codePoint = isHigh ? Character.toCodePoint(c, mText[newCharIndex++]) : c;
-            int wcwidth = WcWidth.width(codePoint); // 1, 2
-            if (wcwidth > 0) {
-                currentColumn += wcwidth;
-                if (currentColumn == column) {
-                    while (newCharIndex < mSpaceUsed) {
-                        // Skip combining chars.
-                        if (Character.isHighSurrogate(mText[newCharIndex])) {
-                            if (WcWidth.width(Character.toCodePoint(mText[newCharIndex], mText[newCharIndex + 1])) <= 0) {
-                                newCharIndex += 2;
-                            } else {
-                                break;
-                            }
-                        } else if (WcWidth.width(mText[newCharIndex]) <= 0) {
-                            newCharIndex++;
-                        } else {
-                            break;
-                        }
-                    }
-                    return newCharIndex;
-                } else if (currentColumn > column) {
-                    // Wide column going past end.
-                    return currentCharIndex;
-                }
-            }
-            currentCharIndex = newCharIndex;
-        }
+        if (column == mColumns) return mSpaceUsed;
+        if (!mHasNonOneWidthOrSurrogateChars) return column;
+        return mColumnStart[column];
     }
 
     private boolean wideDisplayCharacterStartingAt(int column) {
-        for (int currentCharIndex = 0, currentColumn = 0; currentCharIndex < mSpaceUsed; ) {
-            char c = mText[currentCharIndex++];
-            int codePoint = Character.isHighSurrogate(c) ? Character.toCodePoint(c, mText[currentCharIndex++]) : c;
-            int wcwidth = WcWidth.width(codePoint);
-            if (wcwidth > 0) {
-                if (currentColumn == column && wcwidth == 2) return true;
-                currentColumn += wcwidth;
-                if (currentColumn > column) return false;
-            }
-        }
-        return false;
+        if (!mHasNonOneWidthOrSurrogateChars) return false;
+        return column >= 0 && column + 1 < mColumns && mColumnStart[column] == mColumnStart[column + 1];
     }
 
     public void clear(long style) {
@@ -136,14 +207,17 @@ public final class TerminalRow {
         if (columnToSet < 0 || columnToSet >= mStyle.length)
             throw new IllegalArgumentException("TerminalRow.setChar(): columnToSet=" + columnToSet + ", codePoint=" + codePoint + ", style=" + style);
 
-        mStyle[columnToSet] = style;
-
         final int newCodePointDisplayWidth = WcWidth.width(codePoint);
+        if (newCodePointDisplayWidth == 2 && columnToSet == mColumns - 1) {
+            throw new IllegalArgumentException("Cannot put wide character in last column");
+        }
+
+        mStyle[columnToSet] = style;
 
         // Fast path when we don't have any chars with width != 1
         if (!mHasNonOneWidthOrSurrogateChars) {
             if (codePoint >= Character.MIN_SUPPLEMENTARY_CODE_POINT || newCodePointDisplayWidth != 1) {
-                mHasNonOneWidthOrSurrogateChars = true;
+                enableSlowPath();
             } else {
                 mText[columnToSet] = (char) codePoint;
                 return;
@@ -151,8 +225,7 @@ public final class TerminalRow {
         }
 
         final boolean newIsCombining = newCodePointDisplayWidth <= 0;
-
-        boolean wasExtraColForWideChar = (columnToSet > 0) && wideDisplayCharacterStartingAt(columnToSet - 1);
+        final boolean wasExtraColForWideChar = (columnToSet > 0) && wideDisplayCharacterStartingAt(columnToSet - 1);
 
         if (newIsCombining) {
             // When standing at second half of wide character and inserting combining:
@@ -165,94 +238,43 @@ public final class TerminalRow {
             if (overwritingWideCharInNextColumn) setChar(columnToSet + 1, ' ', style);
         }
 
-        char[] text = mText;
-        final int oldStartOfColumnIndex = findStartOfColumn(columnToSet);
-        final int oldCodePointDisplayWidth = WcWidth.width(text, oldStartOfColumnIndex);
+        final int oldCodePointDisplayWidth = wideDisplayCharacterStartingAt(columnToSet) ? 2 : 1;
+        final int oldStartOfColumnIndex = mColumnStart[columnToSet];
+        final int charCount = Character.charCount(codePoint);
 
-        // Get the number of elements in the mText array this column uses now
-        int oldCharactersUsedForColumn;
-        if (columnToSet + oldCodePointDisplayWidth < mColumns) {
-            int oldEndOfColumnIndex = findStartOfColumn(columnToSet + oldCodePointDisplayWidth);
-            oldCharactersUsedForColumn = oldEndOfColumnIndex - oldStartOfColumnIndex;
-        } else {
-            // Last character.
-            oldCharactersUsedForColumn = mSpaceUsed - oldStartOfColumnIndex;
-        }
-
-        // If MAX_COMBINING_CHARACTERS_PER_COLUMN already exist in column, ignore additional combining characters.
         if (newIsCombining) {
-            int combiningCharsCount = WcWidth.zeroWidthCharsCount(mText, oldStartOfColumnIndex, oldStartOfColumnIndex + oldCharactersUsedForColumn);
-            if (combiningCharsCount >= MAX_COMBINING_CHARACTERS_PER_COLUMN)
-                return;
+            final int oldNextCol = columnToSet + oldCodePointDisplayWidth;
+            final int oldEndOfColumnIndex = (oldNextCol < mColumns) ? mColumnStart[oldNextCol] : mSpaceUsed;
+            final int oldCharactersUsedForColumn = oldEndOfColumnIndex - oldStartOfColumnIndex;
+            // If MAX_COMBINING_CHARACTERS_PER_COLUMN already exist in column, ignore additional combining characters.
+            int combiningCharsCount = WcWidth.zeroWidthCharsCount(mText, oldStartOfColumnIndex, oldEndOfColumnIndex);
+            if (combiningCharsCount >= MAX_COMBINING_CHARACTERS_PER_COLUMN) return;
+            if (oldCharactersUsedForColumn + charCount > MAX_CHARS_PER_CELL) return;
+
+            ensureCapacityAndShift(oldEndOfColumnIndex, charCount);
+            //noinspection ResultOfMethodCallIgnored
+            Character.toChars(codePoint, mText, oldEndOfColumnIndex);
+            shiftColumnStarts(oldNextCol, charCount);
+            return;
         }
 
-        // Find how many chars this column will need
-        int newCharactersUsedForColumn = Character.charCount(codePoint);
-        if (newIsCombining) {
-            // Combining characters are added to the contents of the column instead of overwriting them, so that they
-            // modify the existing contents.
-            if (oldCharactersUsedForColumn + newCharactersUsedForColumn > MAX_CHARS_PER_CELL) {
-                return;
-            }
-            newCharactersUsedForColumn += oldCharactersUsedForColumn;
+        final int spanCols = Math.max(oldCodePointDisplayWidth, newCodePointDisplayWidth);
+        final int spanNextCol = columnToSet + spanCols;
+        final int oldSpanEnd = (spanNextCol < mColumns) ? mColumnStart[spanNextCol] : mSpaceUsed;
+        final boolean appendTrailingSpace = (oldCodePointDisplayWidth == 2 && newCodePointDisplayWidth == 1);
+        final int newSpanLen = charCount + (appendTrailingSpace ? 1 : 0);
+        final int delta = newSpanLen - (oldSpanEnd - oldStartOfColumnIndex);
+
+        ensureCapacityAndShift(oldSpanEnd, delta);
+        //noinspection ResultOfMethodCallIgnored
+        Character.toChars(codePoint, mText, oldStartOfColumnIndex);
+        if (appendTrailingSpace) {
+            mText[oldStartOfColumnIndex + charCount] = ' ';
+            mColumnStart[columnToSet + 1] = oldStartOfColumnIndex + charCount;
+        } else if (newCodePointDisplayWidth == 2) {
+            mColumnStart[columnToSet + 1] = oldStartOfColumnIndex;
         }
-
-        int oldNextColumnIndex = oldStartOfColumnIndex + oldCharactersUsedForColumn;
-        int newNextColumnIndex = oldStartOfColumnIndex + newCharactersUsedForColumn;
-
-        final int javaCharDifference = newCharactersUsedForColumn - oldCharactersUsedForColumn;
-        if (javaCharDifference > 0) {
-            // Shift the rest of the line right.
-            int oldCharactersAfterColumn = mSpaceUsed - oldNextColumnIndex;
-            if (mSpaceUsed + javaCharDifference > text.length) {
-                // We need to grow the array
-                char[] newText = new char[Math.max(text.length * 2, mSpaceUsed + javaCharDifference)];
-                System.arraycopy(text, 0, newText, 0, oldNextColumnIndex);
-                System.arraycopy(text, oldNextColumnIndex, newText, newNextColumnIndex, oldCharactersAfterColumn);
-                mText = text = newText;
-            } else {
-                System.arraycopy(text, oldNextColumnIndex, text, newNextColumnIndex, oldCharactersAfterColumn);
-            }
-        } else if (javaCharDifference < 0) {
-            // Shift the rest of the line left.
-            System.arraycopy(text, oldNextColumnIndex, text, newNextColumnIndex, mSpaceUsed - oldNextColumnIndex);
-        }
-        mSpaceUsed += javaCharDifference;
-
-        // Store char. A combining character is stored at the end of the existing contents so that it modifies them:
-        //noinspection ResultOfMethodCallIgnored - since we already now how many java chars is used.
-        Character.toChars(codePoint, text, oldStartOfColumnIndex + (newIsCombining ? oldCharactersUsedForColumn : 0));
-
-        if (oldCodePointDisplayWidth == 2 && newCodePointDisplayWidth == 1) {
-            // Replace second half of wide char with a space. Which mean that we actually add a ' ' java character.
-            if (mSpaceUsed + 1 > text.length) {
-                char[] newText = new char[Math.max(text.length * 2, mSpaceUsed + 1)];
-                System.arraycopy(text, 0, newText, 0, newNextColumnIndex);
-                System.arraycopy(text, newNextColumnIndex, newText, newNextColumnIndex + 1, mSpaceUsed - newNextColumnIndex);
-                mText = text = newText;
-            } else {
-                System.arraycopy(text, newNextColumnIndex, text, newNextColumnIndex + 1, mSpaceUsed - newNextColumnIndex);
-            }
-            text[newNextColumnIndex] = ' ';
-
-            ++mSpaceUsed;
-        } else if (oldCodePointDisplayWidth == 1 && newCodePointDisplayWidth == 2) {
-            if (columnToSet == mColumns - 1) {
-                throw new IllegalArgumentException("Cannot put wide character in last column");
-            } else if (columnToSet == mColumns - 2) {
-                // Truncate the line to the second part of this wide char:
-                mSpaceUsed = newNextColumnIndex;
-            } else {
-                // Overwrite the contents of the next column, which mean we actually remove java characters. Due to the
-                // check at the beginning of this method we know that we are not overwriting a wide char.
-                int newNextNextColumnIndex = newNextColumnIndex + (Character.isHighSurrogate(mText[newNextColumnIndex]) ? 2 : 1);
-                int nextLen = newNextNextColumnIndex - newNextColumnIndex;
-
-                // Shift the array leftwards.
-                System.arraycopy(text, newNextNextColumnIndex, text, newNextColumnIndex, mSpaceUsed - newNextNextColumnIndex);
-                mSpaceUsed -= nextLen;
-            }
-        }
+        shiftColumnStarts(spanNextCol, delta);
     }
 
     boolean isBlank() {

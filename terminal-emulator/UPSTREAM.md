@@ -85,6 +85,7 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
 | `TEST-002` | `TerminalEmulatorSecurityTest.java` | Adds paste sanitization, OSC 52, malformed escape/UTF-8, and resize regression tests. |
 | `BUG-010` (2026-12-30) | `TerminalRow.java`, `TerminalBuffer.java` | Resets `mLineWrap = false` in `TerminalRow.clear(...)` and clears `mLineWrap` in `TerminalBuffer.blockSet(...)` when blanking to the right edge so recycled/erased rows do not glue unrelated lines on copy, reflow, or word lookup. |
 | `BUG-011` (2026-12-30) | `TerminalEmulator.java` | Fixes `XTSAVE` (`CSI ? Pm s`) to copy the actual current bit state from `mCurrentDecSetFlags` instead of unconditionally setting `mSavedDecSetFlags |= internalBit`. |
+| `SEC-015` / `PERF-007` (2026-12-30) | `TerminalRow.java`, `TerminalEmulator.java`, `TerminalSession.java` | Eliminates `O(C^2)` rescanning in `TerminalRow.setChar(...)`, `findStartOfColumn(...)`, and `copyInterval(...)` via a lazily allocated column-start index and single-splice slice copying (preserving wide-char boundary splitting, combining marks, and same-row overlaps); coalesces horizontal-margin `CSI Ps S` (`SU`) into one `blockCopy` + `blockClear`; bounds `CSI Ps b` (`REP`) to graphic code points (`>= 0x20`, width `> 0`) and remaining columns on the current line with coalesced `IRM` shifting; and time-budgets `TerminalSession.drainOutput(...)` (8 ms per main-thread turn, yielding and re-posting when exceeded). |
 
 ## Re-Syncing with Future Upstream Releases
 

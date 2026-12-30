@@ -507,7 +507,12 @@ public final class TerminalEmulator {
      * @param length the number of bytes in the array to process
      */
     public void append(byte[] buffer, int length) {
-        for (int i = 0; i < length; i++)
+        append(buffer, 0, length);
+    }
+
+    void append(byte[] buffer, int offset, int length) {
+        final int end = offset + length;
+        for (int i = offset; i < end; i++)
             processByte(buffer[i]);
     }
 
@@ -1687,9 +1692,22 @@ public final class TerminalEmulator {
             }
             break;
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
-                final int linesToScroll = Math.min(getArg0(1), mBottomMargin - mTopMargin);
-                for (int i = 0; i < linesToScroll; i++)
-                    scrollDownOneLine();
+                final int linesBetween = mBottomMargin - mTopMargin;
+                final int linesToScroll = Math.min(getArg0(1), linesBetween);
+                if (mLeftMargin != 0 || mRightMargin != mColumns) {
+                    mScrollCounter += linesToScroll;
+                    final int linesToMove = linesBetween - linesToScroll;
+                    if (linesToMove > 0) {
+                        mScreen.blockCopy(mLeftMargin, mTopMargin + linesToScroll,
+                            mRightMargin - mLeftMargin, linesToMove,
+                            mLeftMargin, mTopMargin);
+                    }
+                    blockClear(mLeftMargin, mBottomMargin - linesToScroll,
+                        mRightMargin - mLeftMargin, linesToScroll);
+                } else {
+                    for (int i = 0; i < linesToScroll; i++)
+                        scrollDownOneLine();
+                }
                 break;
             }
             case 'T':
@@ -1737,11 +1755,31 @@ public final class TerminalEmulator {
             case '`': // Horizontal position absolute (HPA - http://www.vt100.net/docs/vt510-rm/HPA).
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
                 break;
-            case 'b': // Repeat the preceding graphic character Ps times (REP).
-                if (mLastEmittedCodePoint == -1) break;
-                final int numRepeat = Math.min(getArg0(1), mRows * mColumns);
-                for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
+            case 'b': { // Repeat the preceding graphic character Ps times (REP).
+                if (mLastEmittedCodePoint < 0x20 || mAboutToAutoWrap) break;
+                final int effectiveCodePoint = translateLineDrawingCodePoint(mLastEmittedCodePoint);
+                final int displayWidth = WcWidth.width(effectiveCodePoint);
+                if (displayWidth <= 0) break;
+                final int remainingCols = mRightMargin - mCursorCol;
+                if (remainingCols < displayWidth) break;
+                final int numRepeat = Math.min(getArg0(1), remainingCols / displayWidth);
+                if (numRepeat <= 0) break;
+                if (mInsertMode) {
+                    final int destCol = mCursorCol + numRepeat * displayWidth;
+                    if (destCol < mRightMargin) {
+                        mScreen.blockCopy(mCursorCol, mCursorRow, mRightMargin - destCol, 1, destCol, mCursorRow);
+                    }
+                    mInsertMode = false;
+                    try {
+                        for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
+                    } finally {
+                        mInsertMode = true;
+                    }
+                } else {
+                    for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
+                }
                 break;
+            }
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
                 // The important part that may still be used by some (tmux stores this value but does not currently use it)
                 // is the first response parameter identifying the terminal service class, where we send 64 for "vt420".
@@ -2361,6 +2399,47 @@ public final class TerminalEmulator {
         mEscapeState = ESC_NONE;
     }
 
+    private int translateLineDrawingCodePoint(int codePoint) {
+        if (!(mUseLineDrawingUsesG0 ? mUseLineDrawingG0 : mUseLineDrawingG1)) return codePoint;
+        // http://www.vt100.net/docs/vt102-ug/table5-15.html.
+        switch (codePoint) {
+            case '_': return ' '; // Blank.
+            case '`': return '◆'; // Diamond.
+            case '0': return '█'; // Solid block;
+            case 'a': return '▒'; // Checker board.
+            case 'b': return '␉'; // Horizontal tab.
+            case 'c': return '␌'; // Form feed.
+            case 'd': return '\r'; // Carriage return.
+            case 'e': return '␊'; // Linefeed.
+            case 'f': return '°'; // Degree.
+            case 'g': return '±'; // Plus-minus.
+            case 'h': return '\n'; // Newline.
+            case 'i': return '␋'; // Vertical tab.
+            case 'j': return '┘'; // Lower right corner.
+            case 'k': return '┐'; // Upper right corner.
+            case 'l': return '┌'; // Upper left corner.
+            case 'm': return '└'; // Left left corner.
+            case 'n': return '┼'; // Crossing lines.
+            case 'o': return '⎺'; // Horizontal line - scan 1.
+            case 'p': return '⎻'; // Horizontal line - scan 3.
+            case 'q': return '─'; // Horizontal line - scan 5.
+            case 'r': return '⎼'; // Horizontal line - scan 7.
+            case 's': return '⎽'; // Horizontal line - scan 9.
+            case 't': return '├'; // T facing rightwards.
+            case 'u': return '┤'; // T facing leftwards.
+            case 'v': return '┴'; // T facing upwards.
+            case 'w': return '┬'; // T facing downwards.
+            case 'x': return '│'; // Vertical line.
+            case 'y': return '≤'; // Less than or equal to.
+            case 'z': return '≥'; // Greater than or equal to.
+            case '{': return 'π'; // Pi.
+            case '|': return '≠'; // Not equal to.
+            case '}': return '£'; // UK pound.
+            case '~': return '·'; // Centered dot.
+            default: return codePoint;
+        }
+    }
+
     /**
      * Send a Unicode code point to the screen.
      *
@@ -2368,110 +2447,7 @@ public final class TerminalEmulator {
      */
     private void emitCodePoint(int codePoint) {
         mLastEmittedCodePoint = codePoint;
-        if (mUseLineDrawingUsesG0 ? mUseLineDrawingG0 : mUseLineDrawingG1) {
-            // http://www.vt100.net/docs/vt102-ug/table5-15.html.
-            switch (codePoint) {
-                case '_':
-                    codePoint = ' '; // Blank.
-                    break;
-                case '`':
-                    codePoint = '◆'; // Diamond.
-                    break;
-                case '0':
-                    codePoint = '█'; // Solid block;
-                    break;
-                case 'a':
-                    codePoint = '▒'; // Checker board.
-                    break;
-                case 'b':
-                    codePoint = '␉'; // Horizontal tab.
-                    break;
-                case 'c':
-                    codePoint = '␌'; // Form feed.
-                    break;
-                case 'd':
-                    codePoint = '\r'; // Carriage return.
-                    break;
-                case 'e':
-                    codePoint = '␊'; // Linefeed.
-                    break;
-                case 'f':
-                    codePoint = '°'; // Degree.
-                    break;
-                case 'g':
-                    codePoint = '±'; // Plus-minus.
-                    break;
-                case 'h':
-                    codePoint = '\n'; // Newline.
-                    break;
-                case 'i':
-                    codePoint = '␋'; // Vertical tab.
-                    break;
-                case 'j':
-                    codePoint = '┘'; // Lower right corner.
-                    break;
-                case 'k':
-                    codePoint = '┐'; // Upper right corner.
-                    break;
-                case 'l':
-                    codePoint = '┌'; // Upper left corner.
-                    break;
-                case 'm':
-                    codePoint = '└'; // Left left corner.
-                    break;
-                case 'n':
-                    codePoint = '┼'; // Crossing lines.
-                    break;
-                case 'o':
-                    codePoint = '⎺'; // Horizontal line - scan 1.
-                    break;
-                case 'p':
-                    codePoint = '⎻'; // Horizontal line - scan 3.
-                    break;
-                case 'q':
-                    codePoint = '─'; // Horizontal line - scan 5.
-                    break;
-                case 'r':
-                    codePoint = '⎼'; // Horizontal line - scan 7.
-                    break;
-                case 's':
-                    codePoint = '⎽'; // Horizontal line - scan 9.
-                    break;
-                case 't':
-                    codePoint = '├'; // T facing rightwards.
-                    break;
-                case 'u':
-                    codePoint = '┤'; // T facing leftwards.
-                    break;
-                case 'v':
-                    codePoint = '┴'; // T facing upwards.
-                    break;
-                case 'w':
-                    codePoint = '┬'; // T facing downwards.
-                    break;
-                case 'x':
-                    codePoint = '│'; // Vertical line.
-                    break;
-                case 'y':
-                    codePoint = '≤'; // Less than or equal to.
-                    break;
-                case 'z':
-                    codePoint = '≥'; // Greater than or equal to.
-                    break;
-                case '{':
-                    codePoint = 'π'; // Pi.
-                    break;
-                case '|':
-                    codePoint = '≠'; // Not equal to.
-                    break;
-                case '}':
-                    codePoint = '£'; // UK pound.
-                    break;
-                case '~':
-                    codePoint = '·'; // Centered dot.
-                    break;
-            }
-        }
+        codePoint = translateLineDrawingCodePoint(codePoint);
 
         final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
         final int displayWidth = WcWidth.width(codePoint);
