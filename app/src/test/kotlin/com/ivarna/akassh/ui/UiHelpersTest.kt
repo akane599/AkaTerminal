@@ -169,6 +169,34 @@ class UiHelpersTest {
         )
     }
 
+    @Test
+    fun `secret-bearing fields across key, prompt, and host screens never use rememberSaveable`() {
+        val filesToCheck = listOf(
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/KeysScreen.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/components/SshPromptDialogs.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/HostsScreen.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/HostEditorSheet.kt",
+        )
+        val forbiddenSaveable = Regex(
+            """\b(?:var|val)\s+(password|passphrase|keyText|startupCommand|answers)\s+(?:by|=)\s+rememberSaveable\b""",
+        )
+        val offenders = mutableListOf<String>()
+        for (path in filesToCheck) {
+            val file = File(path)
+            assertTrue("Expected source file $path to exist", file.isFile)
+            file.readLines().forEachIndexed { idx, line ->
+                if (forbiddenSaveable.containsMatchIn(line)) {
+                    offenders += "$path:${idx + 1}: ${line.trim()}"
+                }
+            }
+        }
+        assertEquals(
+            "Secret-bearing UI state must use remember (never rememberSaveable); see also SecurityUiBoundariesRobolectricTest",
+            emptyList<String>(),
+            offenders,
+        )
+    }
+
     // Port forwards
 
     private val draft = ForwardDraft(
