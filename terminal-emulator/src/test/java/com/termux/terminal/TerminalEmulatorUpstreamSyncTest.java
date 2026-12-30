@@ -81,6 +81,28 @@ public class TerminalEmulatorUpstreamSyncTest {
     }
 
     @Test
+    public void sgr_isoColonFormWithColourSpace() {
+        for (String colour : new String[]{"2::10:20:30", "2:0:10:20:30", "2:10:20:30"}) {
+            TerminalEmulator emu = new TerminalEmulator(
+                new TerminalEmulatorSecurityTest.RecordingOutput(), 20, 4, 100, null
+            );
+            TerminalEmulatorSecurityTest.feed(emu, "\u001b[38:" + colour + ";48:" + colour + ";58:" + colour + ";1m");
+            assertEquals(colour, 0xFF0A141E, emu.mForeColor);
+            assertEquals(colour, 0xFF0A141E, emu.mBackColor);
+            assertEquals(colour, 0xFF0A141E, emu.mUnderlineColor);
+            assertEquals(colour, TextStyle.CHARACTER_ATTRIBUTE_BOLD, emu.mEffect);
+        }
+
+        // The semicolon form has no such slot: a fifth parameter is an attribute of its own.
+        TerminalEmulator emu = new TerminalEmulator(
+            new TerminalEmulatorSecurityTest.RecordingOutput(), 20, 4, 100, null
+        );
+        TerminalEmulatorSecurityTest.feed(emu, "\u001b[38;2;10;20;30;1m");
+        assertEquals(0xFF0A141E, emu.mForeColor);
+        assertEquals(TextStyle.CHARACTER_ATTRIBUTE_BOLD, emu.mEffect);
+    }
+
+    @Test
     public void horizontalMargins_respectedByReverseIndexScrollDownAndScrollStyle() {
         TerminalEmulator emu = new TerminalEmulator(
             new TerminalEmulatorSecurityTest.RecordingOutput(), 6, 3, 100, null

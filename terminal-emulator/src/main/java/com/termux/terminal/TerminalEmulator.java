@@ -2077,12 +2077,16 @@ public final class TerminalEmulator {
                 if (i + 2 > mArgIndex) continue;
                 int firstArg = mArgs[i + 1];
                 if (firstArg == 2) {
-                    if (i + 4 > mArgIndex) {
+                    int subParams = 0;
+                    while (i + 1 + subParams <= mArgIndex && (mArgsSubParamsBitSet & (1 << (i + 1 + subParams))) != 0) subParams++;
+                    // Exactly "38:2:<colour space>:R:G:B" has a slot (often empty) in front of the colour.
+                    int rgb = i + (subParams == 5 ? 3 : 2);
+                    if (rgb + 2 > mArgIndex) {
                         Logger.logWarn(mClient, LOG_TAG, "Too few CSI" + code + ";2 RGB arguments");
                     } else {
-                        int red = getArg(i + 2, 0, false);
-                        int green = getArg(i + 3, 0, false);
-                        int blue = getArg(i + 4, 0, false);
+                        int red = getArg(rgb, 0, false);
+                        int green = getArg(rgb + 1, 0, false);
+                        int blue = getArg(rgb + 2, 0, false);
 
                         if (red < 0 || green < 0 || blue < 0 || red > 255 || green > 255 || blue > 255) {
                             finishSequenceAndLogError("Invalid RGB: " + red + "," + green + "," + blue);
@@ -2094,7 +2098,7 @@ public final class TerminalEmulator {
                                 case 58: mUnderlineColor = argbColor; break;
                             }
                         }
-                        i += 4; // "2;P_r;P_g;P_b"
+                        i = rgb + 2; // "2;P_r;P_g;P_b"
                     }
                 } else if (firstArg == 5) {
                     int color = getArg(i + 2, 0, false);
