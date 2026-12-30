@@ -1,0 +1,97 @@
+package com.termux.terminal;
+
+import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
+
+public class TerminalBufferTest {
+
+    private static TerminalEmulator emulator(int columns, int rows) {
+        return new TerminalEmulator(new TerminalEmulatorSecurityTest.RecordingOutput(), columns, rows, 100, null);
+    }
+
+    private static void feed(TerminalEmulator emulator, String text) {
+        TerminalEmulatorSecurityTest.feed(emulator, text);
+    }
+
+    private static void feedHistory(TerminalEmulator emulator, int lines) {
+        for (int i = 0; i < lines; i++) feed(emulator, "history " + i + "\r\n");
+    }
+
+    /** The text of whole rows, wrapped rows joined as in a copied selection. */
+    private static String rows(TerminalEmulator emulator, int first, int last) {
+        return emulator.getScreen().getSelectedText(0, first, emulator.mColumns, last);
+    }
+
+    private static void assertCursor(TerminalEmulator emulator, int row, int column) {
+        assertEquals("cursor row", row, emulator.getCursorRow());
+        assertEquals("cursor column", column, emulator.getCursorCol());
+    }
+
+    @Test
+    public void reverseIndex_movesTheWrapFlags() {
+        TerminalEmulator e = emulator(10, 6);
+        // A pager scrolling back by one line.
+        feed(e, "\u001b[?1049h\u001b[Hrm -rf ./b\r\nlong-line-wraps\r\nthree\r\nfour\u001b[H\u001bMprevious");
+        assertEquals("previous\nrm -rf ./b\nlong-line-wraps\nthree\nfour", rows(e, 0, 5));
+    }
+
+    @Test
+    public void deleteLines_movesTheWrapFlags() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Ha\r\nb\r\nlong-line-wraps\r\nthree\u001b[H\u001b[2M");
+        assertEquals("long-line-wraps\nthree", rows(e, 0, 2));
+    }
+
+    @Test
+    public void insertLines_movesTheWrapFlags() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Hhttps://x.y/abcdefg\r\nplain\u001b[H\u001b[L");
+        assertEquals("\nhttps://x.y/abcdefg\nplain", rows(e, 0, 3));
+    }
+
+    @Test
+    public void scrollDown_movesTheWrapFlags() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Hhttps://x.y/abcdefg\r\nplain\u001b[H\u001b[T");
+        assertEquals("\nhttps://x.y/abcdefg\nplain", rows(e, 0, 3));
+    }
+
+    @Test
+    public void copyRectangle_ofWholeRowsCopiesTheWrapFlags() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Hlong-line-wraps\u001b[1;1;2;10;1;4;1;1$v");
+        assertEquals("long-line-wraps", rows(e, 0, 1));
+        assertEquals("long-line-wraps", rows(e, 3, 4));
+    }
+
+    @Test
+    public void insertAndDeleteLines_insideAWrappedLineEndTheRowAbove() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Hlong-line-wraps\r\nthree\u001b[2;1H\u001b[Lnew");
+        assertEquals("long-line-\nnew\nwraps\nthree", rows(e, 0, 3));
+
+        e = emulator(10, 6);
+        feed(e, "\u001b[Hlong-line-wraps\r\nthree\u001b[2;1H\u001b[M");
+        assertEquals("long-line-\nthree", rows(e, 0, 1));
+
+        // More lines than there are below the cursor: nothing is moved, the rows are only cleared.
+        e = emulator(10, 6);
+        feed(e, "\u001b[Hlong-line-wraps\r\nthree\u001b[2;1H\u001b[9Lnew");
+        assertEquals("long-line-\nnew", rows(e, 0, 1));
+    }
+
+    @Test
+    public void scrollDown_endsTheRowWhoseContinuationIsPushedOut() {
+        TerminalEmulator e = emulator(10, 6);
+        feed(e, "\u001b[Ha\r\nlong-line-wraps\r\nbelow\u001b[1;3r\u001b[T");
+        assertEquals("\na\nlong-line-\nbelow", rows(e, 0, 3));
+    }
+
+    @Test
+    public void reverseIndex_endsTheRowAtTheBottomOfTheTranscript() {
+        TerminalEmulator e = emulator(10, 3);
+        feed(e, "long-line-wraps\r\nb\r\nc\u001b[H\u001bM");
+        assertEquals("long-line-\n\nwraps", rows(e, -1, 1));
+    }
+}

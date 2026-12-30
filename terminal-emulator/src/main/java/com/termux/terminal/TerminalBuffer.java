@@ -443,8 +443,22 @@ public final class TerminalBuffer {
         for (int y = 0; y < h; y++) {
             int y2 = copyingUp ? y : (h - (y + 1));
             TerminalRow sourceRow = allocateFullLineIfNecessary(externalToInternalRow(sy + y2));
-            allocateFullLineIfNecessary(externalToInternalRow(dy + y2)).copyInterval(sourceRow, sx, sx + w, dx);
+            TerminalRow destRow = allocateFullLineIfNecessary(externalToInternalRow(dy + y2));
+            destRow.copyInterval(sourceRow, sx, sx + w, dx);
+            if (w == mColumns) destRow.mLineWrap = sourceRow.mLineWrap;
         }
+        if (w == mColumns && sy != dy) {
+            // The rows at the edges of the moved block no longer continue on the row below them. When moving down,
+            // the callers clear the rows left free, so the row above the source has lost its continuation as well.
+            endLineAt(dy - 1);
+            endLineAt(dy + h - 1);
+            if (dy > sy) endLineAt(sy - 1);
+        }
+    }
+
+    /** Clear the wrap flag of a row, which may be in the transcript or, then without effect, above its start. */
+    private void endLineAt(int row) {
+        if (row >= -mActiveTranscriptRows) allocateFullLineIfNecessary(externalToInternalRow(row)).mLineWrap = false;
     }
 
     /**
