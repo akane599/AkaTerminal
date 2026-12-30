@@ -11,8 +11,10 @@ class PowerAndNetworkMonitorTest {
 
     private val calls = mutableListOf<String>()
     private var mode = MoshBackgroundMode.ECO
+    private var isWakeLockHeld = false
     private val monitor = PowerAndNetworkMonitor(
         { mode },
+        { isWakeLockHeld },
         object : PowerAndNetworkMonitor.Listener {
             override fun onPolicyChanged(isInBackground: Boolean, moshPowerState: MoshPowerState) {
                 calls += "$moshPowerState background=$isInBackground"
@@ -62,6 +64,16 @@ class PowerAndNetworkMonitorTest {
         // The Mosh state stays the same, but the SSH keepalive may have changed.
         monitor.reapplyPreferences()
         assertEquals(listOf("FOREGROUND background=false"), takeCalls())
+    }
+
+    @Test
+    fun `a held wake lock is taken into account on the way to the background`() {
+        monitor.setAppForeground(true)
+        takeCalls()
+
+        isWakeLockHeld = true
+        monitor.setScreenOn(false)
+        assertEquals(listOf("BACKGROUND_ALWAYS background=true"), takeCalls())
     }
 
     @Test

@@ -30,12 +30,15 @@ object PowerPolicy {
     fun isEffectivelyInBackground(isAppForeground: Boolean, isScreenOn: Boolean): Boolean =
         !(isAppForeground && isScreenOn)
 
+    /** A held wake lock beats [backgroundMode]: the user asked for output to keep arriving. */
     fun effectiveMoshPowerState(
         isAppForeground: Boolean,
         isScreenOn: Boolean,
         backgroundMode: MoshBackgroundMode,
+        isWakeLockHeld: Boolean,
     ): MoshPowerState = when {
         !isEffectivelyInBackground(isAppForeground, isScreenOn) -> MoshPowerState.FOREGROUND
+        isWakeLockHeld -> MoshPowerState.BACKGROUND_ALWAYS
         else -> when (backgroundMode) {
             MoshBackgroundMode.ECO -> MoshPowerState.BACKGROUND_ECO
             MoshBackgroundMode.NAT_KEEPALIVE_60S -> MoshPowerState.BACKGROUND_NAT_60S
@@ -83,13 +86,14 @@ internal class DefaultNetworkTracker {
 @MainThread
 class PowerAndNetworkMonitor internal constructor(
     private val backgroundMode: () -> MoshBackgroundMode,
+    private val isWakeLockHeld: () -> Boolean,
     private val listener: Listener,
 ) {
-    constructor(context: Context, listener: Listener) :
-        this({ BatteryPreferences.getMoshBackgroundMode(context) }, listener)
+    constructor(context: Context, isWakeLockHeld: () -> Boolean, listener: Listener) :
+        this({ BatteryPreferences.getMoshBackgroundMode(context) }, isWakeLockHeld, listener)
 
     interface Listener {
-        /** Apply this policy to every connection; also sent when only the preferences changed. */
+        /** Apply this policy to every connection; also sent when only the preferences or the wake lock changed. */
         fun onPolicyChanged(isInBackground: Boolean, moshPowerState: MoshPowerState)
 
         /** The user is looking again; follows [onPolicyChanged]. */
@@ -166,7 +170,7 @@ class PowerAndNetworkMonitor internal constructor(
         networkCallback = null
     }
 
-    /** Call when the battery preferences changed, so that open connections follow them at once. */
+    /** Call when the battery preferences or the wake lock changed, so that open connections follow at once. */
     fun reapplyPreferences() = applyPolicy(isForced = true)
 
     internal fun setAppForeground(isForeground: Boolean) {
@@ -181,7 +185,9 @@ class PowerAndNetworkMonitor internal constructor(
 
     private fun applyPolicy(isForced: Boolean) {
         val isForeground = !PowerPolicy.isEffectivelyInBackground(isAppForeground, isScreenOn)
-        val moshState = PowerPolicy.effectiveMoshPowerState(isAppForeground, isScreenOn, backgroundMode())
+        val moshState = PowerPolicy.effectiveMoshPowerState(
+            isAppForeground, isScreenOn, backgroundMode(), isWakeLockHeld(),
+        )
         val isReturn = isForeground && !_isEffectivelyForeground.value
         // The Mosh state differs whenever the visibility does.
         if (!isForced && moshState == appliedMoshState) return

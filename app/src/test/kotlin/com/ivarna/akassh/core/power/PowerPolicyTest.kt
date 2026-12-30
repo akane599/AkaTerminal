@@ -18,7 +18,12 @@ class PowerPolicyTest {
     @Test
     fun `a visible app on a lit screen is in the foreground, whatever the background mode`() {
         for (mode in MoshBackgroundMode.entries) {
-            assertEquals(MoshPowerState.FOREGROUND, PowerPolicy.effectiveMoshPowerState(true, true, mode))
+            for (isWakeLockHeld in listOf(false, true)) {
+                assertEquals(
+                    MoshPowerState.FOREGROUND,
+                    PowerPolicy.effectiveMoshPowerState(true, true, mode, isWakeLockHeld),
+                )
+            }
         }
         assertFalse(PowerPolicy.isEffectivelyInBackground(true, true))
     }
@@ -29,7 +34,22 @@ class PowerPolicyTest {
         for ((isAppForeground, isScreenOn) in listOf(true to false, false to true, false to false)) {
             assertTrue(PowerPolicy.isEffectivelyInBackground(isAppForeground, isScreenOn))
             for ((mode, state) in backgroundStates) {
-                assertEquals(state, PowerPolicy.effectiveMoshPowerState(isAppForeground, isScreenOn, mode))
+                assertEquals(
+                    state,
+                    PowerPolicy.effectiveMoshPowerState(isAppForeground, isScreenOn, mode, isWakeLockHeld = false),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun heldWakeLock_keepsMoshActiveInTheBackground() {
+        for ((isAppForeground, isScreenOn) in listOf(true to false, false to true, false to false)) {
+            for (mode in MoshBackgroundMode.entries) {
+                assertEquals(
+                    MoshPowerState.BACKGROUND_ALWAYS,
+                    PowerPolicy.effectiveMoshPowerState(isAppForeground, isScreenOn, mode, isWakeLockHeld = true),
+                )
             }
         }
     }

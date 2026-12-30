@@ -172,7 +172,7 @@ object AppRuntime {
             },
             isLockEnabled = { BatteryPreferences.isBiometricLockEnabled(appContext) },
         )
-        powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
+        powerMonitor = PowerAndNetworkMonitor(appContext, { TerminalWakeLock.held.value }, PowerListener)
         ConnectionService.registerHost(
             object : ConnectionServiceHost {
                 override fun liveSessionCount(): Int = if (isExiting) 0 else sessions.liveSessionCount
@@ -203,6 +203,10 @@ object AppRuntime {
             },
         )
         powerMonitor.start(appContext)
+        scope.launch(Dispatchers.Main) {
+            // The first value is the one that start() has just applied, or a newer one.
+            TerminalWakeLock.held.collect { powerMonitor.reapplyPreferences() }
+        }
         scope.launch {
             vaultAutoLock.isUnlockDue.collect { unlockDue ->
                 if (unlockDue) sftpTransfers.cancelPendingOverwrite()

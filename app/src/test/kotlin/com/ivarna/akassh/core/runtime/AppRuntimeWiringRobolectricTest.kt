@@ -15,6 +15,7 @@ import com.ivarna.akassh.core.ssh.SshConnectionManager
 import com.ivarna.akassh.core.ssh.SshDialer
 import com.ivarna.akassh.core.ssh.SshLink
 import com.ivarna.akassh.core.terminal.OpenSessionResult
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultState
@@ -150,6 +151,7 @@ class AppRuntimeWiringRobolectricTest {
         val events = mutableListOf<String>()
         val monitor = PowerAndNetworkMonitor(
             app,
+            { false },
             object : PowerAndNetworkMonitor.Listener {
                 override fun onPolicyChanged(isInBackground: Boolean, moshPowerState: MoshPowerState) {
                     events += "policy:$isInBackground:$moshPowerState"
@@ -276,6 +278,21 @@ class AppRuntimeWiringRobolectricTest {
 
         callback.onAvailable(org.robolectric.shadows.ShadowNetwork.newInstance(2))
         assertTrue(rebind.getBoolean(mosh))
+    }
+
+    @Test
+    fun wakeLockToggledInTheBackground_reachesOpenMoshSessions() {
+        AppRuntime.powerMonitor.setAppForeground(true)
+        val mosh = openMoshTab()
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        ShadowLooper.idleMainLooper()
+        assertEquals(MoshPowerState.BACKGROUND_ECO, mosh.powerStateForTest)
+
+        TerminalWakeLock.acquire(app)
+        awaitCondition { mosh.powerStateForTest == MoshPowerState.BACKGROUND_ALWAYS }
+
+        TerminalWakeLock.release()
+        awaitCondition { mosh.powerStateForTest == MoshPowerState.BACKGROUND_ECO }
     }
 
     @Test
