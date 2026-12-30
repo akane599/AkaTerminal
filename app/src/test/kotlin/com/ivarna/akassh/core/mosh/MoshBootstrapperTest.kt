@@ -184,6 +184,13 @@ class MoshBootstrapperTest {
         assertTrue(message, message.contains("isn't installed"))
     }
 
+    @Test
+    fun remoteText_cannotReorderTheMessage() {
+        val bidi = listOf(0x061C, 0x200E, 0x200F) + (0x202A..0x202E) + (0x2066..0x2069)
+        val message = failure(1, bidi.joinToString("") { "a${it.toChar()}" } + "\u05D0 end")
+        assertTrue(message, message.endsWith(": " + "a".repeat(bidi.size) + "\u05D0 end"))
+    }
+
     private fun failure(exitCode: Int, stderr: String, of: HostProfile = profile): String =
         assertThrows(MoshBootstrapException::class.java) {
             bootstrap(FakeConnector(SshExecResult(exitCode, "", stderr, "192.0.2.7")), of)

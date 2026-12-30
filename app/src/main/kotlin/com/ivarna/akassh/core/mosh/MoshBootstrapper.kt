@@ -129,6 +129,7 @@ private const val MAX_MOSH_MESSAGE_LENGTH = 512
 /**
  * Strips C0 (`0x00..0x1F`, replacing CR/LF/TAB with spaces), DEL (`0x7F`), and C1 (`0x80..0x9F`)
  * control characters and caps length so remote stderr/disconnect text cannot inject VT/OSC sequences.
+ * BiDi controls go too: they could make the text read differently from what it is.
  */
 internal fun sanitizeMoshMessage(raw: String, maxLength: Int = MAX_MOSH_MESSAGE_LENGTH): String {
     val out = StringBuilder(minOf(raw.length, maxLength))
@@ -137,8 +138,12 @@ internal fun sanitizeMoshMessage(raw: String, maxLength: Int = MAX_MOSH_MESSAGE_
         when {
             ch == '\r' || ch == '\n' || ch == '\t' -> if (out.isNotEmpty()) out.append(' ')
             ch.code == 0x20 -> if (out.isNotEmpty()) out.append(' ')
+            isBidiControl(ch.code) -> Unit
             ch.code in 0x21..0x7E || ch.code > 0x9F -> out.append(ch)
         }
     }
     return out.toString().trimEnd()
 }
+
+private fun isBidiControl(code: Int): Boolean =
+    code == 0x061C || code == 0x200E || code == 0x200F || code in 0x202A..0x202E || code in 0x2066..0x2069
