@@ -34,6 +34,7 @@ jobs:
           :app:compileDebugAndroidTestKotlin
           :app:lintDebug
           :terminal-emulator:lintDebug
+          :terminal-view:lintDebug
           :app:assembleDebug
           :app:assembleRelease
 
@@ -53,4 +54,5 @@ jobs:
             app/build/test-results/
             terminal-emulator/build/reports/
             terminal-emulator/build/test-results/
+            terminal-view/build/reports/
           retention-days: 14

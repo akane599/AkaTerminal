@@ -43,6 +43,7 @@ jobs:
             :terminal-emulator:testDebugUnitTest
             :app:lintDebug
             :terminal-emulator:lintDebug
+            :terminal-view:lintDebug
           )
           [ "$VARIANT" != debug ] && tasks+=(:app:testReleaseUnitTest)
           ./gradlew --console=plain "${tasks[@]}"

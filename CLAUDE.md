@@ -8,7 +8,8 @@ AkaSSH (`com.ivarna.akassh`, `v0.1.0`, `versionCode = 1`) is a standalone, pure-
 - **Modules (`settings.gradle.kts`):**
   - `:app` (`app/src/main/kotlin/com/ivarna/akassh/`) — Kotlin + Jetpack Compose (Material 3 dark-only Akane-iro theme), single activity `MainActivity`, foreground service `ConnectionService`.
   - `:terminal-emulator` (`terminal-emulator/src/main/java/com/termux/terminal/`) — Vendored `termux-app` v0.118.3 pure-Java terminal emulator adapted to `TerminalTransport`.
-- **Key dependencies (`gradle/libs.versions.toml`):** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.86`, `com.github.termux.termux-app:terminal-view:v0.118.3` (JitPack scoped to that group only), `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, `androidx.biometric:1.1.0`.
+  - `:terminal-view` (`terminal-view/src/main/java/com/termux/view/`) — Vendored `termux-app` v0.118.3 pure-Java `TerminalView` widget.
+- **Key dependencies (`gradle/libs.versions.toml`):** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.86`, `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, `androidx.biometric:1.1.0` (verified via `gradle/verification-metadata.xml`; no JitPack dependency).
 
 ## Architecture Map (`:app`)
 - `core/runtime/` — `AppRuntime` process-wide wiring, `SshInteractionBridge` (serialized UI prompt bridge), `VaultAutoLock` (30 s `elapsedRealtime` grace timer).

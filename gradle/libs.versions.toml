@@ -10,7 +10,7 @@ junit = "4.13.2"
 junitVersion = "1.2.1"
 androidxTestCore = "1.6.1"
 robolectric = "4.14.1"
-termuxApp = "v0.118.3"
+androidxAnnotation = "1.7.0"
 jsch = "2.28.9"
 bouncycastle = "1.86"
 kotlinxSerialization = "1.7.3"
@@ -30,8 +30,7 @@ androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
 androidx-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-material3 = { group = "androidx.compose.material3", name = "material3" }
-# terminal-view only; terminal-emulator is the :terminal-emulator source module. No termux-shared/guava.
-termux-terminal-view = { group = "com.github.termux.termux-app", name = "terminal-view", version.ref = "termuxApp" }
+androidx-annotation = { group = "androidx.annotation", name = "annotation", version.ref = "androidxAnnotation" }
 androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
 androidx-fragment-ktx = { group = "androidx.fragment", name = "fragment-ktx", version.ref = "fragmentKtx" }
 jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }

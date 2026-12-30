@@ -16,15 +16,10 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven {
-            url = uri("https://jitpack.io")
-            content {
-                includeGroup("com.github.termux.termux-app")
-            }
-        }
     }
 }
 
 rootProject.name = "AkaSSH"
 include(":app")
 include(":terminal-emulator")
+include(":terminal-view")

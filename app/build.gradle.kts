@@ -204,11 +204,8 @@ dependencies {
     implementation(libs.jsch)
     implementation(libs.bouncycastle)
 
-    // Embedded terminal (termux-app GPLv3: the app stays open source; see LICENSE/README).
-    // The view is the published v0.118.3; the emulator is our patched :terminal-emulator source.
-    implementation(libs.termux.terminal.view) {
-        exclude(group = "com.github.termux.termux-app", module = "terminal-emulator")
-    }
+    // Embedded terminal (termux-app v0.118.3 GPLv3: vendored local modules; see LICENSE/README).
+    implementation(project(":terminal-view"))
     implementation(project(":terminal-emulator"))
 
     testImplementation(libs.junit)

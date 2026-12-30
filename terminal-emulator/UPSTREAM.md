@@ -1,8 +1,8 @@
 # Upstream Provenance & Local Patches (`:terminal-emulator`)
 
 This Android library module vendors the Java terminal emulation engine from
-Termux (`terminal-emulator`) and pairs it with the matching published
-`terminal-view` artifact pinned in [`gradle/libs.versions.toml`](../gradle/libs.versions.toml).
+Termux (`terminal-emulator`) and pairs it with the vendored `:terminal-view`
+module from the same upstream commit.
 
 ## Upstream Base
 
@@ -12,7 +12,7 @@ Termux (`terminal-emulator`) and pairs it with the matching published
 | Upstream subdirectory | `terminal-emulator/` |
 | Synced release tag | `v0.118.3` |
 | Exact commit SHA | `5b657c6adf4304e5198951ce815fe0205dcac29c` |
-| Matching `terminal-view` coordinate | `com.github.termux.termux-app:terminal-view:v0.118.3` |
+| Matching `terminal-view` module | Vendored locally in [`:terminal-view`](../terminal-view/UPSTREAM.md) at the same commit SHA |
 | License | GPL-3.0-only (GNU General Public License v3.0) |
 
 ## Removed Upstream Files (Pure-Java Transport Architecture)

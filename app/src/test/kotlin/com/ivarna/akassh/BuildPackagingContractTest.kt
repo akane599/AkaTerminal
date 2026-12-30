@@ -2,6 +2,7 @@ package com.ivarna.akassh
 
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -245,6 +246,38 @@ class BuildPackagingContractTest {
             "scripts/test_verify_release_apk.py failed (exit=$exitCode):\n$output",
             0,
             exitCode,
+        )
+    }
+
+    @Test
+    fun supplyChain_noJitpackRepo_vendoredTerminalView_andVerificationMetadataEnabled() {
+        val root = repoRoot()
+        val settingsText = File(root, "settings.gradle.kts").readText()
+        assertFalse(
+            "settings.gradle.kts must not depend on JitPack after vendoring :terminal-view",
+            settingsText.contains("jitpack.io", ignoreCase = true),
+        )
+        assertTrue(
+            "settings.gradle.kts must include local :terminal-view module",
+            settingsText.contains("""include(":terminal-view")"""),
+        )
+        assertTrue(
+            "Expected vendored terminal-view/build.gradle.kts",
+            File(root, "terminal-view/build.gradle.kts").isFile,
+        )
+        assertTrue(
+            "Expected vendored TerminalView.java",
+            File(root, "terminal-view/src/main/java/com/termux/view/TerminalView.java").isFile,
+        )
+
+        val verificationFile = File(root, "gradle/verification-metadata.xml")
+        assertTrue("Expected Gradle dependency verification file at $verificationFile", verificationFile.isFile)
+        val xml = verificationFile.readText()
+        assertTrue("verification-metadata.xml must enable metadata verification", xml.contains("<verify-metadata>true</verify-metadata>"))
+        assertTrue("verification-metadata.xml must pin sha256 hashes", xml.contains("<sha256 value="))
+        assertFalse(
+            "verification-metadata.xml must not retain external JitPack termux-app artifacts",
+            xml.contains("com.github.termux.termux-app"),
         )
     }
 }
