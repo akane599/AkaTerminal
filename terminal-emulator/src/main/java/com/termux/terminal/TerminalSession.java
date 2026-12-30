@@ -355,6 +355,7 @@ public final class TerminalSession extends TerminalOutput {
         mEmulator.endSynchronizedOutput();
         if (isRunning()) {
             mTransport.refreshSize(mEmulator.mColumns, mEmulator.mRows);
+            if (mPtySize != null) mPtySize.markApplied(mEmulator.mColumns, mEmulator.mRows);
         }
         notifyScreenUpdate();
     }

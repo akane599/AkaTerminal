@@ -645,6 +645,30 @@ public class TerminalSessionTransportTest {
         assertEquals(1, client.textChanges);
     }
 
+    @Test
+    public void refreshDuringPendingResize_remoteEndsAtTheGridSize() {
+        session.updateSize(COLUMNS, ROWS);
+        session.updateSize(COLUMNS, 8);
+        session.forceRefresh();
+        session.updateSize(COLUMNS, ROWS);
+        mainThread.advance(PtySizeCoalescer.DELAY_MS);
+
+        assertEquals(ROWS, session.getEmulator().mRows);
+        assertEquals(List.of("40x8"), transport.refreshes);
+        assertEquals("The remote was last told 40x8", List.of("40x4"), transport.resizes);
+    }
+
+    @Test
+    public void refreshDuringPendingResize_sendsTheSizeOnce() {
+        session.updateSize(COLUMNS, ROWS);
+        session.updateSize(COLUMNS, 8);
+        session.forceRefresh();
+        mainThread.advance(PtySizeCoalescer.DELAY_MS);
+
+        assertEquals(List.of("40x8"), transport.refreshes);
+        assertTrue(transport.resizes.toString(), transport.resizes.isEmpty());
+    }
+
     @Test(timeout = 60_000)
     public void saturatedOutput_keepsOneDrainMessage() throws Exception {
         session.updateSize(COLUMNS, ROWS);

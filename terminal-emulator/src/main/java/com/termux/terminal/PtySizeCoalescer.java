@@ -55,6 +55,13 @@ public final class PtySizeCoalescer {
         mScheduler.postDelayed(mFlush, mDelayMs);
     }
 
+    /** The pty was given this size by another way (a refresh); a pending size is out of date. */
+    void markApplied(int columns, int rows) {
+        cancel();
+        mAppliedColumns = columns;
+        mAppliedRows = rows;
+    }
+
     /** Drops a pending size, e.g. once the pty is closed. */
     public void cancel() {
         mPending = false;
