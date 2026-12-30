@@ -101,4 +101,32 @@ class BuildPackagingContractTest {
             unexcluded.isEmpty(),
         )
     }
+
+    @Test
+    fun releaseSigningConfig_resolvesStoreFileFromRootAndValidatesPropertiesCleanly() {
+        val buildScript = appBuildGradle().readText()
+
+        assertTrue(
+            "storeFile must resolve relative to rootProject, not :app subproject",
+            !buildScript.contains("""storeFile = file(keystoreProperties"""),
+        )
+        assertTrue(
+            "storeFile must be resolved via rootProject.file(...)",
+            buildScript.contains("""storeFile = rootProject.file(requireSigningProp("storeFile"))"""),
+        )
+        assertTrue(
+            "keystore.properties entries must not use unchecked `as String` casts",
+            !Regex("""keystoreProperties\[[^\]]+]\s+as\s+String""").containsMatchIn(buildScript),
+        )
+        assertTrue(
+            "app/build.gradle.kts must validate signing properties with GradleException",
+            buildScript.contains("fun requireSigningProp(") &&
+                buildScript.contains("GradleException("),
+        )
+        assertTrue(
+            "incomplete keystore.properties must fail release signing tasks without breaking non-release tasks",
+            buildScript.contains("missingSigningKeys") &&
+                buildScript.contains("gradle.taskGraph.whenReady"),
+        )
+    }
 }

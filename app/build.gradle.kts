@@ -48,14 +48,50 @@ android {
     if (keystorePropertiesFile.exists()) {
         keystorePropertiesFile.inputStream().use(keystoreProperties::load)
     }
+    val requiredSigningKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    val missingSigningKeys = if (keystorePropertiesFile.exists()) {
+        requiredSigningKeys.filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+    } else {
+        emptyList()
+    }
+    val hasCompleteSigningConfig = keystorePropertiesFile.exists() && missingSigningKeys.isEmpty()
+
+    fun requireSigningProp(key: String): String =
+        keystoreProperties.getProperty(key)?.takeIf { it.isNotBlank() }
+            ?: throw GradleException("keystore.properties is missing required property '$key'")
+
+    if (missingSigningKeys.isNotEmpty()) {
+        val message =
+            "keystore.properties is missing required property '${missingSigningKeys.first()}' " +
+                "(missing: ${missingSigningKeys.joinToString(", ")})"
+        logger.warn("$message; release signing is unavailable for release packaging tasks")
+        val releaseSigningTasks = setOf(
+            "assembleRelease",
+            "bundleRelease",
+            "packageRelease",
+            "signReleaseBundle",
+            "validateSigningRelease",
+        )
+        if (gradle.startParameter.taskNames.any { it.substringAfterLast(':') in releaseSigningTasks }) {
+            throw GradleException(message)
+        }
+        gradle.taskGraph.whenReady {
+            val requestedReleaseSigning = allTasks.any { task ->
+                task.project == project && task.name in releaseSigningTasks
+            }
+            if (requestedReleaseSigning) {
+                throw GradleException(message)
+            }
+        }
+    }
 
     signingConfigs {
         create("release") {
-            if (keystorePropertiesFile.exists()) {
-                storeFile = file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
+            if (hasCompleteSigningConfig) {
+                storeFile = rootProject.file(requireSigningProp("storeFile"))
+                storePassword = requireSigningProp("storePassword")
+                keyAlias = requireSigningProp("keyAlias")
+                keyPassword = requireSigningProp("keyPassword")
             }
         }
     }
@@ -64,7 +100,7 @@ android {
         release {
             // F-Droid has no keystore.properties; an empty signingConfig
             // ("release" without storeFile) fails assemble. Sign only locally.
-            if (keystorePropertiesFile.exists()) {
+            if (hasCompleteSigningConfig) {
                 signingConfig = signingConfigs.getByName("release")
             }
             isMinifyEnabled = true
