@@ -144,11 +144,13 @@ class SshShellTransport internal constructor(
             throw InterruptedIOException("Interrupted while connecting")
         }
         if (isClosed.get()) throw IOException("The connection is closed")
+        // Read before the flag, which run() sets before it clears the shell.
+        val current = shell
         if (isRemoteEnding.get()) {
             if (!isFinished.get()) return
             throw IOException("The connection is closed")
         }
-        val current = shell ?: throw IOException("The connection is closed")
+        if (current == null) throw IOException("The connection is closed")
         try {
             current.output.write(data, offset, length)
             current.output.flush()
@@ -199,6 +201,8 @@ class SshShellTransport internal constructor(
         } catch (e: Exception) {
             ShellExit(CONNECTION_ERROR, describe(e))
         }
+        // Before a waiting write() wakes up: its failure would end the session ahead of the real reason.
+        isRemoteEnding.set(true)
         shell = null
         inputDecided.countDown()
         release()

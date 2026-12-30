@@ -9,6 +9,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -27,8 +28,11 @@ class SshShellTransportTest {
     private val listener = RecordingListener()
     private val states = CopyOnWriteArrayList<SshTransportState>()
 
-    private fun transport(profile: HostProfile = host("a")) = SshShellTransport(
-        connector, profile, FakeLookup(), FakeInteraction(), SshConnectOptions(), { states += it }, Dispatchers.IO,
+    private fun transport(
+        profile: HostProfile = host("a"),
+        onStateChanged: (SshTransportState) -> Unit = { states += it },
+    ) = SshShellTransport(
+        connector, profile, FakeLookup(), FakeInteraction(), SshConnectOptions(), onStateChanged, Dispatchers.IO,
     ) { shell }
 
     @Test(timeout = TIMEOUT_MS)
@@ -85,16 +89,40 @@ class SshShellTransportTest {
     @Test(timeout = TIMEOUT_MS)
     fun earlyInput_failsWhenConnectingFails() {
         val transport = transport()
-        var failure: Throwable? = null
-        val writer = thread { failure = runCatching { transport.write(byteArrayOf(1), 0, 1) }.exceptionOrNull() }
+        val writer = thread { runCatching { transport.write(byteArrayOf(1), 0, 1) } }
         transport.start(80, 24, listener)
         connector.gate.completeExceptionally(IOException("Connection refused"))
 
         writer.join()
-        assertTrue(failure is IOException)
         listener.awaitClosed()
         assertEquals(listOf(-1 to "Connection refused"), listener.closed)
         assertEquals(SshTransportState.Disconnected("Connection refused"), states.last())
+        assertTrue(transport.awaitFinished(TIMEOUT_MS / 2))
+        assertTrue(runCatching { transport.write(byteArrayOf(1), 0, 1) }.exceptionOrNull() is IOException)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun keyWhileConnecting_keepsTheRealReason() {
+        // The end is only reported once the writer is through: what it throws would come first.
+        val writerDone = CountDownLatch(1)
+        val transport = transport { state ->
+            if (state is SshTransportState.Disconnected) {
+                assertTrue(writerDone.await(TIMEOUT_MS / 4, TimeUnit.MILLISECONDS))
+            }
+        }
+        var failure: Throwable? = null
+        val writer = thread {
+            failure = runCatching { transport.write(byteArrayOf(1), 0, 1) }.exceptionOrNull()
+            writerDone.countDown()
+        }
+        transport.start(80, 24, listener)
+        connector.waiting.await()
+        connector.gate.completeExceptionally(IOException("Auth fail"))
+
+        writer.join()
+        assertNull("TerminalSession would end with this instead of the real reason", failure)
+        listener.awaitClosed()
+        assertEquals(listOf(-1 to "Auth fail"), listener.closed)
     }
 
     @Test(timeout = TIMEOUT_MS)
