@@ -102,6 +102,38 @@ class TerminalSelectLineRobolectricTest {
     }
 
     @Test
+    fun selectionEndsOnTabSwitch() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+        view.onScreenUpdated()
+        view.layout(0, 0, 20 * 12, 5 * 24)
+        startSelectionAtRow(view, row = 1, col = 1)
+        assertEquals("line-28", view.selectedText)
+        val other = createSession(columns = 20, rows = 5, output = lines("other"))
+
+        view.attachSession(other)
+        view.onScreenUpdated()
+
+        assertFalse("the selection belongs to the other tab, selected now: ${view.selectedText}", view.isSelectingText)
+        assertEquals("the new tab must open at its live screen", 0, view.topRow)
+    }
+
+    @Test
+    fun selectionEndsOnGridResize() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+        view.onScreenUpdated()
+        view.layout(0, 0, 20 * 12, 5 * 24)
+        startSelectionAtRow(view, row = 1, col = 1)
+        assertEquals("line-28", view.selectedText)
+
+        view.layout(0, 0, 20 * 12, 5 * 24 + 3)
+        assertEquals("the same grid keeps the selection", "line-28", view.selectedText)
+
+        view.layout(0, 0, 20 * 12, 4 * 24)
+        assertEquals(4, view.mEmulator.mRows)
+        assertFalse("the rows moved, selected now: ${view.selectedText}", view.isSelectingText)
+    }
+
+    @Test
     fun selectionEndsWhenItsTextScrollsAway_rightAfterTheLongPress() {
         // The alternate buffer has no history, so the selection can't follow its row.
         val view = createLaidOutView(

@@ -343,6 +343,8 @@ public final class TerminalView extends View {
     public boolean attachSession(TerminalSession session) {
         if (session == mTermSession) return false;
         abortFling();
+        // The coordinates of a selection mean other text in another session.
+        stopTextSelectionMode(true);
         mTopRow = 0;
         notifyTopRowChangedIfNeeded();
 
@@ -1092,6 +1094,8 @@ public final class TerminalView extends View {
         int newRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
 
         if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)) {
+            // Reflow moves the text away from the coordinates of a selection.
+            stopTextSelectionMode(true);
             mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
             mEmulator = mTermSession.getEmulator();
             mClient.onEmulatorSet();
