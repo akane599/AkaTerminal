@@ -205,6 +205,7 @@ class MoshSspTransport private constructor(
     private var resolved: CompletableDeferred<MoshBootstrapResult>? = null
     private var isStarted = false
     private var isClosing = false
+    private var isTornDown = false
     private var bootstrap: Job? = null
     private var power = initialPowerState
     private var size = UserAction.Resize(80, 24)
@@ -514,15 +515,18 @@ class MoshSspTransport private constructor(
     }
 
     private fun onAcknowledged(num: Long) {
+        if (isTornDown) return
         if (num == FINAL_STATE) {
             if (isClosing) isGoodbyeAcknowledged = true
             return
         }
         val index = sentStates.indexOfFirst { it.num == num }
         if (index <= 0) return
-        repeat((sentStates[index].end - ackedEnd()).toInt()) {
+        var drop = (sentStates[index].end - ackedEnd()).toInt()
+        while (drop > 0 && actions.isNotEmpty()) {
             val removed = actions.removeFirst()
             if (removed is UserAction.Keystroke) removed.keys.fill(0)
+            drop--
         }
         repeat(index) { sentStates.removeFirst() }
         backgroundRetries = 0
@@ -533,6 +537,9 @@ class MoshSspTransport private constructor(
             if (action is UserAction.Keystroke) action.keys.fill(0)
         }
         actions.clear()
+        val base = sentStates.first()
+        sentStates.clear()
+        sentStates.addLast(base)
     }
 
     private fun scheduleAck(now: Long) {
@@ -600,6 +607,7 @@ class MoshSspTransport private constructor(
             socket?.close()
             fragmenter = null
             synchronized(lock) {
+                isTornDown = true
                 serverResolver = null
                 scrubPending?.invoke()
                 scrubPending = null
@@ -782,6 +790,7 @@ class MoshSspTransport private constructor(
 
     /** Holding [receiveLock]. */
     private fun onDatagram(datagram: DatagramPacket, server: Server, listener: TerminalTransport.Listener) {
+        if (synchronized(lock) { isTornDown }) return
         val packet = try {
             server.crypto.decrypt(datagram.data, datagram.length)
         } catch (_: MoshCryptoException) {
@@ -789,14 +798,19 @@ class MoshSspTransport private constructor(
         }
         // Our own packet, sent back to us.
         if (packet.direction != Direction.TO_CLIENT) return
-        synchronized(lock) { onHeard(packet, now()) }
+        synchronized(lock) {
+            if (isTornDown) return
+            onHeard(packet, now())
+        }
         assembly.add(packet.payload)?.let { onInstruction(it, listener) }
         wake.trySend(Unit)
     }
 
     private fun onInstruction(instruction: TransportInstruction, listener: TerminalTransport.Listener) {
+        if (synchronized(lock) { isTornDown }) return
         if (instruction.protocolVersion != TransportInstruction.MOSH_PROTOCOL_VERSION) {
             synchronized(lock) {
+                if (isTornDown) return
                 end = end ?: End(CONNECTION_ERROR, "The server speaks another version of the Mosh protocol")
             }
             return
@@ -809,6 +823,7 @@ class MoshSspTransport private constructor(
         }
         val isFinal = instruction.newNum == FINAL_STATE
         val isApplicable = synchronized(lock) {
+            if (isTornDown) return
             val now = now()
             onAcknowledged(instruction.ackNum)
             if (java.lang.Long.compareUnsigned(instruction.newNum, remoteNum) <= 0) {
@@ -831,6 +846,7 @@ class MoshSspTransport private constructor(
         }
 
         synchronized(lock) {
+            if (isTornDown) return
             remoteNum = instruction.newNum
             staleBaseSince = null
             if (isFinal) {

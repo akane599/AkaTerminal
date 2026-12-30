@@ -10,6 +10,7 @@ import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.termux.terminal.TerminalTransport
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +20,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class MoshSspTransportTest {
@@ -450,6 +453,92 @@ class MoshSspTransportTest {
             "Closed unstarted MoshSspTransport must not retain startupCommand",
             stringsAfterUnstartedClose.any { it.contains("export MOSH_SECRET=123") },
         )
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun lateAckAfterClearPendingActions_doesNotThrowNoSuchElementException() {
+        val enteredHold = CountDownLatch(1)
+        val releaseHold = CountDownLatch(1)
+        val closedLatch = CountDownLatch(1)
+        val holdListener = object : TerminalTransport.Listener {
+            override fun onOutput(data: ByteArray, offset: Int, length: Int) {
+                if (String(data, offset, length, Charsets.UTF_8).contains("hold")) {
+                    enteredHold.countDown()
+                    releaseHold.await(10, TimeUnit.SECONDS)
+                }
+            }
+
+            override fun onClosed(exitCode: Int, reason: String?) {
+                closedLatch.countDown()
+            }
+        }
+
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught += error }
+        try {
+            val mosh = MoshSspTransport(
+                resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+                startupCommand = "",
+                initialPowerState = MoshPowerState.FOREGROUND,
+                timings = MoshTimings(),
+                clockMs = clock::get,
+            )
+            transport = mosh
+            mosh.start(100, 30, holdListener)
+            val first = server.awaitFirst()
+
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            // Echo client's timestamp so smoothedRtt = 0 -> sayGoodbye retryTimeout is MIN_RETRY_TIMEOUT_MS (50ms).
+            val holdInstruction = TransportInstruction(
+                oldNum = 0,
+                newNum = 1,
+                ackNum = 0,
+                throwawayNum = 0,
+                diff = MoshProtobuf.encodeHostMessage(listOf(screen("hold"))),
+            )
+            for (frag in testFragmenter.fragment(holdInstruction)) {
+                val pkt = MoshPacket(0L, Direction.TO_CLIENT, 1, first.packet.timestamp, frag.encode())
+                server.sendRaw(crypto.encrypt(pkt))
+            }
+            assertTrue("expected receive(socket1) to hold receiveLock in onOutput", enteredHold.await(5, TimeUnit.SECONDS))
+
+            // Queue an unacknowledged action and rebind so socket2 launches a second receive coroutine.
+            mosh.type("secret")
+            mosh.onNetworkChanged()
+            await { server.received.any { it.from != first.from && typed(it) == "secret" } }
+            val second = server.received.last { it.from != first.from }
+
+            // Deliver an authentic ACK for state 2 to socket2; receive(socket2) pulls it from the kernel
+            // buffer and blocks waiting for receiveLock while socket1 holds it.
+            val lateAck = TransportInstruction(
+                oldNum = 0,
+                newNum = 2,
+                ackNum = second.instruction.newNum,
+                throwawayNum = 0,
+            )
+            for (frag in testFragmenter.fragment(lateAck)) {
+                val pkt = MoshPacket(1L, Direction.TO_CLIENT, 2, MoshPacket.NO_TIMESTAMP, frag.encode())
+                server.sendRaw(crypto.encrypt(pkt))
+            }
+            Thread.sleep(100L)
+
+            // Close and wait for sayGoodbye (5 * 150ms) + run()'s finally (clearPendingActions) to finish.
+            mosh.close()
+            await { server.received.count { it.instruction.newNum == -1L } >= 5 }
+            Thread.sleep(300L)
+
+            // Release receiveLock so socket2 processes its already-received ACK after clearPendingActions().
+            releaseHold.countDown()
+            assertTrue("expected onClosed after releasing receiveLock", closedLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(150L)
+
+            assertTrue("unexpected uncaught exceptions on Dispatchers.IO: $uncaught", uncaught.isEmpty())
+        } finally {
+            releaseHold.countDown()
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        }
     }
 
     private fun collectStringsAndBytes(root: Any): List<String> {
