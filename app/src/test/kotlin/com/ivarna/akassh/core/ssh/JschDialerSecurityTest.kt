@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.ssh
 
+import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.vault.AuthMethod
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
@@ -21,7 +22,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -45,7 +45,7 @@ class JschDialerSecurityTest {
 
     @Before
     fun setUp() {
-        assumeTrue(File(SSHD).canExecute())
+        RealServerTestGate.require(File(SSHD).canExecute(), "Missing executable $SSHD")
         userKey = SshKeyManager.generateKey("user", KeyAlgorithm.ED25519)
     }
 
@@ -325,7 +325,10 @@ class JschDialerSecurityTest {
             .redirectOutput(logFile)
             .start()
         awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !process.isAlive }
-        assumeTrue("sshd doesn't run without root here (${logFile.readText()})", process.isAlive)
+        RealServerTestGate.require(
+            process.isAlive,
+            if (process.isAlive) "" else "sshd doesn't run without root here (${logFile.readText().trim()})",
+        )
         return TestSshd(port, process).also { servers += it }
     }
 

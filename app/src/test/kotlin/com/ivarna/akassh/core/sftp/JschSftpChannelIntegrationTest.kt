@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.sftp
 
+import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeKnownHosts
 import com.ivarna.akassh.core.ssh.HostKeyVerifier
@@ -24,7 +25,6 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -41,8 +41,8 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
 
 /**
- * Exercises [JschSftpChannel] against a real local OpenSSH `sshd` + `sftp-server`; skipped when
- * those binaries are not executable on the host.
+ * Exercises [JschSftpChannel] against a real local OpenSSH `sshd` + `sftp-server`; skips locally
+ * when absent, fails in CI or when `-Dakassh.requireRealServerTests=true`.
  */
 class JschSftpChannelIntegrationTest {
 
@@ -56,7 +56,10 @@ class JschSftpChannelIntegrationTest {
 
     @Before
     fun startServer() {
-        assumeTrue(File(SSHD).canExecute() && File(SFTP_SERVER).canExecute())
+        RealServerTestGate.require(
+            File(SSHD).canExecute() && File(SFTP_SERVER).canExecute(),
+            "Missing executable $SSHD or $SFTP_SERVER",
+        )
         val hostKey = temp.newFile("host_key").apply {
             writeText(SshKeyManager.generateKey("host", KeyAlgorithm.ED25519).privateKeyPem)
             Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-------"))
@@ -77,12 +80,16 @@ class JschSftpChannelIntegrationTest {
                 """.trimIndent() + "\n",
             )
         }
+        val sshdLog = temp.newFile("sshd.log")
         server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
             .redirectErrorStream(true)
-            .redirectOutput(temp.newFile("sshd.log"))
+            .redirectOutput(sshdLog)
             .start()
         awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !server.isAlive }
-        assumeTrue("sshd doesn't run without root here", server.isAlive)
+        RealServerTestGate.require(
+            server.isAlive,
+            if (server.isAlive) "" else "sshd doesn't run without root here: ${sshdLog.readText().trim()}",
+        )
 
         profile = HostProfile(
             id = "local-sftp",
@@ -263,13 +270,14 @@ class JschSftpChannelIntegrationTest {
                     }
                     input.close()
                 }.exceptionOrNull()
-                if (readFailure != null) {
-                    assertTrue(readFailure is IOException)
-                    assertNull(channel.activeChannel)
-                    val afterClosed = runCatching { input.read(buf) }.exceptionOrNull()
-                    assertTrue(afterClosed is IOException)
-                    assertEquals("The stream is closed", afterClosed?.message)
-                }
+                assertTrue(
+                    "Expected IOException after mid-download channel disconnect, got $readFailure",
+                    readFailure is IOException,
+                )
+                assertNull(channel.activeChannel)
+                val afterClosed = runCatching { input.read(buf) }.exceptionOrNull()
+                assertTrue(afterClosed is IOException)
+                assertEquals("The stream is closed", afterClosed?.message)
 
                 // Subsequent operations reopen a brand-new healthy ChannelSftp and return intact data.
                 assertTrue(channel.pwd().startsWith("/"))
@@ -281,27 +289,29 @@ class JschSftpChannelIntegrationTest {
 
                 // Mid-upload server write error (/dev/full -> ENOSPC) triggers GuardedOutput -> discard() -> recovers.
                 val devFull = File("/dev/full")
-                if (devFull.exists() && devFull.canWrite()) {
-                    val output = channel.openWrite(devFull.path)
-                    val writeFailure = runCatching {
-                        output.write(ByteArray(64 * 1024) { 2 })
-                        output.close()
-                    }.exceptionOrNull()
-                    assertTrue("Expected IOException writing to /dev/full", writeFailure is IOException)
-                    assertNull(channel.activeChannel)
-                    val afterClosed = runCatching { output.write(1) }.exceptionOrNull()
-                    assertTrue(afterClosed is IOException)
-                    assertEquals("The stream is closed", afterClosed?.message)
+                RealServerTestGate.require(
+                    devFull.exists() && devFull.canWrite(),
+                    "Writable /dev/full required to verify SFTP server ENOSPC error recovery",
+                )
+                val output = channel.openWrite(devFull.path)
+                val writeFailure = runCatching {
+                    output.write(ByteArray(64 * 1024) { 2 })
+                    output.close()
+                }.exceptionOrNull()
+                assertTrue("Expected IOException writing to /dev/full, got $writeFailure", writeFailure is IOException)
+                assertNull(channel.activeChannel)
+                val afterDevFullClosed = runCatching { output.write(1) }.exceptionOrNull()
+                assertTrue(afterDevFullClosed is IOException)
+                assertEquals("The stream is closed", afterDevFullClosed?.message)
 
-                    assertTrue(channel.pwd().startsWith("/"))
-                    val fourth = channel.activeChannel
-                    assertNotNull(fourth)
-                    assertNotSame(third, fourth)
-                    assertTrue(fourth!!.isConnected)
-                    val verifyOut = ByteArrayOutputStream()
-                    channel.openRead(bigFile.path).use { it.copyTo(verifyOut) }
-                    assertArrayEquals(payload, verifyOut.toByteArray())
-                }
+                assertTrue(channel.pwd().startsWith("/"))
+                val fourth = channel.activeChannel
+                assertNotNull(fourth)
+                assertNotSame(third, fourth)
+                assertTrue(fourth!!.isConnected)
+                val verifyOut = ByteArrayOutputStream()
+                channel.openRead(bigFile.path).use { it.copyTo(verifyOut) }
+                assertArrayEquals(payload, verifyOut.toByteArray())
             }
         } finally {
             lease.close()

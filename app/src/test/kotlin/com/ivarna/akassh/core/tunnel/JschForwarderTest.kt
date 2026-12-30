@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.tunnel
 
+import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeKnownHosts
 import com.ivarna.akassh.core.ssh.HostKeyVerifier
@@ -22,7 +23,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -55,7 +55,7 @@ class JschForwarderTest {
 
     @Before
     fun startServer() {
-        assumeTrue(File(SSHD).canExecute())
+        RealServerTestGate.require(File(SSHD).canExecute(), "Missing executable $SSHD")
         val hostKey = temp.newFile("host_key").apply {
             writeText(SshKeyManager.generateKey("host", KeyAlgorithm.ED25519).privateKeyPem)
             Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-------"))
@@ -76,12 +76,16 @@ class JschForwarderTest {
                 """.trimIndent() + "\n",
             )
         }
+        val sshdLog = temp.newFile("sshd.log")
         server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
             .redirectErrorStream(true)
-            .redirectOutput(temp.newFile("sshd.log"))
+            .redirectOutput(sshdLog)
             .start()
         awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !server.isAlive }
-        assumeTrue("sshd doesn't run without root here", server.isAlive)
+        RealServerTestGate.require(
+            server.isAlive,
+            if (server.isAlive) "" else "sshd doesn't run without root here: ${sshdLog.readText().trim()}",
+        )
 
         profile = HostProfile(
             id = "local",
