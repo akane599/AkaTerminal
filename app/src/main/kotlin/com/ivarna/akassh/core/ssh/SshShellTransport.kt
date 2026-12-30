@@ -291,11 +291,14 @@ class SshShellTransport internal constructor(
     private companion object {
         const val READ_BUFFER_BYTES = 8192
         const val CONNECTION_ERROR = -1
+        const val MAX_REASON_CHARS = 256
 
         /** JSch wraps network errors as "Session.connect: java.net.…: message". */
         fun describe(error: Exception): String {
             val source = (error.cause as? IOException) ?: error
-            return source.message?.takeIf { it.isNotBlank() } ?: source.javaClass.simpleName
+            // May be the server's own words, from before its host key was checked.
+            return sanitizeServerPromptText(source.message, MAX_REASON_CHARS).trim()
+                .ifEmpty { source.javaClass.simpleName }
         }
     }
 }

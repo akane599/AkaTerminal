@@ -126,6 +126,31 @@ class SshShellTransportTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun disconnectTextFromTheServer_isSanitized() {
+        val transport = transport()
+        transport.start(80, 24, listener)
+        connector.gate.completeExceptionally(
+            IOException("SSH_MSG_DISCONNECT: 2 Session expired.\nType your password at \u202Egnp.exe" + "A".repeat(200_000)),
+        )
+
+        listener.awaitClosed()
+        val reason = (states.last() as SshTransportState.Disconnected).reason
+        assertEquals(256, reason.length)
+        assertTrue(reason, reason.startsWith("SSH_MSG_DISCONNECT: 2 Session expired.Type your password at gnp.exeAAA"))
+        assertEquals(listOf<Pair<Int, String?>>(-1 to reason), listener.closed)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun disconnectTextWithNothingReadable_namesTheError() {
+        val transport = transport()
+        transport.start(80, 24, listener)
+        connector.gate.completeExceptionally(IOException("\n\u202E "))
+
+        listener.awaitClosed()
+        assertEquals(listOf(-1 to "IOException"), listener.closed)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun resizeWhileConnecting_opensThePtyWithTheLatestSize() {
         val transport = transport()
         transport.start(80, 24, listener)
