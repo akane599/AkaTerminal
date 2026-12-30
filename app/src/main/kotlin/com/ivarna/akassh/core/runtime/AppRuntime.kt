@@ -34,9 +34,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -144,6 +144,7 @@ object AppRuntime {
             onCountChanged = ::syncService,
             // What ended the session may have ended the tunnels to the same host too.
             onDisconnected = { tunnels.refreshLiveness() },
+            vaultAccessGate = vaultAccessGate,
             isAppForeground = ::isAppEffectivelyForeground,
         )
         vaultAutoLock = VaultAutoLock(
@@ -201,9 +202,13 @@ object AppRuntime {
             }
         }
         scope.launch(Dispatchers.Main) {
-            vault.state.map { it is VaultState.Unlocked }.distinctUntilChanged().filter { it }.collect {
-                // With the app lock on, the return to the foreground came while the vault was locked.
-                if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
+            combine(vault.state, vaultAutoLock.isUnlockDue) { state, unlockDue ->
+                state is VaultState.Unlocked && !unlockDue
+            }.distinctUntilChanged().filter { it }.collect {
+                // With the app lock on, the return to the foreground came while the vault was locked or covered.
+                if (powerMonitor.isEffectivelyForeground.value && vaultAccessGate.isVaultAccessible()) {
+                    sessions.onForegroundReturn(appContext)
+                }
             }
         }
     }
@@ -270,7 +275,9 @@ object AppRuntime {
     private fun onDeadSession() {
         tunnels.refreshLiveness()
         scope.launch(Dispatchers.Main) {
-            if (powerMonitor.isEffectivelyForeground.value) sessions.onForegroundReturn(appContext)
+            if (powerMonitor.isEffectivelyForeground.value && vaultAccessGate.isVaultAccessible()) {
+                sessions.onForegroundReturn(appContext)
+            }
         }
     }
 
@@ -292,7 +299,9 @@ object AppRuntime {
 
         override fun onForegroundReturn() {
             tunnels.refreshLiveness()
-            sessions.onForegroundReturn(appContext)
+            if (vaultAccessGate.isVaultAccessible()) {
+                sessions.onForegroundReturn(appContext)
+            }
             // The system may have refused to start the service from the background.
             syncService(appContext)
         }

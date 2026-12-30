@@ -19,6 +19,7 @@ import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import com.termux.terminal.TerminalEmulator
@@ -152,6 +153,7 @@ class SessionRegistry internal constructor(
     private val onCountChanged: (Context) -> Unit,
     private val onDisconnected: () -> Unit = {},
     private val copyText: (Context, String) -> Unit = ::copyToClipboard,
+    private val vaultAccessGate: VaultAccessGate = VaultAccessGate { vault.state.value is VaultState.Unlocked },
     private val isAppForeground: () -> Boolean = { false },
     private val isDebug: Boolean = BuildConfig.DEBUG,
     private val writeLog: (Int, String?, String?, Throwable?) -> Unit = ::logToAndroid,
@@ -213,7 +215,7 @@ class SessionRegistry internal constructor(
     fun openSession(ctx: Context, profile: HostProfile, startAutoTunnels: Boolean = true): OpenSessionResult {
         if (sessionCount >= MAX_TABS) return OpenSessionResult.MaxTabs
         // Also for hosts that aren't saved: their host keys are checked against the vault.
-        if (!isVaultUnlocked()) return OpenSessionResult.VaultLocked
+        if (!isVaultAccessible()) return OpenSessionResult.VaultLocked
         appContext = ctx.applicationContext
 
         val isSavedHost = vault.findHost(profile.id) != null
@@ -231,7 +233,7 @@ class SessionRegistry internal constructor(
      */
     fun reconnectSession(ctx: Context, sessionId: String) {
         val old = sessions.value.firstOrNull { it.id == sessionId } ?: return
-        if (!isVaultUnlocked()) {
+        if (!isVaultAccessible()) {
             change(old.session) { it.copy(statusNote = "Unlock the vault to reconnect") }
             return
         }
@@ -294,7 +296,7 @@ class SessionRegistry internal constructor(
      * call, and no more after [MAX_AUTO_RECONNECTS] failures in a row. Mosh sessions recover by themselves.
      */
     fun onForegroundReturn(ctx: Context) {
-        if (!BatteryPreferences.isAutoReconnectForeground(ctx) || !isVaultUnlocked()) return
+        if (!BatteryPreferences.isAutoReconnectForeground(ctx) || !isVaultAccessible()) return
         for (managed in sessions.value) {
             if (managed.isSavedHost && vault.findHost(managed.hostProfile.id) == null) continue
             if (managed.session.isRunning) {
@@ -392,6 +394,7 @@ class SessionRegistry internal constructor(
     }
 
     private fun onFirstConnected(managed: ManagedSession) {
+        if (!isVaultAccessible()) return
         val profile = vault.findHost(managed.hostProfile.id) ?: return
         scope.launch {
             try {
@@ -425,7 +428,7 @@ class SessionRegistry internal constructor(
         } ?: return
         before.statusJob?.cancel()
         if (!before.isDisconnected) onEnded()
-        if (before.reconnectWhenFinished && isVaultUnlocked()) {
+        if (before.reconnectWhenFinished && isVaultAccessible()) {
             val ended = sessions.value.firstOrNull { it.session === session } ?: return
             val ctx = appContext ?: return
             if (isAutoReconnectable(ended)) reconnect(ctx, ended, autoReconnects = ended.autoReconnects + 1)
@@ -468,7 +471,7 @@ class SessionRegistry internal constructor(
         sessions.value.filterNot { it.isDisconnected }.mapNotNull { it.moshTransport }.forEach(action)
     }
 
-    private fun isVaultUnlocked(): Boolean = vault.state.value is VaultState.Unlocked
+    private fun isVaultAccessible(): Boolean = vaultAccessGate.isVaultAccessible()
 
     /** One for all sessions. Called on the main thread. */
     private inner class Client : TerminalSessionClient {
@@ -483,7 +486,7 @@ class SessionRegistry internal constructor(
             // Servers can ask for it as well (OSC 52): only from the active tab while a terminal
             // view is attached in an unlocked foreground app (never behind VaultLockScreen or hidden).
             if (session !== activeSession?.session) return
-            if (attachedHost == null || !isVaultUnlocked() || !isAppForeground()) return
+            if (attachedHost == null || !isVaultAccessible() || !isAppForeground()) return
             appContext?.let { copyText(it, text) }
         }
 
