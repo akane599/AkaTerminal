@@ -504,10 +504,10 @@ public class TerminalEmulatorSecurityTest {
         feed(emu, "\u001b]52;c;bWVyaGFiYS3Fnw\u001b\\");
         // Empty payload clears/copies empty string.
         feed(emu, "\u001b]52;c;\u0007");
-        // Malformed Base64, query "?", and oversized OSC (> 8192 bytes) must be ignored without throwing.
+        // Malformed Base64, query "?", and oversized OSC 52 (> 1 MiB) must be ignored without throwing.
         feed(emu, "\u001b]52;c;!!!not-base64!!!\u0007");
         feed(emu, "\u001b]52;c;?\u0007");
-        feed(emu, "\u001b]52;c;" + "A".repeat(9000) + "\u0007");
+        feed(emu, "\u001b]52;c;" + "A".repeat((1 << 20) + 100) + "\u0007");
 
         assertEquals(List.of("hello", "merhaba-ş", ""), out.clipboardCopies);
         assertTrue("Malformed OSC 52 inputs should be logged as errors", client.errors.size() >= 2);
@@ -1153,5 +1153,77 @@ public class TerminalEmulatorSecurityTest {
         feed(emu, "\u001b[?1000h");
         emu.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, 3, 4, true);
         assertEquals("", out.joinedWrites());
+    }
+
+    private static String rowText(TerminalEmulator emu, int row) {
+        return emu.getScreen().getSelectedText(0, row, emu.mColumns, row).trim();
+    }
+
+    private static void assertNothingPrinted(String message, TerminalEmulator emu) {
+        assertEquals(message, "prompt$", emu.getScreen().getTranscriptText().trim());
+        assertEquals(message, 0, emu.getCursorRow());
+        assertEquals(message, 8, emu.getCursorCol());
+    }
+
+    @Test
+    public void longOsc52_isCopiedAndPrintsNothing() {
+        for (String end : new String[]{"\u0007", "\u001b\\"}) {
+            for (int base64Length : new int[]{8_000, 12_000, 1 << 20}) {
+                RecordingOutput out = new RecordingOutput();
+                TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+                feed(emu, "prompt$ \u001b]52;c;" + "YWFh".repeat(base64Length / 4) + end);
+
+                assertNothingPrinted(base64Length + " characters", emu);
+                assertEquals(1, out.clipboardCopies.size());
+                assertEquals("a".repeat(base64Length / 4 * 3), out.clipboardCopies.get(0));
+            }
+        }
+    }
+
+    @Test
+    public void overlongOsc_isDroppedWholeAndPrintsNothing() {
+        for (String end : new String[]{"\u0007", "\u001b\\"}) {
+            RecordingOutput out = new RecordingOutput();
+            TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+            feed(emu, "prompt$ \u001b]52;c;" + "YWFh".repeat((1 << 18) + 100) + end);
+            feed(emu, "\u001b]0;" + "t".repeat(9000) + end);
+            assertNothingPrinted("After overlong strings", emu);
+            assertTrue(out.clipboardCopies.isEmpty());
+            assertTrue(out.titles.isEmpty());
+
+            feed(emu, "\u001b]0;short" + end + "\u001b]52;c;aGVsbG8=" + end);
+            assertEquals("The next string must work again", List.of("short"), out.titles);
+            assertEquals(List.of("hello"), out.clipboardCopies);
+        }
+    }
+
+    @Test
+    public void overlongDcs_printsNothing() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        // A backslash is ordinary Sixel data, so on its own it must not end the discarded string.
+        feed(emu, "prompt$ \u001bPq" + "A".repeat(9000) + "\\" + "A".repeat(3000) + "\u001b\\");
+        assertNothingPrinted("After an overlong DCS", emu);
+
+        feed(emu, "\u001bP+q6b75\u001b\\");
+        assertEquals("The next string must work again", "\u001bP1+r6b75=1B5B41\u001b\\", out.joinedWrites());
+    }
+
+    @Test
+    public void overlongUnterminatedString_recovers() {
+        for (String start : new String[]{"\u001bPq", "\u001b]0;", "\u001b]52;c;"}) {
+            TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+            feed(emu, start + "A".repeat(2_000_000) + "\u001bcvisible");
+            assertEquals("visible", rowText(emu, 0));
+        }
+    }
+
+    @Test
+    public void apc_endsOnCanSubAndRis() {
+        for (String recover : new String[]{"\u0018", "\u001a", "\u001b\u0018", "\u001b\u001a", "\u001bc", "\u001b\u001bc", "\u001b\\"}) {
+            TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+            feed(emu, "\u001b_junk" + recover + "visible");
+            assertEquals("visible", rowText(emu, 0));
+        }
     }
 }

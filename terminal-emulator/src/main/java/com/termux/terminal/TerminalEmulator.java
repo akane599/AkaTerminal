@@ -93,8 +93,10 @@ public final class TerminalEmulator {
     /** Maximum numeric CSI/OSC parameter value to prevent int overflow and main-thread DoS loops. */
     private static final int MAX_ESCAPE_PARAM = 9999;
 
-    /** Needs to be large enough to contain reasonable OSC 52 pastes. */
+    /** The longest OSC or DCS string, except for OSC 52. A longer one is dropped as a whole. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
+    /** The longest OSC 52 (copy to clipboard) string: 1 MiB of base64 behind "52;" and the selection names. */
+    private static final int MAX_OSC_52_STRING_LENGTH = (1 << 20) + 32;
 
     /** DECSET 1 - application cursor keys. */
     private static final int DECSET_BIT_APPLICATION_CURSOR_KEYS = 1;
@@ -194,6 +196,8 @@ public final class TerminalEmulator {
 
     /** Holds OSC and device control arguments, which can be strings. */
     private final StringBuilder mOSCOrDeviceControlArgs = new StringBuilder();
+    /** The current OSC or DCS string is too long: the rest up to its terminator is discarded, and it has no effect. */
+    private boolean mStringOverflowed;
 
     /**
      * True if the current escape sequence should continue, false if the current escape sequence should be terminated.
@@ -632,7 +636,11 @@ public final class TerminalEmulator {
 
     public void processCodePoint(int b) {
         // The Application Program-Control (APC) string might be arbitrary non-printable characters, so handle that early.
-        if (mEscapeState == ESC_APC) {
+        if ((b == 24 || b == 26) && (mEscapeState == ESC_APC || mEscapeState == ESC_APC_ESCAPE)) {
+            // CAN and SUB abort it, as any other sequence. An unterminated one would swallow all later output.
+            finishSequence();
+            return;
+        } else if (mEscapeState == ESC_APC) {
             doApc(b);
             return;
         } else if (mEscapeState == ESC_APC_ESCAPE) {
@@ -695,7 +703,10 @@ public final class TerminalEmulator {
                 break;
             case 27: // ESC
                 // Starts an escape sequence unless we're parsing a string
-                if (mEscapeState == ESC_P) {
+                if (mStringOverflowed && (mEscapeState == ESC_P || mEscapeState == ESC_OSC)) {
+                    // Any escape ends a discarded string, or an unterminated one would swallow all later output.
+                    startEscapeSequence();
+                } else if (mEscapeState == ESC_P) {
                     // XXX: Ignore escape when reading device control sequence, since it may be part of string terminator.
                     return;
                 } else if (mEscapeState != ESC_OSC) {
@@ -983,6 +994,10 @@ public final class TerminalEmulator {
 
     /** When in {@link #ESC_P} ("device control") sequence. */
     private void doDeviceControl(int b) {
+        if (mStringOverflowed) {
+            continueSequence(mEscapeState);
+            return;
+        }
         switch (b) {
             case (byte) '\\': // End of ESC \ string Terminator
             {
@@ -1097,9 +1112,7 @@ public final class TerminalEmulator {
             break;
             default:
                 if (mOSCOrDeviceControlArgs.length() > MAX_OSC_STRING_LENGTH) {
-                    // Too long.
-                    mOSCOrDeviceControlArgs.setLength(0);
-                    finishSequence();
+                    discardRestOfString();
                 } else {
                     mOSCOrDeviceControlArgs.appendCodePoint(b);
                     continueSequence(mEscapeState);
@@ -1131,6 +1144,10 @@ public final class TerminalEmulator {
         if (b == '\\') {
             // A String Terminator (ST), ending the APC escape sequence.
             finishSequence();
+        } else if (b == 'c') {
+            // RIS has to work in every state.
+            mEscapeState = ESC;
+            doEsc(b);
         } else if (b != 27) {
             // The Escape character was not the start of a String Terminator (ST),
             // but instead just data inside of the APC escape sequence.
@@ -1559,8 +1576,7 @@ public final class TerminalEmulator {
             case '0': // SS3, ignore.
                 break;
             case 'P': // Device control string
-                mOSCOrDeviceControlArgs.setLength(0);
-                continueSequence(ESC_P);
+                startString(ESC_P);
                 break;
             case '[':
                 continueSequence(ESC_CSI);
@@ -1569,8 +1585,7 @@ public final class TerminalEmulator {
                 setDecsetinternalBit(DECSET_BIT_APPLICATION_KEYPAD, true);
                 break;
             case ']': // OSC
-                mOSCOrDeviceControlArgs.setLength(0);
-                continueSequence(ESC_OSC);
+                startString(ESC_OSC);
                 break;
             case '>': // DECKPNM
                 setDecsetinternalBit(DECSET_BIT_APPLICATION_KEYPAD, false);
@@ -2118,7 +2133,7 @@ public final class TerminalEmulator {
     private void doOsc(int b) {
         switch (b) {
             case 7: // Bell.
-                doOscSetTextParameters("\007");
+                finishOsc("\007");
                 break;
             case 27: // Escape.
                 continueSequence(ESC_OSC_ESC);
@@ -2132,7 +2147,7 @@ public final class TerminalEmulator {
     private void doOscEsc(int b) {
         switch (b) {
             case '\\':
-                doOscSetTextParameters("\033\\");
+                finishOsc("\033\\");
                 break;
             default:
                 // The ESC character was not followed by a \, so insert the ESC and
@@ -2141,6 +2156,15 @@ public final class TerminalEmulator {
                 collectOSCArgs(b);
                 continueSequence(ESC_OSC);
                 break;
+        }
+    }
+
+    private void finishOsc(String bellOrStringTerminator) {
+        if (mStringOverflowed) {
+            finishSequence();
+        } else {
+            doOscSetTextParameters(bellOrStringTerminator);
+            clearStringArgs();
         }
     }
 
@@ -2410,12 +2434,39 @@ public final class TerminalEmulator {
     }
 
     private void collectOSCArgs(int b) {
-        if (mOSCOrDeviceControlArgs.length() < MAX_OSC_STRING_LENGTH) {
+        if (mStringOverflowed) {
+            continueSequence(mEscapeState);
+        } else if (mOSCOrDeviceControlArgs.length() < MAX_OSC_STRING_LENGTH
+            || (isOsc52() && mOSCOrDeviceControlArgs.length() < MAX_OSC_52_STRING_LENGTH)) {
             mOSCOrDeviceControlArgs.appendCodePoint(b);
             continueSequence(mEscapeState);
         } else {
-            unknownSequence(b);
+            discardRestOfString();
         }
+    }
+
+    /** Only for a string longer than the "52;" prefix. */
+    private boolean isOsc52() {
+        return mOSCOrDeviceControlArgs.charAt(0) == '5' && mOSCOrDeviceControlArgs.charAt(1) == '2'
+            && mOSCOrDeviceControlArgs.charAt(2) == ';';
+    }
+
+    private void startString(int state) {
+        clearStringArgs();
+        mStringOverflowed = false;
+        continueSequence(state);
+    }
+
+    private void discardRestOfString() {
+        clearStringArgs();
+        mStringOverflowed = true;
+        continueSequence(mEscapeState);
+    }
+
+    private void clearStringArgs() {
+        mOSCOrDeviceControlArgs.setLength(0);
+        // Do not hold on to the memory of a large OSC 52.
+        if (mOSCOrDeviceControlArgs.capacity() > 4 * MAX_OSC_STRING_LENGTH) mOSCOrDeviceControlArgs.trimToSize();
     }
 
     private void unimplementedSequence(int b) {
