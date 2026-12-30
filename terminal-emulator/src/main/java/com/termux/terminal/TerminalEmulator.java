@@ -1567,10 +1567,10 @@ public final class TerminalEmulator {
             case 'M': // "${ESC}M" - reverse index (RI).
                 // http://www.vt100.net/docs/vt100-ug/chapter3.html: "Move the active position to the same horizontal
                 // position on the preceding line. If the active position is at the top margin, a scroll down is performed".
-                if (mCursorRow <= mTopMargin) {
+                if (mCursorRow == mTopMargin) {
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, mBottomMargin - (mTopMargin + 1), mLeftMargin, mTopMargin + 1);
                     blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin);
-                } else {
+                } else if (mCursorRow > 0) {
                     mCursorRow--;
                 }
                 break;
@@ -2578,10 +2578,10 @@ public final class TerminalEmulator {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {
                 mScreen.setLineWrap(mCursorRow);
                 mCursorCol = mLeftMargin;
-                if (mCursorRow + 1 < mBottomMargin) {
-                    mCursorRow++;
-                } else {
+                if (mCursorRow == mBottomMargin - 1) {
                     scrollDownOneLine();
+                } else if (mCursorRow < mRows - 1) {
+                    mCursorRow++;
                 }
             }
         } else if (cursorInLastColumn && displayWidth == 2) {

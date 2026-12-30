@@ -1254,4 +1254,51 @@ public class TerminalEmulatorSecurityTest {
         assertTrue(emu.isAlternateBufferActive());
         assertEquals("TUI", rowText(emu, 0));
     }
+
+    private static TerminalEmulator sixLines() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 10, 6, 100, new RecordingClient());
+        feed(emu, "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
+        return emu;
+    }
+
+    private static String rows(TerminalEmulator emu) {
+        StringBuilder all = new StringBuilder();
+        for (int row = 0; row < emu.mRows; row++) all.append(rowText(emu, row)).append('/');
+        return all.toString();
+    }
+
+    @Test
+    public void autowrapBelowTheRegion_doesNotScroll() {
+        // On the last row there is nowhere to go: the text goes on at the start of the same row.
+        TerminalEmulator last = sixLines();
+        feed(last, "\u001b[1;5r\u001b[6;1Habcdefghijkl");
+        assertEquals("L0/L1/L2/L3/L4/klcdefghij/", rows(last));
+        assertEquals(0, last.getScreen().getActiveTranscriptRows());
+
+        // Above the last row it moves down.
+        TerminalEmulator between = sixLines();
+        feed(between, "\u001b[1;3r\u001b[4;1Habcdefghijkl");
+        assertEquals("L0/L1/L2/abcdefghij/kl/L5/", rows(between));
+
+        // In the last row of the region it still scrolls the region only.
+        TerminalEmulator inside = sixLines();
+        feed(inside, "\u001b[1;3r\u001b[3;1Habcdefghijkl");
+        assertEquals("L1/abcdefghij/kl/L3/L4/L5/", rows(inside));
+    }
+
+    @Test
+    public void reverseIndexAboveTheRegion_doesNotScroll() {
+        TerminalEmulator emu = sixLines();
+        feed(emu, "\u001b[4;6r\u001b[3;1H\u001bM");
+        assertEquals("L0/L1/L2/L3/L4/L5/", rows(emu));
+        assertEquals(1, emu.getCursorRow());
+
+        feed(emu, "\u001bM\u001bM\u001bM");
+        assertEquals("L0/L1/L2/L3/L4/L5/", rows(emu));
+        assertEquals(0, emu.getCursorRow());
+
+        feed(emu, "\u001b[4;1H\u001bM");
+        assertEquals("L0/L1/L2//L3/L4/", rows(emu));
+        assertEquals(3, emu.getCursorRow());
+    }
 }
