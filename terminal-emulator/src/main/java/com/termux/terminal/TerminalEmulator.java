@@ -1544,6 +1544,8 @@ public final class TerminalEmulator {
                 }
                 break;
             case 'c': // RIS - Reset to Initial State (http://vt100.net/docs/vt510-rm/RIS).
+                // Not in reset(): DECSTR shares that, and must not switch buffers.
+                doDecSetOrReset(false, 1049);
                 reset();
                 mMainBuffer.clearTranscript();
                 blockClear(0, 0, mColumns, mRows);

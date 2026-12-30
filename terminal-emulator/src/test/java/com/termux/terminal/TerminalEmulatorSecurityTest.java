@@ -1226,4 +1226,32 @@ public class TerminalEmulatorSecurityTest {
             assertEquals("visible", rowText(emu, 0));
         }
     }
+
+    @Test
+    public void ris_leavesTheAlternateScreen() {
+        for (boolean resizeInBetween : new boolean[]{false, true}) {
+            TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+            for (int i = 0; i < 40; i++) feed(emu, "main " + i + "\r\n");
+            feed(emu, "\u001b[?1049hTUI killed");
+            if (resizeInBetween) emu.resize(60, 12);
+            feed(emu, "\u001bc");
+
+            assertFalse(emu.isAlternateBufferActive());
+            assertEquals("", emu.getScreen().getTranscriptText().trim());
+            assertEquals(0, emu.getCursorRow());
+            assertEquals(0, emu.getCursorCol());
+
+            for (int i = 0; i < 60; i++) feed(emu, "after " + i + "\r\n");
+            assertEquals(60 + 1 - emu.mRows, emu.getScreen().getActiveTranscriptRows());
+            assertTrue(emu.getScreen().getTranscriptText().startsWith("after 0\nafter 1\n"));
+        }
+    }
+
+    @Test
+    public void decstr_keepsTheBuffer() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(emu, "\u001b[?1049hTUI\u001b[!p");
+        assertTrue(emu.isAlternateBufferActive());
+        assertEquals("TUI", rowText(emu, 0));
+    }
 }
