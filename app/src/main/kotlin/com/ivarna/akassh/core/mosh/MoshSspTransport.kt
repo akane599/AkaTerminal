@@ -236,6 +236,7 @@ class MoshSspTransport private constructor(
     /** Since when the server is expected to answer: at least [lastHeardAt], or the return to the foreground. */
     private var expectingSince = 0L
     private var statusPublishedAt = 0L
+    private var rttPublishedAt: Long? = null
     private var expectedSeq = 0L
     private var peerTimestamp = MoshPacket.NO_TIMESTAMP
     private var peerTimestampAt = 0L
@@ -591,12 +592,38 @@ class MoshSspTransport private constructor(
     private fun publishStatus(now: Long, state: MoshConnectionState, error: String? = null) {
         statusPublishedAt = now
         val silence = now - expectingSince
-        status.value = MoshStatus(
+        val lastHeardElapsedMs = if (silence >= MoshStatus.SILENCE_NOTICE_MS) silence else 0L
+        val current = status.value
+        val candidateRtt = smoothedRtt?.toInt()
+        val nonRttChanged = state != current.state ||
+            lastHeardElapsedMs != current.lastHeardElapsedMs ||
+            error != current.errorReason
+        val lastRttAt = rttPublishedAt
+        val shouldPublishRtt = candidateRtt != null && (
+            current.rttMs == null ||
+                (
+                    abs(candidateRtt - current.rttMs) >= RTT_PUBLISH_DELTA_MS &&
+                        (lastRttAt == null || now - lastRttAt >= RTT_PUBLISH_INTERVAL_MS)
+                )
+            )
+        val rttToPublish = when {
+            shouldPublishRtt -> {
+                rttPublishedAt = now
+                candidateRtt
+            }
+            nonRttChanged && candidateRtt != null -> {
+                if (candidateRtt != current.rttMs) rttPublishedAt = now
+                candidateRtt
+            }
+            else -> current.rttMs
+        }
+        val next = MoshStatus(
             state = state,
-            lastHeardElapsedMs = if (silence >= MoshStatus.SILENCE_NOTICE_MS) silence else 0,
-            rttMs = smoothedRtt?.toInt(),
+            lastHeardElapsedMs = lastHeardElapsedMs,
+            rttMs = rttToPublish,
             errorReason = error,
         )
+        if (next != current) status.value = next
     }
 
     // endregion
@@ -937,6 +964,8 @@ class MoshSspTransport private constructor(
         const val MAX_BACKGROUND_RETRIES = 3
         const val GOODBYE_TRIES = 5
         const val STATUS_INTERVAL_MS = 1_000L
+        const val RTT_PUBLISH_INTERVAL_MS = 1_000L
+        const val RTT_PUBLISH_DELTA_MS = 5
         const val MAX_KEYSTROKE_BYTES = 1024
         const val MAX_DIFF_BYTES = 16 * 1024
         const val RESIZE_BYTES = 8

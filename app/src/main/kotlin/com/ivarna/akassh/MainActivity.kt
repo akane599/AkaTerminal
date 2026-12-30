@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -69,6 +70,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 internal enum class AppScreen {
@@ -259,7 +262,9 @@ private fun AkaSshRoot(
     val unlockError by unlockErrorFlow.collectAsState()
     val pendingPrompt by interactionBridge.pendingPrompt.collectAsState()
     val pendingOverwrite by sftpTransfers.overwritePrompt.collectAsState()
-    val openSessions by sessions.sessions.collectAsState()
+    val activeSessionCount by remember(sessions) {
+        sessions.sessions.map { it.size }.distinctUntilChanged()
+    }.collectAsState(initial = sessions.sessionCount)
     val activeTunnels by tunnels.activeTunnels.collectAsState()
     val wakeLockHeld by TerminalWakeLock.held.collectAsState()
     val externalScreen by externalNavigation.collectAsState()
@@ -385,7 +390,7 @@ private fun AkaSshRoot(
                             hosts = data.hosts,
                             keys = data.keys,
                             tunnels = data.tunnels,
-                            activeSessionCount = openSessions.size,
+                            activeSessionCount = activeSessionCount,
                             onConnectHost = { host -> openSessionAndGo(host) },
                             onQuickConnect = { quick -> openSessionAndGo(quick) },
                             onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },

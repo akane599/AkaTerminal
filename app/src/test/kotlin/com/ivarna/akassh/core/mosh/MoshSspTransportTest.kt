@@ -11,6 +11,9 @@ import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.termux.terminal.TerminalTransport
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -625,6 +628,149 @@ class MoshSspTransportTest {
         mosh.close()
         listener.awaitClosed()
         mosh.resize(120, 40)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun jitteryRttPackets_throttlesStatusEmissions() {
+        val mosh = started()
+        val emissions = CopyOnWriteArrayList<MoshStatus>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            mosh.statusFlow.collect { emissions += it }
+        }
+        try {
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            // 50 packets over 490 ms (< 500 ms) with ±2..10 ms RTT jitter around 50 ms.
+            val jitterPattern = intArrayOf(40, 60, 42, 58, 46, 54, 48, 52, 40, 60)
+            for (i in 0 until 50) {
+                if (i > 0) advance(10L)
+                val targetRtt = jitterPattern[i % jitterPattern.size]
+                val marker = "<p$i>"
+                sendServerPacketWithRtt(
+                    crypto = crypto,
+                    fragmenter = testFragmenter,
+                    seq = i.toLong(),
+                    oldNum = i.toLong(),
+                    newNum = (i + 1).toLong(),
+                    targetRttMs = targetRtt,
+                    marker = marker,
+                )
+                await { listener.output.endsWith(marker) }
+            }
+            assertTrue(
+                "Expected <= 2 status emissions during 500 ms RTT jitter burst, got ${emissions.size}: $emissions",
+                emissions.size <= 2,
+            )
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun rttThrottle_allowsDelayedLargeRttChangeAndImmediateStateTransitions() {
+        val mosh = started()
+        val emissions = CopyOnWriteArrayList<MoshStatus>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            mosh.statusFlow.collect { emissions += it }
+        }
+        try {
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            var seq = 0L
+            var stateNum = 0L
+
+            // Initial packet publishes CONNECTED + initial RTT immediately.
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 40, "<init>")
+            await { listener.output.endsWith("<init>") }
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+
+            // Genuine state transitions inside the RTT throttle window must still emit immediately.
+            advance(100L)
+            val beforeRebind = server.received.size
+            mosh.onNetworkChanged()
+            assertEquals(MoshConnectionState.SYNCING, mosh.statusFlow.value.state)
+            await { server.received.size > beforeRebind }
+
+            advance(50L)
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 40, "<resync>")
+            await { listener.output.endsWith("<resync>") }
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+
+            // After the RTT throttle interval, a small RTT delta (< 5 ms) stays suppressed.
+            val emissionsBeforeSmallDrift = emissions.size
+            advance(1_500L)
+            // EWMA: 0.875 * 40 + 0.125 * 56 = 42.0 (delta = 2 ms < 5 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 56, "<small>")
+            await { listener.output.endsWith("<small>") }
+            assertEquals(
+                "Small RTT delta (< 5 ms) must remain suppressed even after throttle interval",
+                emissionsBeforeSmallDrift,
+                emissions.size,
+            )
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+
+            // A large RTT shift (>= 5 ms) after the throttle interval emits immediately.
+            advance(100L)
+            // EWMA: 0.875 * 42 + 0.125 * 200 = 61.75 -> 61 (delta = 21 ms >= 5 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 200, "<large>")
+            await { listener.output.endsWith("<large>") }
+            assertEquals(emissionsBeforeSmallDrift + 1, emissions.size)
+            assertEquals(61, mosh.statusFlow.value.rttMs)
+
+            // Another large RTT shift within the new throttle window stays suppressed.
+            advance(100L)
+            // EWMA: 0.875 * 61.75 + 0.125 * 200 = 79.03 -> 79 (delta = 18 ms, but elapsed = 100 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 200, "<too-soon>")
+            await { listener.output.endsWith("<too-soon>") }
+            assertEquals(emissionsBeforeSmallDrift + 1, emissions.size)
+            assertEquals(61, mosh.statusFlow.value.rttMs)
+
+            // Genuine silence transition emits immediately, and recovery clears it immediately.
+            advance(5_000L)
+            await { mosh.statusFlow.value.needsAttention }
+            assertEquals(5_000L, mosh.statusFlow.value.lastHeardElapsedMs)
+
+            advance(100L)
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 61, "<recover>")
+            await { listener.output.endsWith("<recover>") }
+            assertFalse(mosh.statusFlow.value.needsAttention)
+            assertEquals(0L, mosh.statusFlow.value.lastHeardElapsedMs)
+
+            // Closing emits DISCONNECTED immediately.
+            mosh.close()
+            listener.awaitClosed()
+            assertEquals(MoshConnectionState.DISCONNECTED, mosh.statusFlow.value.state)
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    private fun sendServerPacketWithRtt(
+        crypto: MoshCrypto,
+        fragmenter: Fragmenter,
+        seq: Long,
+        oldNum: Long,
+        newNum: Long,
+        targetRttMs: Int,
+        marker: String,
+    ) {
+        val nowTs = (clock.get() and 0xFFFF).toInt().let { if (it == MoshPacket.NO_TIMESTAMP) 0 else it }
+        val replyTs = (nowTs - targetRttMs) and 0xFFFF
+        assertFalse("reply timestamp must not collide with NO_TIMESTAMP", replyTs == MoshPacket.NO_TIMESTAMP)
+        val instruction = TransportInstruction(
+            oldNum = oldNum,
+            newNum = newNum,
+            ackNum = server.received.last().instruction.newNum,
+            throwawayNum = 0,
+            diff = MoshProtobuf.encodeHostMessage(listOf(screen(marker))),
+        )
+        for (frag in fragmenter.fragment(instruction)) {
+            val pkt = MoshPacket(seq, Direction.TO_CLIENT, nowTs, replyTs, frag.encode())
+            server.sendRaw(crypto.encrypt(pkt))
+        }
     }
 
     private fun collectStringsAndBytes(root: Any): List<String> {
