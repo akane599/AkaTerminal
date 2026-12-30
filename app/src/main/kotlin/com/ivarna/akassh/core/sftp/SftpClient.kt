@@ -207,10 +207,10 @@ class SftpSession internal constructor(
             currentCoroutineContext().ensureActive()
             replace(target, staged.file)
         } catch (e: Throwable) {
-            runCatching { channel.rm(staged.file) }
+            if (!isClosed.get()) runCatching { channel.rm(staged.file) }
             throw e
         } finally {
-            runCatching { channel.rmdir(staged.dir) }
+            if (!isClosed.get()) runCatching { channel.rmdir(staged.dir) }
         }
     }
 
@@ -345,8 +345,10 @@ class SftpSession internal constructor(
             }
             return StagedFile(dir, staged)
         } catch (e: IOException) {
-            file?.let { runCatching { channel.rm(it) } }
-            runCatching { channel.rmdir(dir) }
+            if (!isClosed.get()) {
+                file?.let { runCatching { channel.rm(it) } }
+                runCatching { channel.rmdir(dir) }
+            }
             if (!lease.isConnected) throw e
             return null
         }
