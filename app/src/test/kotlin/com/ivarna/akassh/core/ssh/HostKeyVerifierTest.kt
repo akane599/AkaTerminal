@@ -8,7 +8,13 @@ import com.ivarna.akassh.core.vault.VaultLockedException
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import com.jcraft.jsch.HostKeyRepository
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -290,6 +296,102 @@ class HostKeyVerifierTest {
         assertEquals("ssh-ed25519", keyTypeFromBlob(firstKey))
         assertThrows(IllegalArgumentException::class.java) { keyTypeFromBlob(byteArrayOf(0, 0)) }
         assertThrows(IllegalArgumentException::class.java) { keyTypeFromBlob(byteArrayOf(127, 0, 0, 0, 1)) }
+    }
+
+    @Test(timeout = 10_000)
+    fun concurrentVerify_sameHostDifferentKeys_secondSeesChangedHostAndReplacesAtomically() = runBlocking {
+        val vault = VaultRepository(
+            File(folder.root, "conc007-vault.enc"),
+            SoftwareAesGcmVaultCipher(ByteArray(32) { 17 }),
+        ).also { it.unlock() }
+        vault.save(entry(secondKey).copy(hostKeyId = "known.example.com:22"))
+        val vaultVerifier = HostKeyVerifier(vault, now = { 1234L })
+
+        val promptLock = Mutex()
+        val prompts = mutableListOf<HostKeyPrompt>()
+        val firstPromptShown = CompletableDeferred<Unit>()
+        val allowFirstDecision = CompletableDeferred<Unit>()
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = promptLock.withLock {
+                prompts += prompt
+                if (prompts.size == 1) {
+                    firstPromptShown.complete(Unit)
+                    allowFirstDecision.await()
+                }
+                true
+            }
+
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = error("Unused")
+            override suspend fun promptPassphrase(keyName: String): String? = error("Unused")
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? = error("Unused")
+        }
+
+        val first = async(Dispatchers.Default) {
+            vaultVerifier.verify("example.com", 22, "ssh-ed25519", firstKey, interaction)
+        }
+        firstPromptShown.await()
+
+        val secondDifferent = async(Dispatchers.Default) {
+            vaultVerifier.verify("example.com", 22, "ssh-rsa", rsaKey, interaction)
+        }
+        // Give secondDifferent a moment to reach verification while first is paused in confirmHostKey.
+        delay(50)
+
+        // An already-known different host must not stall behind example.com's pending prompt.
+        assertEquals(
+            TrustOutcome.TRUSTED,
+            vaultVerifier.verify("known.example.com", 22, "ssh-ed25519", secondKey, interaction),
+        )
+
+        allowFirstDecision.complete(Unit)
+        assertEquals(TrustOutcome.NEW_ACCEPTED, first.await())
+        assertEquals(TrustOutcome.CHANGED_ACCEPTED, secondDifferent.await())
+
+        assertEquals(
+            listOf(
+                HostKeyPrompt.NewHost("example.com:22", "ssh-ed25519", fingerprint(firstKey)),
+                HostKeyPrompt.ChangedHost("example.com:22", "ssh-rsa", fingerprint(firstKey), fingerprint(rsaKey)),
+            ),
+            prompts,
+        )
+        assertEquals(listOf(entry(rsaKey, algorithm = "ssh-rsa")), vault.findAnyForHost("example.com:22"))
+
+        // Concurrent identical-key dials to a fresh host must prompt only once.
+        val samePrompts = mutableListOf<HostKeyPrompt>()
+        val sameShown = CompletableDeferred<Unit>()
+        val sameRelease = CompletableDeferred<Unit>()
+        val sameInteraction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean {
+                samePrompts += prompt
+                sameShown.complete(Unit)
+                sameRelease.await()
+                return true
+            }
+
+            override suspend fun promptPassword(hostLabel: String, username: String): String? = error("Unused")
+            override suspend fun promptPassphrase(keyName: String): String? = error("Unused")
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? = error("Unused")
+        }
+        val sameA = async(Dispatchers.Default) {
+            vaultVerifier.verify("same.example.com", 22, "ssh-ed25519", firstKey, sameInteraction)
+        }
+        sameShown.await()
+        val sameB = async(Dispatchers.Default) {
+            vaultVerifier.verify("same.example.com", 22, "ssh-ed25519", firstKey, sameInteraction)
+        }
+        delay(50)
+        sameRelease.complete(Unit)
+        assertEquals(TrustOutcome.NEW_ACCEPTED, sameA.await())
+        assertEquals(TrustOutcome.TRUSTED, sameB.await())
+        assertEquals(1, samePrompts.size)
     }
 
     private fun verify(

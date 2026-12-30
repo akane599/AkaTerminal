@@ -8,6 +8,8 @@ import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 import java.util.Base64
 
@@ -26,6 +28,10 @@ class HostKeyVerifier(
     private val store: KnownHostsStore,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
+    /** Per canonical hostKeyId: serializes read -> prompt -> persist without stalling other hosts. */
+    private val hostLocksLock = Any()
+    private val hostLocks = HashMap<String, RefCountedMutex>()
+
     /**
      * Checks the key presented by [hostname]:[port], which must be the real target, also when the
      * connection runs through a local tunnel to a jump host.
@@ -40,31 +46,51 @@ class HostKeyVerifier(
         interaction: SshInteraction,
     ): TrustOutcome {
         val hostKeyId = canonicalHostKeyId(hostname, port)
-        val keyType = keyTypeOf(algorithm)
-        val keyBase64 = Base64.getEncoder().encodeToString(keyBlob)
-        val stored = store.findAnyForHost(hostKeyId)
-        if (stored.any { it.keyBase64 == keyBase64 }) return TrustOutcome.TRUSTED
+        return withHostLock(hostKeyId) {
+            val keyType = keyTypeOf(algorithm)
+            val keyBase64 = Base64.getEncoder().encodeToString(keyBlob)
+            val stored = store.findAnyForHost(hostKeyId)
+            if (stored.any { it.keyBase64 == keyBase64 }) return@withHostLock TrustOutcome.TRUSTED
 
-        val fingerprint = CryptoBootstrap.sha256Fingerprint(keyBlob)
-        // Prefer showing a stored key of the same type if an older vault holds multiple; accepting
-        // "Replace & connect" atomically replaces every stored key for this host.
-        val previous = stored.firstOrNull { keyTypeOf(it.algorithm) == keyType } ?: stored.firstOrNull()
-        val prompt = if (previous == null) {
-            HostKeyPrompt.NewHost(hostKeyId, keyType, fingerprint)
-        } else {
-            HostKeyPrompt.ChangedHost(hostKeyId, keyType, previous.fingerprintSha256, fingerprint)
-        }
-        if (!interaction.confirmHostKey(prompt)) {
-            return if (previous == null) TrustOutcome.NEW_REJECTED else TrustOutcome.CHANGED_REJECTED
-        }
+            val fingerprint = CryptoBootstrap.sha256Fingerprint(keyBlob)
+            // Prefer showing a stored key of the same type if an older vault holds multiple; accepting
+            // "Replace & connect" atomically replaces every stored key for this host.
+            val previous = stored.firstOrNull { keyTypeOf(it.algorithm) == keyType } ?: stored.firstOrNull()
+            val prompt = if (previous == null) {
+                HostKeyPrompt.NewHost(hostKeyId, keyType, fingerprint)
+            } else {
+                HostKeyPrompt.ChangedHost(hostKeyId, keyType, previous.fingerprintSha256, fingerprint)
+            }
+            if (!interaction.confirmHostKey(prompt)) {
+                return@withHostLock if (previous == null) TrustOutcome.NEW_REJECTED else TrustOutcome.CHANGED_REJECTED
+            }
 
-        val incoming = KnownHostEntry(hostKeyId, keyType, fingerprint, keyBase64, trustedAt = now())
-        if (previous == null) {
-            store.save(incoming)
-            return TrustOutcome.NEW_ACCEPTED
+            val incoming = KnownHostEntry(hostKeyId, keyType, fingerprint, keyBase64, trustedAt = now())
+            // Always replace atomically so a single key per host is maintained even if known_hosts
+            // changed concurrently while the confirmation dialog was displayed.
+            store.replaceForHost(incoming)
+            if (previous == null) TrustOutcome.NEW_ACCEPTED else TrustOutcome.CHANGED_ACCEPTED
         }
-        store.replaceForHost(incoming)
-        return TrustOutcome.CHANGED_ACCEPTED
+    }
+
+    private suspend fun <T> withHostLock(hostKeyId: String, block: suspend () -> T): T {
+        val entry = synchronized(hostLocksLock) {
+            hostLocks.getOrPut(hostKeyId) { RefCountedMutex() }.also { it.waiters++ }
+        }
+        return try {
+            entry.mutex.withLock { block() }
+        } finally {
+            synchronized(hostLocksLock) {
+                if (--entry.waiters == 0 && hostLocks[hostKeyId] === entry) {
+                    hostLocks.remove(hostKeyId)
+                }
+            }
+        }
+    }
+
+    private class RefCountedMutex {
+        val mutex = Mutex()
+        var waiters = 0
     }
 
     /** The stored keys of [hostname]:[port] in JSch's form. */
