@@ -494,6 +494,16 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
+    /** Whether what was read from the queue but not yet processed ends another synchronized block. */
+    private boolean isSyncBlockEndUnread() {
+        for (int i = mReceiveOffset; i <= mReceiveLength - SYNC_OUTPUT_END.length; i++) {
+            int matched = 0;
+            while (matched < SYNC_OUTPUT_END.length && mReceiveBuffer[i + matched] == SYNC_OUTPUT_END[matched]) matched++;
+            if (matched == SYNC_OUTPUT_END.length) return true;
+        }
+        return false;
+    }
+
     /**
      * Drains queued remote output into the emulator within {@link #mDrainBudgetNs}.
      *
@@ -534,8 +544,10 @@ public final class TerminalSession extends TerminalOutput {
                 if (mEmulator.getSyncBlocksCompleted() != completedBlocks) {
                     // The pending flush was for this block; one that follows gets a deadline of its own.
                     cancelPendingSyncFlush();
-                    // Yield, so that the finished frame is painted before the next one draws over it.
-                    if (!drainUntilQueueEmpty && mNanoTime.getAsLong() - mLastScreenUpdateNs >= MIN_FRAME_INTERVAL_NS) break;
+                    // Yield, so that the finished frame is painted before the next one draws over it. Soon after a
+                    // repaint only if no other frame that is finished as well follows.
+                    if (!drainUntilQueueEmpty && (mNanoTime.getAsLong() - mLastScreenUpdateNs >= MIN_FRAME_INTERVAL_NS
+                        || !isSyncBlockEndUnread())) break;
                 }
                 if (mDrainBudgetNs > 0 && (mNanoTime.getAsLong() - startNs) >= mDrainBudgetNs) {
                     budgetExceeded = true;

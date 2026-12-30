@@ -52,7 +52,7 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
   - Exposes upstream `v0.118.3` 4-argument `updateSize(cols, rows, cellWidthPixels, cellHeightPixels)` and `initializeEmulator(cols, rows, cellWidthPixels, cellHeightPixels)` (required by `terminal-view:v0.118.3`) while keeping 2-argument overloads for `:app` callers and unit tests.
   - `getPid()` returns `0` and `getCwd()` returns `null` (remote session).
   - `noteTyping()` / `getTypingCount()` tell a paste that had to wait whether the user has typed since.
-  - Output of a DEC 2026 synchronized block is shown when the block ends: `drainOutput(...)` yields after a finished frame so that it is painted (not within 16 ms of the last repaint, when the next frame replaces it), a block that stays open for too long is ended, and frames of a transport that sends whole screens arrive through `queueFrameOutput(...)` (`TerminalTransport.Listener.onFrameOutput`).
+  - Output of a DEC 2026 synchronized block is shown when the block ends: `drainOutput(...)` yields after a finished frame so that it is painted (within 16 ms of the last repaint only the last finished one that was read), a block that stays open for too long is ended, and frames of a transport that sends whole screens arrive through `queueFrameOutput(...)` (`TerminalTransport.Listener.onFrameOutput`).
   - `forceRefresh()` asks the remote program to redraw, through `TerminalTransport.refreshSize(...)`.
 - **`TerminalEmulator.java`**:
   - Keeps backward-compatible 5-argument constructor and 2-argument `resize(cols, rows)` overloads delegating to the `v0.118.3` cell-pixel-size signatures.

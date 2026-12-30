@@ -574,6 +574,24 @@ public class TerminalSessionTransportTest {
     }
 
     @Test
+    public void lastFinishedFrameIsPainted_alsoSoonAfterARepaint() {
+        TerminalSession timed = startOnVirtualTime();
+        transport.receive("\u001b[?2026h\u001b[HAAAA\u001b[?2026l");
+        mainThread.runMessages(timed);
+        assertEquals(1, client.textChanges);
+        mainThread.advance(5);
+
+        // The second frame is replaced by the third at once, nothing finished replaces the third.
+        transport.receive("\u001b[?2026h\u001b[HBBBB\u001b[?2026l\u001b[?2026h\u001b[HCCCC\u001b[?2026l\u001b[?2026h\u001b[HDD");
+        assertTrue(mainThread.runOneMessage(timed));
+
+        assertEquals(2, client.textChanges);
+        assertEquals("CCCC", screenText(timed));
+        mainThread.runMessages(timed);
+        assertEquals("The open frame must stay hidden", 2, client.textChanges);
+    }
+
+    @Test
     public void everySynchronizedBlockHasItsOwnDeadline() {
         TerminalSession timed = startOnVirtualTime();
         transport.receive("\u001b[?2026h\u001b[HAAAA");
