@@ -94,4 +94,26 @@ public class TerminalBufferTest {
         feed(e, "long-line-wraps\r\nb\r\nc\u001b[H\u001bM");
         assertEquals("long-line-\n\nwraps", rows(e, -1, 1));
     }
+
+    @Test
+    public void reflowWithBlankRows_keepsTheCursorOnItsText() {
+        for (int columns : new int[]{20, 30}) {
+            TerminalEmulator e = emulator(24, 8);
+            feedHistory(e, 20);
+            feed(e, "> input\r\n\r\n\r\nfooter\u001b[3A\r\u001b[7C");
+            e.resize(columns, 8);
+            assertCursor(e, 4, 7);
+            assertEquals("> input\n\n\nfooter", rows(e, 4, 7));
+        }
+    }
+
+    @Test
+    public void reflowWithBlankRows_keepsTheCursorOnItsText_onTheAlternateScreen() {
+        TerminalEmulator e = emulator(24, 10);
+        feed(e, "\u001b[?1049h\u001b[H1\r\n2\r\n3\r\n4\r\n> input\r\n\r\n\r\nfooter\u001b[5;8H");
+        // The alternate screen is always reflowed, so the soft keyboard is enough.
+        e.resize(24, 6);
+        assertEquals("> input", rows(e, 1, 1));
+        assertCursor(e, 1, 7);
+    }
 }
