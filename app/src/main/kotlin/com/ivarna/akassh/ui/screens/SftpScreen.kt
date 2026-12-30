@@ -3,6 +3,7 @@ package com.ivarna.akassh.ui.screens
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -514,6 +515,44 @@ private fun sftpDetails(entry: RemoteFileEntry): String = listOfNotNull(
 internal fun canDispatchSafTransfer(isCovered: Boolean, vaultAccessGate: VaultAccessGate): Boolean =
     !isCovered && vaultAccessGate.isVaultAccessible()
 
+internal data class SftpPreviewCopyResult(
+    val copiedText: String,
+    val wasTruncated: Boolean,
+)
+
+/**
+ * Copies [text] from [SftpPreviewDialog], capping the clipboard payload to
+ * [TerminalClipboard.SHARE_LIMIT_CHARS] so 512 KiB previews never exceed Android's 1 MiB Binder
+ * transaction buffer (`TransactionTooLargeException`).
+ */
+internal fun copySftpPreviewText(
+    context: Context,
+    text: String,
+    limit: Int = TerminalClipboard.SHARE_LIMIT_CHARS,
+    copyToClipboard: (Context, String, Int) -> Unit = TerminalClipboard::copy,
+    showTruncatedToast: (Context, String) -> Unit = { ctx, message ->
+        Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+    },
+): SftpPreviewCopyResult {
+    require(limit >= 0) { "limit must be non-negative" }
+    val wasTruncated = text.length > limit
+    val copiedText = if (wasTruncated) {
+        val end = if (limit > 0 && text[limit - 1].isHighSurrogate()) limit - 1 else limit
+        text.substring(0, end)
+    } else {
+        text
+    }
+    copyToClipboard(context, copiedText, R.string.terminal_copied)
+    if (wasTruncated) {
+        val formattedLimit = String.format(Locale.getDefault(), "%,d", limit)
+        showTruncatedToast(
+            context,
+            "Copied first $formattedLimit characters — download the file for the full text",
+        )
+    }
+    return SftpPreviewCopyResult(copiedText = copiedText, wasTruncated = wasTruncated)
+}
+
 @Composable
 private fun SftpBrowserContent(
     browser: SftpBrowser,
@@ -707,7 +746,7 @@ private fun SftpBrowserContent(
     browser.preview?.let { preview ->
         SftpPreviewDialog(
             preview = preview,
-            onCopy = { TerminalClipboard.copy(context, preview.text, R.string.terminal_copied) },
+            onCopy = { copySftpPreviewText(context, preview.text) },
             onDismiss = { browser.preview = null },
         )
     }

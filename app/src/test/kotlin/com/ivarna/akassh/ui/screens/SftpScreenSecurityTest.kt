@@ -5,6 +5,7 @@ import com.ivarna.akassh.ExternalNavDecision
 import com.ivarna.akassh.clearSftpQuickHostIfLocked
 import com.ivarna.akassh.decideExternalNavigation
 import com.ivarna.akassh.shouldRetainSftpHost
+import com.ivarna.akassh.R
 import com.ivarna.akassh.core.sftp.SftpAttributes
 import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
@@ -26,6 +27,7 @@ import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultData
 import com.ivarna.akassh.core.vault.VaultState
+import com.ivarna.akassh.ui.terminal.TerminalClipboard
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -348,6 +350,62 @@ class SftpScreenSecurityTest {
         quickHost.value = secretHost
         clearSftpQuickHostIfLocked(VaultState.Error("corrupt"), quickHost)
         assertNull(quickHost.value)
+    }
+
+    // BUG-007
+
+    @Test
+    fun previewCopy_capsAtShareLimitChars_andShowsTruncatedToast() {
+        val context = FakePrefsContext()
+        val copied = mutableListOf<Pair<String, Int>>()
+        val toasts = mutableListOf<String>()
+
+        // 512 KiB preview must be capped at TerminalClipboard.SHARE_LIMIT_CHARS (100,000) to avoid Binder overflow.
+        val largeText = "a".repeat(512 * 1024)
+        val largeResult = copySftpPreviewText(
+            context = context,
+            text = largeText,
+            copyToClipboard = { _, text, res -> copied += text to res },
+            showTruncatedToast = { _, msg -> toasts += msg },
+        )
+        assertTrue("Expected 512 KiB preview copy to be marked truncated", largeResult.wasTruncated)
+        assertEquals(TerminalClipboard.SHARE_LIMIT_CHARS, largeResult.copiedText.length)
+        assertEquals(largeText.take(TerminalClipboard.SHARE_LIMIT_CHARS), largeResult.copiedText)
+        assertEquals(1, copied.size)
+        assertEquals(TerminalClipboard.SHARE_LIMIT_CHARS, copied.single().first.length)
+        assertEquals(R.string.terminal_copied, copied.single().second)
+        assertEquals("Expected truncation toast when preview exceeds Binder share cap", 1, toasts.size)
+        assertTrue(toasts.single().contains("download", ignoreCase = true))
+
+        // Exact limit and smaller previews copy verbatim without a truncation toast.
+        copied.clear()
+        toasts.clear()
+        val exactText = "b".repeat(TerminalClipboard.SHARE_LIMIT_CHARS)
+        val exactResult = copySftpPreviewText(
+            context = context,
+            text = exactText,
+            copyToClipboard = { _, text, res -> copied += text to res },
+            showTruncatedToast = { _, msg -> toasts += msg },
+        )
+        assertFalse(exactResult.wasTruncated)
+        assertEquals(exactText, exactResult.copiedText)
+        assertEquals(exactText, copied.single().first)
+        assertTrue("No truncation toast expected when within limit", toasts.isEmpty())
+
+        // Surrogate pair straddling the limit must not be split into an unpaired high surrogate.
+        copied.clear()
+        toasts.clear()
+        val emojiAtBoundary = "x".repeat(TerminalClipboard.SHARE_LIMIT_CHARS - 1) + "\uD83D\uDE00tail"
+        val surrogateResult = copySftpPreviewText(
+            context = context,
+            text = emojiAtBoundary,
+            copyToClipboard = { _, text, res -> copied += text to res },
+            showTruncatedToast = { _, msg -> toasts += msg },
+        )
+        assertTrue(surrogateResult.wasTruncated)
+        assertEquals(TerminalClipboard.SHARE_LIMIT_CHARS - 1, surrogateResult.copiedText.length)
+        assertFalse(surrogateResult.copiedText.last().isHighSurrogate())
+        assertEquals(1, toasts.size)
     }
 
     private suspend fun openFakeSession(
