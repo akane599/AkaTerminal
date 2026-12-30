@@ -223,6 +223,39 @@ class TerminalScrollRobolectricTest {
         assertEquals("arrow keys sent to the program that just opened", 0, sentCount(view, "\u001b[A"))
     }
 
+    @Test
+    fun toolbarPaste_returnsToLiveScreen() {
+        val view = createViewInWindow(lines(60))
+        setClipboard("PASTED")
+        view.topRow = -10
+        val event = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 18f, 60f, 0)
+        view.startTextSelectionMode(event)
+        event.recycle()
+        assertTrue(view.isSelectingText)
+        idle(400) // a selection ignores the first 300 ms of requests to end it
+        val controller = TerminalView::class.java.getDeclaredField("mTextSelectionCursorController")
+            .apply { isAccessible = true }.get(view) as TextSelectionCursorController
+
+        assertTrue(controller.actionMode.menu.performIdentifierAction(controller.ACTION_PASTE, 0))
+        receive("PASTED\r\n")
+
+        assertEquals(1, sentCount(view, "PASTED"))
+        assertEquals(0, view.topRow)
+    }
+
+    @Test
+    fun multipleKeyEvent_returnsToLiveScreen() {
+        val view = createViewInWindow(lines(60))
+        view.topRow = -10
+
+        val event = KeyEvent(SystemClock.uptimeMillis(), "abc", KeyCharacterMap.VIRTUAL_KEYBOARD, 0)
+        assertTrue(view.onKeyDown(event.keyCode, event))
+        receive("abc")
+
+        assertEquals(1, sentCount(view, "abc"))
+        assertEquals(0, view.topRow)
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */

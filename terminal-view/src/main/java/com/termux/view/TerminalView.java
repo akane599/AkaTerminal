@@ -549,6 +549,21 @@ public final class TerminalView extends View {
         }
     }
 
+    /**
+     * Every user input for the session passes here before it is written. Not the place for query replies, mouse
+     * reports or scroll steps, which must leave the viewport where it is.
+     */
+    private void beforeUserInput() {
+        scrollToBottom();
+    }
+
+    /** Pastes the clipboard into the session. All paste actions go through here. */
+    public void pasteFromClipboard() {
+        if (mTermSession == null) return;
+        beforeUserInput();
+        mTermSession.onPasteTextFromClipboard();
+    }
+
     public void setOnTopRowChangedListener(OnTopRowChangedListener listener) {
         mOnTopRowChangedListener = listener;
         mLastReportedTopRow = mTopRow;
@@ -869,6 +884,7 @@ public final class TerminalView extends View {
         } else if (event.isSystem() && (!mClient.shouldBackButtonBeMappedToEscape() || keyCode != KeyEvent.KEYCODE_BACK)) {
             return super.onKeyDown(keyCode, event);
         } else if (event.getAction() == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+            beforeUserInput();
             mTermSession.write(event.getCharacters());
             return true;
         }
@@ -941,7 +957,7 @@ public final class TerminalView extends View {
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
             mEmulator.setCursorBlinkState(true);
-        scrollToBottom();
+        beforeUserInput();
 
         final boolean controlDown = controlDownFromEvent || mClient.readControlKey();
         final boolean altDown = leftAltDownFromEvent || mClient.readAltKey();
@@ -1005,7 +1021,7 @@ public final class TerminalView extends View {
         TerminalEmulator term = mTermSession.getEmulator();
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
-        scrollToBottom();
+        beforeUserInput();
         mTermSession.write(code);
         return true;
     }
@@ -1157,6 +1173,7 @@ public final class TerminalView extends View {
     @Override
     public void autofill(AutofillValue value) {
         if (value.isText()) {
+            beforeUserInput();
             mTermSession.write(value.getTextValue().toString());
         }
 
