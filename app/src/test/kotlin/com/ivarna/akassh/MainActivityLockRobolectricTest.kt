@@ -261,4 +261,69 @@ class MainActivityLockRobolectricTest {
             ),
         )
     }
+
+    @Test
+    fun biometricSuccessAfterOnStop_doesNotUnlockOrDisarmAutoLock() {
+        BatteryPreferences.setBiometricLockEnabled(app, true)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            ShadowLooper.idleMainLooper()
+            assertTrue(
+                "Vault must start locked when biometric lock is enabled",
+                AppRuntime.vault.state.value is VaultState.Locked,
+            )
+
+            // Queue onAuthenticationSucceeded on the main looper via BiometricViewModel while STARTED.
+            val vm = androidx.lifecycle.ViewModelProvider(activity)[androidx.biometric.BiometricViewModel::class.java]
+            val resultCtor = androidx.biometric.BiometricPrompt.AuthenticationResult::class.java
+                .getDeclaredConstructor(
+                    androidx.biometric.BiometricPrompt.CryptoObject::class.java,
+                    Int::class.javaPrimitiveType,
+                )
+                .apply { isAccessible = true }
+            val authResult = resultCtor.newInstance(
+                null,
+                androidx.biometric.BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC,
+            )
+            val setAwaiting = androidx.biometric.BiometricViewModel::class.java
+                .getDeclaredMethod("setAwaitingResult", Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            val setResult = androidx.biometric.BiometricViewModel::class.java
+                .getDeclaredMethod(
+                    "setAuthenticationResult",
+                    androidx.biometric.BiometricPrompt.AuthenticationResult::class.java,
+                )
+                .apply { isAccessible = true }
+
+            setAwaiting.invoke(vm, true)
+            setResult.invoke(vm, authResult)
+
+            // Activity stops before the posted onAuthenticationSucceeded runnable runs on the main looper.
+            controller.pause().stop()
+            ShadowLooper.idleMainLooper()
+
+            assertTrue(
+                "Queued biometric success delivered after onStop must not unlock the vault",
+                AppRuntime.vault.state.value is VaultState.Locked,
+            )
+
+            // Hours later, returning to the app must still require unlock.
+            ShadowSystemClock.advanceBy(Duration.ofHours(2))
+            controller.restart().start().resume()
+            ShadowLooper.idleMainLooper()
+            assertTrue(
+                "Vault must remain locked after returning from background",
+                AppRuntime.vault.state.value is VaultState.Locked,
+            )
+
+            // A legitimate biometric success while STARTED still unlocks cleanly.
+            setAwaiting.invoke(vm, true)
+            setResult.invoke(vm, authResult)
+            awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
+        } finally {
+            controller.destroy()
+            ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+        }
+    }
 }

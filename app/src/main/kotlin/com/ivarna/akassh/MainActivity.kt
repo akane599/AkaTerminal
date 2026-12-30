@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.service.AppExit
@@ -191,6 +192,9 @@ class MainActivity : FragmentActivity() {
             onSuccess = {
                 biometricPromptInFlight = false
                 unlockErrorFlow.value = null
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    return@authenticateWithDeviceCredential
+                }
                 autoLock.onAuthenticated()
                 lifecycleScope.launch { vault.unlock() }
             },
