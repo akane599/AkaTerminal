@@ -110,4 +110,39 @@ class AndroidManifestBackupContractTest {
         val serviceInfo = pm.getServiceInfo(ComponentName(context, ConnectionService::class.java), 0)
         assertFalse("ConnectionService must not be exported", serviceInfo.exported)
     }
+
+    @Test
+    fun mainActivityDeclaresEmptyTaskAffinity() {
+        // Source manifest must explicitly declare android:taskAffinity="" on MainActivity (SEC-016).
+        val doc = parseSourceManifest()
+        val activities = doc.getElementsByTagName("activity")
+        var mainActivityElement: Element? = null
+        for (i in 0 until activities.length) {
+            val el = activities.item(i) as Element
+            if (el.getAttributeNS(ANDROID_NS, "name") == ".MainActivity") {
+                mainActivityElement = el
+            }
+        }
+        assertNotNull("MainActivity must be declared in AndroidManifest.xml", mainActivityElement)
+        assertTrue(
+            "MainActivity must explicitly declare android:taskAffinity=\"\" to mitigate StrandHogg 1.0",
+            mainActivityElement!!.hasAttributeNS(ANDROID_NS, "taskAffinity"),
+        )
+        assertEquals(
+            "MainActivity android:taskAffinity must be empty",
+            "",
+            mainActivityElement.getAttributeNS(ANDROID_NS, "taskAffinity"),
+        )
+
+        // Merged manifest metadata resolved by PackageManager must have empty/null taskAffinity (not packageName).
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mainActivityInfo = context.packageManager.getActivityInfo(
+            ComponentName(context, MainActivity::class.java),
+            0,
+        )
+        assertTrue(
+            "Merged MainActivity taskAffinity must be null or empty, was '${mainActivityInfo.taskAffinity}'",
+            mainActivityInfo.taskAffinity.isNullOrEmpty(),
+        )
+    }
 }
