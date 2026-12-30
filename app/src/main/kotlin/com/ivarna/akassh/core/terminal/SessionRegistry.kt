@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 private const val TAG = "SessionRegistry"
@@ -125,6 +127,8 @@ data class ManagedSession(
     internal val reconnectWhenFinished: Boolean = false,
     /** Pastes of one tab must not mix, nor wait for those of another. */
     internal val pasteDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
+    /** Held for a whole paste: where one suspends, the dispatcher alone would let the next one in. */
+    internal val pasteMutex: Mutex = Mutex(),
 ) {
     internal val isDisconnected: Boolean get() = connectionState == SessionConnectionState.DISCONNECTED
 
@@ -328,17 +332,21 @@ class SessionRegistry internal constructor(
         if (text.isEmpty()) return false
         val managed = sessions.value.firstOrNull { it.id == sessionId } ?: return false
         if (managed.isDisconnected || managed.connectionState == SessionConnectionState.CONNECTING) return false
-        val session = managed.session
+        launchPaste(managed) { deliverComposedInput(managed.session, text, pressEnter, enterDelayMs) }
+        return true
+    }
+
+    /** Runs [paste] once everything pasted or composed for the tab before it is through. */
+    private fun launchPaste(managed: ManagedSession, paste: suspend () -> Unit) {
         scope.launch(managed.pasteDispatcher) {
             try {
-                deliverComposedInput(session, text, pressEnter, enterDelayMs)
+                managed.pasteMutex.withLock { paste() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: RuntimeException) {
-                Log.w(TAG, "Couldn't send composed input", e)
+                Log.w(TAG, "Couldn't paste", e)
             }
         }
-        return true
     }
 
     /** Applies to open and future Mosh sessions. */
@@ -560,13 +568,7 @@ class SessionRegistry internal constructor(
                 null
             }
             if (text.isNullOrEmpty()) return
-            scope.launch(managed.pasteDispatcher) {
-                try {
-                    session.emulator?.paste(text)
-                } catch (e: RuntimeException) {
-                    Log.w(TAG, "Couldn't paste", e)
-                }
-            }
+            launchPaste(managed) { session.emulator?.paste(text) }
         }
 
         override fun onTitleChanged(changedSession: TerminalSession) = Unit
