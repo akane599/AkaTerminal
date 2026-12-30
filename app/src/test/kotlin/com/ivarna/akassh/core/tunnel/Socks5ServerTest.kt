@@ -1,9 +1,11 @@
 package com.ivarna.akassh.core.tunnel
 
+import kotlinx.coroutines.CoroutineScope
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -23,6 +25,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.coroutines.ContinuationInterceptor
 
 class Socks5ServerTest {
 
@@ -377,6 +380,111 @@ class Socks5ServerTest {
         stalledAfterGreeting.soTimeout = 2_000
         stalledAfterGreeting.greet()
         assertTrue("idle client after greeting should time out", stalledAfterGreeting.isEnded())
+    }
+
+    @Test
+    fun acceptedSocket_setsKeepAliveTrue_andSharesBoundedThreadCap() {
+        val echo = echoServer()
+        val first = Socks5Server("127.0.0.1", 0, toLoopback(echo)).also { resources += it }
+        val second = Socks5Server("127.0.0.1", 0, toLoopback(echo)).also { resources += it }
+
+        // 1. All Socks5Server instances must share a single bounded dispatcher.
+        assertSame(
+            "expected Socks5Server instances to share one process-wide bounded dispatcher",
+            dispatcherOf(first),
+            dispatcherOf(second),
+        )
+
+        // 2. Accepted client sockets must enable SO_KEEPALIVE so half-open peers are reaped.
+        val probe = connectTo(first)
+        probe.greet()
+        probe.requestName("echo", 7)
+        assertArrayEquals(SUCCESS, probe.read(10))
+        probe.assertEchoes("ping".encodeToByteArray())
+        val acceptedSockets = acceptedSocketsOf(first)
+        assertEquals(1, acceptedSockets.size)
+        assertTrue("expected accepted SOCKS5 socket to enable SO_KEEPALIVE", acceptedSockets.single().keepAlive)
+        probe.close()
+        assertTrue(streams.single().closed.await(5, TimeUnit.SECONDS))
+
+        // 3. Two concurrent -D servers share the global cap (<= 64 active clients total) without deadlock.
+        val activeAcrossBoth = mutableListOf<Socket>()
+        var rejectedCount = 0
+        for (target in listOf(first, second)) {
+            repeat(40) {
+                val client = connectTo(target)
+                client.soTimeout = 2_000
+                val established = try {
+                    client.greet()
+                    client.requestName("echo", 7)
+                    assertArrayEquals(SUCCESS, client.read(10))
+                    true
+                } catch (_: IOException) {
+                    false
+                }
+                if (established) {
+                    activeAcrossBoth += client
+                } else {
+                    rejectedCount++
+                }
+            }
+        }
+        assertTrue(
+            "expected shared cap to reject overflow across two servers, accepted=${activeAcrossBoth.size}",
+            activeAcrossBoth.size in 60..64 && rejectedCount >= 16,
+        )
+        // Every accepted connection must still have both pump threads available (no starvation deadlock).
+        activeAcrossBoth.first().assertEchoes("first".encodeToByteArray())
+        activeAcrossBoth.last().assertEchoes("last".encodeToByteArray())
+        activeAcrossBoth.forEach { it.close() }
+        streams.forEach { assertTrue(it.closed.await(5, TimeUnit.SECONDS)) }
+
+        // 4. Single server via public constructor enforces default MAX_CLIENTS = 64.
+        second.close()
+        // Wait briefly for second's accept coroutine to release its shared server slot.
+        val singleClients = mutableListOf<Socket>()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (singleClients.size < 64 && System.nanoTime() < deadline) {
+            val client = connectTo(first)
+            client.soTimeout = 2_000
+            val established = try {
+                client.greet()
+                client.requestName("echo", 7)
+                assertArrayEquals(SUCCESS, client.read(10))
+                true
+            } catch (_: IOException) {
+                false
+            }
+            if (established) {
+                singleClients += client
+            } else {
+                Thread.sleep(10)
+            }
+        }
+        assertEquals("expected single server default cap of 64 clients", 64, singleClients.size)
+        val sixtyFifth = connectTo(first)
+        sixtyFifth.soTimeout = 2_000
+        assertTrue("65th client should be rejected by default MAX_CLIENTS = 64", sixtyFifth.isEnded())
+        singleClients.last().assertEchoes("ok".encodeToByteArray())
+        singleClients.forEach { it.close() }
+    }
+
+    private fun dispatcherOf(server: Socks5Server): ContinuationInterceptor? {
+        val scopeField = Socks5Server::class.java.getDeclaredField("scope").apply { isAccessible = true }
+        val scope = scopeField.get(server) as CoroutineScope
+        return scope.coroutineContext[ContinuationInterceptor]
+    }
+
+    private fun acceptedSocketsOf(server: Socks5Server): List<Socket> {
+        val clientsField = Socks5Server::class.java.getDeclaredField("clients").apply { isAccessible = true }
+        val clients = clientsField.get(server) as Set<*>
+        return synchronized(clients) {
+            clients.mapNotNull { client ->
+                client ?: return@mapNotNull null
+                val socketField = client.javaClass.getDeclaredField("socket").apply { isAccessible = true }
+                socketField.get(client) as Socket
+            }
+        }
     }
 
     private fun server(
