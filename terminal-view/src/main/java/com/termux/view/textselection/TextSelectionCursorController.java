@@ -4,6 +4,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Rect;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.ActionMode;
 import android.view.InputDevice;
@@ -25,7 +26,7 @@ public class TextSelectionCursorController implements CursorController {
     private final TextSelectionHandleView mStartHandle, mEndHandle;
     private String mStoredSelectedText;
     private boolean mIsSelectingText = false;
-    private long mShowStartTime = System.currentTimeMillis();
+    private long mShowStartTime = SystemClock.uptimeMillis();
 
     private final int mHandleHeight;
     private int mSelX1 = -1, mSelX2 = -1, mSelY1 = -1, mSelY2 = -1;
@@ -51,18 +52,25 @@ public class TextSelectionCursorController implements CursorController {
         mEndHandle.positionAtCursor(mSelX2 + 1, mSelY2, true);
 
         setActionModeCallBacks();
-        mShowStartTime = System.currentTimeMillis();
+        mShowStartTime = SystemClock.uptimeMillis();
         mIsSelectingText = true;
     }
 
     @Override
     public boolean hide() {
+        return hide(false);
+    }
+
+    /**
+     * @param force End the selection even right after it was shown, because its text moved or the view is going away.
+     */
+    public boolean hide(boolean force) {
         if (!isActive()) return false;
 
         // prevent hide calls right after a show call, like long pressing the down key
         // 300ms seems long enough that it wouldn't cause hide problems if action button
         // is quickly clicked after the show, otherwise decrease it
-        if (System.currentTimeMillis() - mShowStartTime < 300) {
+        if (!force && SystemClock.uptimeMillis() - mShowStartTime < 300) {
             return false;
         }
 

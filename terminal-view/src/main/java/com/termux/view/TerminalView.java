@@ -516,7 +516,7 @@ public final class TerminalView extends View {
             if (-mTopRow + rowShift > rowsInHistory) {
                 // .. unless we're hitting the end of history transcript, in which
                 // case we abort text selection and stay clamped at the oldest row.
-                stopTextSelectionMode();
+                stopTextSelectionMode(true);
                 mTopRow = -rowsInHistory;
             } else {
                 mTopRow -= rowShift;
@@ -1470,8 +1470,8 @@ public final class TerminalView extends View {
         getTextSelectionCursorController().show(event);
     }
 
-    private boolean hideTextSelectionCursors() {
-        return getTextSelectionCursorController().hide();
+    private boolean hideTextSelectionCursors(boolean force) {
+        return mTextSelectionCursorController != null && mTextSelectionCursorController.hide(force);
     }
 
     private void renderTextSelection() {
@@ -1526,7 +1526,12 @@ public final class TerminalView extends View {
     }
 
     public void stopTextSelectionMode() {
-        if (hideTextSelectionCursors()) {
+        stopTextSelectionMode(false);
+    }
+
+    /** With {@code force} also in the first moments of a selection, when requests to end it are ignored otherwise. */
+    private void stopTextSelectionMode(boolean force) {
+        if (hideTextSelectionCursors(force)) {
             mClient.copyModeChanged(isSelectingText());
             invalidate();
         }
@@ -1555,7 +1560,7 @@ public final class TerminalView extends View {
         if (mTextSelectionCursorController != null) {
             // Might solve the following exception
             // android.view.WindowLeaked: Activity com.termux.app.TermuxActivity has leaked window android.widget.PopupWindow
-            stopTextSelectionMode();
+            stopTextSelectionMode(true);
 
             getViewTreeObserver().removeOnTouchModeChangeListener(mTextSelectionCursorController);
             mTextSelectionCursorController.onDetached();

@@ -3,6 +3,7 @@ package com.ivarna.akassh.ui.terminal
 import android.app.Activity
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.ivarna.akassh.AppRuntimeResetRule
 import com.termux.terminal.TerminalSession
@@ -13,6 +14,7 @@ import com.termux.view.TerminalViewClient
 import com.termux.view.textselection.TextSelectionCursorController
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -20,6 +22,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -97,6 +101,55 @@ class TerminalSelectLineRobolectricTest {
         assertEquals("hi 你好", controller.selectedText)
     }
 
+    @Test
+    fun selectionEndsWhenItsTextScrollsAway_rightAfterTheLongPress() {
+        // The alternate buffer has no history, so the selection can't follow its row.
+        val view = createLaidOutView(
+            columns = 20,
+            rows = 5,
+            output = "\u001b[?1049h" + "row-1\r\nrow-2\r\nrow-3\r\nrow-4\r\n",
+        )
+        view.onScreenUpdated()
+        startSelectionAtRow(view, row = 2, col = 1)
+        assertEquals("row-3", view.selectedText)
+
+        append(view, "\r\nx")
+
+        assertFalse("the text moved, selected now: ${view.selectedText}", view.isSelectingText)
+    }
+
+    @Test
+    fun selectionEndsWhenTheViewIsDetached_rightAfterTheLongPress() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = "hello\r\n")
+        startSelectionAtRow(view, row = 0, col = 1)
+        assertTrue(view.isSelectingText)
+
+        (view.parent as ViewGroup).removeView(view)
+
+        assertFalse(view.isSelectingText)
+    }
+
+    @Test
+    fun unforcedStopRightAfterTheLongPress_keepsTheSelection() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = "hello\r\n")
+        startSelectionAtRow(view, row = 0, col = 1)
+
+        view.stopTextSelectionMode()
+        assertTrue(view.isSelectingText)
+
+        ShadowLooper.idleMainLooper(400, TimeUnit.MILLISECONDS)
+        view.stopTextSelectionMode()
+        assertFalse(view.isSelectingText)
+    }
+
+    private fun lines(prefix: String) = (1..30).joinToString("") { "$prefix-$it\r\n" }
+
+    private fun append(view: TerminalView, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        view.mEmulator.append(bytes, bytes.size)
+        view.onScreenUpdated()
+    }
+
     private fun startSelectionAtRow(view: TerminalView, row: Int, col: Int): TextSelectionCursorController {
         val fontWidth = view.mRenderer.fontWidth
         val lineSpacing = view.mRenderer.fontLineSpacing.toFloat()
@@ -115,7 +168,7 @@ class TerminalSelectLineRobolectricTest {
         return getter.invoke(view) as TextSelectionCursorController
     }
 
-    private fun createLaidOutView(columns: Int, rows: Int, output: String): TerminalView {
+    private fun createSession(columns: Int, rows: Int, output: String): TerminalSession {
         val noOpTransport = object : TerminalTransport {
             override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {}
             override fun write(data: ByteArray, offset: Int, count: Int) {}
@@ -140,6 +193,16 @@ class TerminalSelectLineRobolectricTest {
             override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
             override fun logStackTrace(tag: String?, e: Exception?) {}
         }
+        val session = TerminalSession(noOpTransport, 100, sessionClient)
+        createdSessions += session
+        session.updateSize(columns, rows, 0, 0)
+        val bytes = output.toByteArray(Charsets.UTF_8)
+        session.emulator.append(bytes, bytes.size)
+        return session
+    }
+
+    private fun createLaidOutView(columns: Int, rows: Int, output: String): TerminalView {
+        val session = createSession(columns, rows, output)
         val viewClient = object : TerminalViewClient {
             override fun onScale(scale: Float): Float = scale
             override fun onSingleTapUp(e: MotionEvent?) {}
@@ -165,12 +228,6 @@ class TerminalSelectLineRobolectricTest {
             override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
             override fun logStackTrace(tag: String?, e: Exception?) {}
         }
-        val session = TerminalSession(noOpTransport, 100, sessionClient)
-        createdSessions += session
-        session.updateSize(columns, rows, 0, 0)
-        val bytes = output.toByteArray(Charsets.UTF_8)
-        session.emulator.append(bytes, bytes.size)
-
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val view = TerminalView(activity, null).apply {
             setTerminalViewClient(viewClient)
