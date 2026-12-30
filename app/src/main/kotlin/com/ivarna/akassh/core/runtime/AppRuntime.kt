@@ -41,6 +41,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 /** The app's connections and what keeps them going, created once and shared by all screens and the service. */
@@ -106,10 +108,18 @@ object AppRuntime {
     /** Called by the Application; later calls do nothing beyond recording [launchActivity] if provided. */
     @MainThread
     fun initialize(context: Context, launchActivity: Class<out Activity>? = null) {
+        val targetApp = context.applicationContext
+        if (isInitialized) {
+            if (this::appContext.isInitialized && appContext !== targetApp) {
+                resetForTest()
+            } else {
+                if (launchActivity != null) launchActivityClass = launchActivity
+                return
+            }
+        }
         if (launchActivity != null) launchActivityClass = launchActivity
-        if (isInitialized) return
         isInitialized = true
-        appContext = context.applicationContext
+        appContext = targetApp
 
         // Loading BouncyCastle would hold up the start. Whoever connects first waits for it.
         scope.launch { CryptoBootstrap.ensureInitialized() }
@@ -223,10 +233,19 @@ object AppRuntime {
     /** Tears down singleton state so Robolectric tests run in isolation. */
     @MainThread
     internal fun resetForTest() {
+        synchronized(this) {
+            isExiting = true
+        }
         if (isInitialized) {
             powerMonitor.stop(appContext)
-            sessions.closeAll(appContext)
+            sftpTransfers.cancelAll()
+            sessions.closeAll(appContext, notify = false)
             tunnelStarts.cancel()
+            runCatching {
+                runBlocking { withTimeoutOrNull(2_000L) { tunnels.stopAll() } }
+            }
+            ssh.closeAll()
+            vault.lock()
             scope.cancel()
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             tunnelStarts = SupervisorJob(scope.coroutineContext.job)

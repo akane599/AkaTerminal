@@ -176,7 +176,7 @@ class MoshSspTransportTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun forgottenState_isReplacedByARepaint() {
-        started(timings = MoshTimings(staleBaseMs = 200))
+        val transport = started(timings = MoshTimings(staleBaseMs = 200))
         server.send(0, 1, screen("one"))
         server.send(1, 2, screen("two"))
         await { listener.output.endsWith("onetwo") }
@@ -184,8 +184,10 @@ class MoshSspTransportTest {
         await { server.received.last().instruction.ackNum == 2L }
 
         // The server doesn't remember state 2 and keeps sending diffs from state 1.
+        val beforeStale = transport.receivedDatagramCountForTest
         server.send(1, 3, screen("[from 1]"))
-        Thread.sleep(SETTLE_MS)
+        await { transport.receivedDatagramCountForTest > beforeStale }
+        assertTrue(transport.awaitLoopQuiescent())
         advance(2_100L)
         server.send(1, 4, screen("[from 1 again]"))
         await {
@@ -228,8 +230,10 @@ class MoshSspTransportTest {
 
         // Replay an authentic packet carrying an older sequence number (seq 0 < expectedSeq 1).
         val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+        val beforeReplay = transport.receivedDatagramCountForTest
         server.sendRaw(crypto.encrypt(MoshPacket(0L, Direction.TO_CLIENT, 123, MoshPacket.NO_TIMESTAMP, ByteArray(4))))
-        Thread.sleep(SETTLE_MS)
+        await { transport.receivedDatagramCountForTest > beforeReplay }
+        assertTrue(transport.awaitLoopQuiescent())
         advance(1_000L)
         await { transport.statusFlow.value.lastHeardElapsedMs == 7_000L }
         assertTrue(transport.statusFlow.value.needsAttention)
@@ -261,12 +265,14 @@ class MoshSspTransportTest {
         listener.awaitClosed()
         await { server.received.last().instruction.newNum == -1L }
         server.send(0, 1, ack = -1)
-        Thread.sleep(SETTLE_MS)
+        await { transport.isTornDownForTest }
         val count = server.received.size
+        val transmitted = transport.transmittedPacketCountForTest
         repeat(5) {
             advance(2_000L)
-            Thread.sleep(10L)
+            assertTrue(transport.awaitLoopQuiescent())
         }
+        assertEquals(transmitted, transport.transmittedPacketCountForTest)
         assertEquals(count, server.received.size)
         assertEquals(listOf<Pair<Int, String?>>(0 to "Closed"), listener.closed)
         assertThrows(IOException::class.java) { transport.type("x") }
@@ -274,15 +280,28 @@ class MoshSspTransportTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun close_endsAPendingBootstrap() {
+        val enteredResolve = CountDownLatch(1)
         val never = CountDownLatch(1)
         // Blocks its thread, so it can't notice the cancellation.
-        val transport = MoshSspTransport({ never.await(); error("") }, "", MoshPowerState.FOREGROUND, MoshTimings())
-        transport.start(80, 24, listener)
-        Thread.sleep(50)
-        transport.close()
-        listener.awaitClosed()
-        assertEquals(0, listener.closed.single().first)
-        never.countDown()
+        val transport = MoshSspTransport(
+            resolveServer = {
+                enteredResolve.countDown()
+                never.await()
+                error("")
+            },
+            startupCommand = "",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+        )
+        try {
+            transport.start(80, 24, listener)
+            assertTrue("Expected bootstrap to enter resolveServer", enteredResolve.await(5, TimeUnit.SECONDS))
+            transport.close()
+            listener.awaitClosed()
+            assertEquals(0, listener.closed.single().first)
+        } finally {
+            never.countDown()
+        }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -347,7 +366,7 @@ class MoshSspTransportTest {
         assertFalse(transport.statusFlow.value.needsAttention)
 
         advance(4_999L)
-        Thread.sleep(SETTLE_MS)
+        assertTrue(transport.awaitLoopQuiescent())
         assertFalse(transport.statusFlow.value.needsAttention)
         assertEquals(0L, transport.statusFlow.value.lastHeardElapsedMs)
 
@@ -838,6 +857,5 @@ class MoshSspTransportTest {
         const val ACK_DELAY_MS = 100L
         const val SEND_INTERVAL_MS = 250L
         const val RETRY_ADVANCE_MS = 1_200L
-        const val SETTLE_MS = 40L
     }
 }

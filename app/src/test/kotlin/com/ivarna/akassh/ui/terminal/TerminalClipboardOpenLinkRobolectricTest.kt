@@ -5,8 +5,8 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.TransactionTooLargeException
 import androidx.test.core.app.ApplicationProvider
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.runtime.AppRuntime
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.TerminalTransport
@@ -15,6 +15,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -25,6 +26,9 @@ import org.robolectric.shadows.ShadowToast
 @Config(sdk = [34])
 class TerminalClipboardOpenLinkRobolectricTest {
 
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
+
     private val app: Application
         get() = ApplicationProvider.getApplicationContext()
 
@@ -34,7 +38,6 @@ class TerminalClipboardOpenLinkRobolectricTest {
     fun tearDown() {
         createdSessions.forEach { runCatching { it.finishIfRunning() } }
         createdSessions.clear()
-        AppRuntime.resetForTest()
     }
 
     @Test

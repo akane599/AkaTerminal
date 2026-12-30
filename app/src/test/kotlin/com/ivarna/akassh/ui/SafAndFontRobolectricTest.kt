@@ -8,7 +8,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
-import com.ivarna.akassh.core.runtime.AppRuntime
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.core.terminal.TerminalFont
 import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.utils.SafFileMetadata
@@ -18,6 +18,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -44,6 +45,9 @@ class SafAndFontRobolectricTest {
         const val AUTHORITY = "com.ivarna.akassh.test.saf"
     }
 
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
+
     private val app: Application
         get() = ApplicationProvider.getApplicationContext()
 
@@ -58,7 +62,6 @@ class SafAndFontRobolectricTest {
     @After
     fun tearDown() {
         TerminalFont.reset(app)
-        AppRuntime.resetForTest()
     }
 
     private fun uriFor(path: String): Uri = Uri.parse("content://$AUTHORITY/$path")

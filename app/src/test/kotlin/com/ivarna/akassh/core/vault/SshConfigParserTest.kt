@@ -125,26 +125,26 @@ class SshConfigParserTest {
         assertEquals(listOf(23, 22, 22), import.hosts.map { it.port })
     }
 
-    @Test
+    @Test(timeout = 10_000L)
     fun alternatingWildcards_doNotBacktrackExponentially() {
-        val pattern = "*a".repeat(20) + "*b"
-        val target = "a".repeat(50)
-        val matchingTarget = "a".repeat(50) + "b"
-        val startNs = System.nanoTime()
-        val import = parse(
-            """
-            Host $pattern
-                User matched
-            Host $target
-                User direct
-            Host $matchingTarget
-                User direct
-            """,
-        )
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-        assertEquals("direct", import.host(target).username)
-        assertEquals("matched", import.host(matchingTarget).username)
-        assertTrue("Expected linear glob matching (< 500 ms), took ${elapsedMs}ms", elapsedMs < 500)
+        // Exponential backtracking requires O(2^repeats) steps (~10^18 for repeats = 60) and times out.
+        for ((repeats, targetLen) in listOf(20 to 50, 60 to 160)) {
+            val pattern = "*a".repeat(repeats) + "*b"
+            val target = "a".repeat(targetLen)
+            val matchingTarget = target + "b"
+            val import = parse(
+                """
+                Host $pattern
+                    User matched
+                Host $target
+                    User direct
+                Host $matchingTarget
+                    User direct
+                """,
+            )
+            assertEquals("repeats=$repeats non-matching", "direct", import.host(target).username)
+            assertEquals("repeats=$repeats matching", "matched", import.host(matchingTarget).username)
+        }
     }
 
     @Test

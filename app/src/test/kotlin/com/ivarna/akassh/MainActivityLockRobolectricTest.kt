@@ -17,6 +17,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -36,14 +37,17 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [34])
 class MainActivityLockRobolectricTest {
 
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule(
+        afterReset = { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) },
+    )
+
     private val app: Application
         get() = ApplicationProvider.getApplicationContext()
 
     @After
     fun tearDown() {
         BatteryPreferences.setBiometricLockEnabled(app, false)
-        AppRuntime.resetForTest()
-        ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
     }
 
     private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {

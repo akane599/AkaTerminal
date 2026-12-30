@@ -4,15 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import androidx.test.core.app.ApplicationProvider
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.MainActivity
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.service.ConnectionService
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -33,10 +33,8 @@ class AndroidManifestBackupContractTest {
         const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
     }
 
-    @After
-    fun tearDown() {
-        AppRuntime.resetForTest()
-    }
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
 
     private fun parseSourceManifest(): org.w3c.dom.Document {
         val manifestFile = listOf(

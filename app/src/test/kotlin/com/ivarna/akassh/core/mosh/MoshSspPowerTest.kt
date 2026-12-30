@@ -26,6 +26,17 @@ class MoshSspPowerTest {
         transport?.wakeForClock()
     }
 
+    private fun awaitQuiescent(active: MoshSspTransport = checkNotNull(transport)) {
+        assertTrue("MoshSspTransport loop did not reach quiescence", active.awaitLoopQuiescent())
+    }
+
+    private fun sendAndAwaitProcessed(active: MoshSspTransport, send: () -> Unit) {
+        val before = active.receivedDatagramCountForTest
+        send()
+        await { active.receivedDatagramCountForTest > before }
+        awaitQuiescent(active)
+    }
+
     /** Connected, with everything acknowledged on both sides. */
     private fun connected(timings: MoshTimings = MoshTimings()): MoshSspTransport {
         val connected = MoshSspTransport(
@@ -43,19 +54,22 @@ class MoshSspPowerTest {
         advance(ACK_DELAY_MS)
         await { server.received.last().instruction.ackNum == 1L }
         await { connected.statusFlow.value.state == MoshConnectionState.CONNECTED }
-        server.send(1, 2)
-        Thread.sleep(SETTLE_MS)
+        sendAndAwaitProcessed(connected) { server.send(1, 2) }
         return connected
     }
 
     private fun assertNoPacketsSent(steps: Int = 5, stepMs: Long = 3_000L, during: () -> Unit = {}) {
-        val before = server.received.size
+        val active = checkNotNull(transport)
+        awaitQuiescent(active)
+        val beforeServer = server.received.size
+        val beforeTransmitted = active.transmittedPacketCountForTest
         during()
         repeat(steps) {
             advance(stepMs)
-            Thread.sleep(STEP_SETTLE_MS)
+            awaitQuiescent(active)
         }
-        assertEquals(0, server.received.size - before)
+        assertEquals(0L, active.transmittedPacketCountForTest - beforeTransmitted)
+        assertEquals(0, server.received.size - beforeServer)
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -75,7 +89,7 @@ class MoshSspPowerTest {
             await { server.received.size > before }
         }
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        Thread.sleep(SETTLE_MS)
+        awaitQuiescent(transport)
         assertNoPacketsSent(steps = 10, stepMs = 500L)
     }
 
@@ -138,7 +152,7 @@ class MoshSspPowerTest {
     fun foreground_synchronizesAtOnce() {
         val transport = connected()
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
-        Thread.sleep(SETTLE_MS)
+        awaitQuiescent(transport)
 
         // With a frozen virtual clock, sending without advancing time proves immediate sync.
         val before = server.received.size
@@ -175,12 +189,14 @@ class MoshSspPowerTest {
         val transport = connected(MoshTimings(heartbeatMs = 3_000, natKeepAliveMs = 60_000))
         transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
         val before = server.received.size
+        val beforeTransmitted = transport.transmittedPacketCountForTest
         server.send(2, 3, screen("data"))
         await { listener.output.endsWith("data") }
 
         // Quiet until the full NAT keep-alive interval elapses (not on the 3 s heartbeat).
         advance(59_999L)
-        Thread.sleep(SETTLE_MS)
+        awaitQuiescent(transport)
+        assertEquals(beforeTransmitted, transport.transmittedPacketCountForTest)
         assertEquals(before, server.received.size)
 
         advance(1L)
@@ -197,9 +213,12 @@ class MoshSspPowerTest {
         assertEquals(60_000L, MoshTimings().natKeepAliveMs)
         val transport = connected()
         transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
+        awaitQuiescent(transport)
         val before = server.received.size
+        val beforeTransmitted = transport.transmittedPacketCountForTest
         advance(59_999L)
-        Thread.sleep(SETTLE_MS)
+        awaitQuiescent(transport)
+        assertEquals(beforeTransmitted, transport.transmittedPacketCountForTest)
         assertEquals(before, server.received.size)
 
         advance(1L)
@@ -221,9 +240,9 @@ class MoshSspPowerTest {
     fun eco_clearsPeerTimestampWhenEnteringQuietState() {
         val transport = connected()
         // Server packet with empty diff sets peerTimestamp without scheduling an ack.
-        server.send(2, 2)
-        Thread.sleep(SETTLE_MS)
+        sendAndAwaitProcessed(transport) { server.send(2, 2) }
         transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        awaitQuiescent(transport)
         val before = server.received.size
         transport.setPowerState(MoshPowerState.FOREGROUND)
         await { server.received.size > before }
@@ -286,7 +305,5 @@ class MoshSspPowerTest {
         const val TIMEOUT_MS = 20_000L
         const val ACK_DELAY_MS = 100L
         const val SEND_INTERVAL_MS = 250L
-        const val SETTLE_MS = 40L
-        const val STEP_SETTLE_MS = 10L
     }
 }

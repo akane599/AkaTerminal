@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import androidx.test.core.app.ApplicationProvider
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.MainActivity
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.runtime.AppRuntime
@@ -40,6 +41,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -54,6 +56,9 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [34])
 class ConnectionServiceRobolectricTest {
 
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
+
     private val app: Application
         get() = ApplicationProvider.getApplicationContext()
 
@@ -63,8 +68,6 @@ class ConnectionServiceRobolectricTest {
     fun tearDown() {
         testScopes.forEach { it.cancel() }
         testScopes.clear()
-        AppRuntime.resetForTest()
-        TerminalWakeLock.resetForTest()
     }
 
     private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {

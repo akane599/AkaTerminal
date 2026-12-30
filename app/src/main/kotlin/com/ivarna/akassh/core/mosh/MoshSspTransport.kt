@@ -24,6 +24,8 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
 
@@ -243,6 +245,9 @@ class MoshSspTransport private constructor(
     private var smoothedRtt: Double? = null
     private var rttVariation = 0.0
     private var isRebindNeeded = false
+    private var receivedDatagrams = 0L
+    private var transmittedPackets = 0L
+    private val quiescenceBarriers = mutableListOf<CountDownLatch>()
 
     // Only used by the sender coroutine; [socket] is read by the receivers.
     private var fragmenter: Fragmenter? = Fragmenter()
@@ -305,7 +310,10 @@ class MoshSspTransport private constructor(
             serverResolver = null
             scrubPending?.invoke()
             scrubPending = null
-            if (!isStarted) clearPendingActions()
+            if (!isStarted) {
+                clearPendingActions()
+                releaseQuiescenceBarriersLocked()
+            }
             resolved.also { resolved = null }
         }
         pending?.cancel()
@@ -366,6 +374,31 @@ class MoshSspTransport private constructor(
     /** Wakes the sender loop after a test advances its injected [clockMs]. */
     internal fun wakeForClock() {
         wake.trySend(Unit)
+    }
+
+    /** Number of UDP datagrams that finished [onDatagram] processing; for deterministic tests. */
+    internal val receivedDatagramCountForTest: Long
+        get() = synchronized(lock) { receivedDatagrams }
+
+    /** Number of SSP instructions sent by [transmit]; for deterministic tests. */
+    internal val transmittedPacketCountForTest: Long
+        get() = synchronized(lock) { transmittedPackets }
+
+    /** Whether [run] has completed teardown; for deterministic tests. */
+    internal val isTornDownForTest: Boolean
+        get() = synchronized(lock) { isTornDown }
+
+    /**
+     * Wakes the [exchange] loop and waits until it evaluates the latest state and reaches an idle
+     * wait with nothing due to transmit, or until the session ends.
+     */
+    internal fun awaitLoopQuiescent(timeoutMs: Long = 5_000L): Boolean {
+        val barrier = synchronized(lock) {
+            if (isTornDown || isClosing || end != null) return true
+            CountDownLatch(1).also { quiescenceBarriers += it }
+        }
+        wake.trySend(Unit)
+        return barrier.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
     private fun now(): Long = clockMs()
@@ -626,6 +659,13 @@ class MoshSspTransport private constructor(
         if (next != current) status.value = next
     }
 
+    private fun releaseQuiescenceBarriersLocked() {
+        if (quiescenceBarriers.isEmpty()) return
+        val pending = quiescenceBarriers.toList()
+        quiescenceBarriers.clear()
+        for (barrier in pending) barrier.countDown()
+    }
+
     // endregion
 
     /** The whole life of the session. */
@@ -659,6 +699,7 @@ class MoshSspTransport private constructor(
                 resolved = null
                 bootstrap = null
                 clearPendingActions()
+                releaseQuiescenceBarriersLocked()
             }
         }
     }
@@ -716,16 +757,25 @@ class MoshSspTransport private constructor(
             var waitMs: Long? = null
             synchronized(lock) {
                 val now = now()
-                if (isClosing) return End(0, "Closed")
+                if (isClosing) {
+                    releaseQuiescenceBarriersLocked()
+                    return End(0, "Closed")
+                }
                 end?.let { ended ->
                     // The server waits for the acknowledgement of its last state before it exits.
-                    if (remoteNum != FINAL_STATE) return ended
+                    if (remoteNum != FINAL_STATE) {
+                        releaseQuiescenceBarriersLocked()
+                        return ended
+                    }
                     instruction = nextInstruction(now)
                     return@synchronized
                 }
                 val housekeepingAt = nextHousekeepingAt()
                 if (housekeepingAt != null && housekeepingAt <= now) {
-                    if (!hasHeard) return End(CONNECTION_ERROR, describeNoAnswer(server))
+                    if (!hasHeard) {
+                        releaseQuiescenceBarriersLocked()
+                        return End(CONNECTION_ERROR, describeNoAnswer(server))
+                    }
                     publishStatus(now, status.value.state, status.value.errorReason)
                 }
                 val sendAt = nextSendAt(now)
@@ -733,6 +783,7 @@ class MoshSspTransport private constructor(
                     instruction = nextInstruction(now)
                 } else {
                     waitMs = listOfNotNull(sendAt, nextHousekeepingAt()).minOrNull()?.let { maxOf(it - now, 1) }
+                    releaseQuiescenceBarriersLocked()
                 }
             }
             val next = instruction
@@ -778,6 +829,7 @@ class MoshSspTransport private constructor(
                 }
                 target.send(DatagramPacket(datagram, datagram.size, server.address))
             }
+            synchronized(lock) { transmittedPackets++ }
         } catch (e: IOException) {
             // No network, most likely. The timers go on, and the next packet carries the same actions.
             synchronized(lock) {
@@ -845,10 +897,14 @@ class MoshSspTransport private constructor(
         val packet = try {
             server.crypto.decrypt(datagram.data, datagram.length)
         } catch (_: MoshCryptoException) {
+            synchronized(lock) { receivedDatagrams++ }
             return
         }
         // Our own packet, sent back to us.
-        if (packet.direction != Direction.TO_CLIENT) return
+        if (packet.direction != Direction.TO_CLIENT) {
+            synchronized(lock) { receivedDatagrams++ }
+            return
+        }
         synchronized(lock) {
             if (isTornDown) return
             onHeard(packet, now())
@@ -859,6 +915,7 @@ class MoshSspTransport private constructor(
             packet.payload.fill(0)
         }
         instruction?.let { onInstruction(it, listener) }
+        synchronized(lock) { receivedDatagrams++ }
         wake.trySend(Unit)
     }
 
