@@ -223,6 +223,73 @@ class JschDialerTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun oneShotServerSocket_rejectsNon127001LoopbackAndClearsPortOnError() {
+        val expectedPort = AtomicInteger(0)
+        var acceptedCalls = 0
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val altLoopback = InetAddress.getByName("127.0.0.2")
+        OneShotServerSocket(0, loopback, expectedPort::get) { acceptedCalls++ }.use { server ->
+            var acceptedSocket: Socket? = null
+            val acceptor = thread { acceptedSocket = server.accept() }
+
+            Socket().use { client ->
+                client.bind(InetSocketAddress(loopback, 0))
+                expectedPort.set(client.localPort)
+
+                // A co-resident process binding 127.0.0.2 with the exact expected port must be rejected.
+                Socket().use { spoof ->
+                    spoof.bind(InetSocketAddress(altLoopback, client.localPort))
+                    spoof.connect(InetSocketAddress(loopback, server.localPort), 2_000)
+                    spoof.soTimeout = 2_000
+                    assertEquals("127.0.0.2 spoof must be rejected and closed", -1, spoof.getInputStream().read())
+                }
+                assertEquals("spoof from 127.0.0.2 must not trigger onAccepted", 0, acceptedCalls)
+                assertFalse("server must stay listening for real 127.0.0.1 client", server.isClosed)
+
+                // The genuine 127.0.0.1 client with expectedPort is still accepted.
+                client.connect(InetSocketAddress(loopback, server.localPort), 2_000)
+                acceptor.join()
+
+                assertEquals(1, acceptedCalls)
+                assertTrue(server.isClosed)
+                assertEquals(loopback, acceptedSocket?.inetAddress)
+                assertEquals(client.localPort, acceptedSocket?.port)
+                acceptedSocket?.close()
+            }
+        }
+
+        // Part 2: on a failed connect(), TrackingSocketFactory must invoke onConnectFailed BEFORE socket.close()
+        // so the released local port is never left authorized for reuse.
+        val trackedPort = AtomicInteger(0)
+        var portAtClose = -1
+        val factory = TrackingSocketFactory(
+            connectTimeoutMs = 2_000,
+            onBeforeConnect = { socket, addr ->
+                socket.bind(InetSocketAddress(addr, 0))
+                trackedPort.set(socket.localPort)
+            },
+            onConnectFailed = { trackedPort.set(0) },
+            resolveAddresses = { arrayOf(loopback) },
+            openSocket = {
+                object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        throw java.io.IOException("simulated connect refusal")
+                    }
+
+                    override fun close() {
+                        portAtClose = trackedPort.get()
+                        super.close()
+                    }
+                }
+            },
+        )
+        val failure = runCatching { factory.createSocket("127.0.0.1", 1) }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException)
+        assertEquals("expectedClientPort must be cleared before socket.close()", 0, portAtClose)
+        assertEquals(0, trackedPort.get())
+    }
+
     @Test
     fun `multi record DNS connect stays within single overall connectTimeoutMs deadline`() {
         val addresses = arrayOf(

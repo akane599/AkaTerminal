@@ -57,6 +57,11 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
             } else {
                 null
             },
+            onConnectFailed = if (via != null) {
+                { expectedClientPort.set(0) }
+            } else {
+                null
+            },
         )
         var opened: Session? = null
         try {
@@ -126,6 +131,8 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         try {
             return connect(LOOPBACK, boundPort)
         } finally {
+            // Invalidate the expected client port before closing the fallback listener.
+            expectedClientPort.set(0)
             // Fallback teardown if dialing failed before the single expected client connected.
             stopListening()
         }
@@ -277,6 +284,7 @@ private class JschLink(
 internal class TrackingSocketFactory(
     private val connectTimeoutMs: Int,
     private val onBeforeConnect: ((Socket, InetAddress) -> Unit)? = null,
+    private val onConnectFailed: (() -> Unit)? = null,
     private val resolveAddresses: (String) -> Array<InetAddress> = InetAddress::getAllByName,
     private val openSocket: () -> Socket = ::Socket,
     private val nanoTime: () -> Long = System::nanoTime,
@@ -331,9 +339,14 @@ internal class TrackingSocketFactory(
                 remoteAddress = socket.inetAddress.hostAddress
                 return socket
             } catch (e: IOException) {
-                socket.close()
+                onConnectFailed?.invoke()
+                runCatching { socket.close() }
                 failure?.let(e::addSuppressed)
                 failure = e
+            } catch (e: Throwable) {
+                onConnectFailed?.invoke()
+                runCatching { socket.close() }
+                throw e
             }
         }
         throw failure ?: IOException("$host has no address")
@@ -381,7 +394,7 @@ internal class TrackingSocketFactory(
  */
 internal class OneShotServerSocket(
     port: Int,
-    bindAddr: InetAddress,
+    private val bindAddr: InetAddress,
     private val expectedClientPort: () -> Int,
     private val onAccepted: () -> Unit,
 ) : ServerSocket(port, 1, bindAddr) {
@@ -396,7 +409,12 @@ internal class OneShotServerSocket(
             }
             val client = super.accept()
             val expected = expectedClientPort()
-            if (expected != 0 && client.port == expected && accepted.compareAndSet(false, true)) {
+            if (
+                expected != 0 &&
+                client.inetAddress == bindAddr &&
+                client.port == expected &&
+                accepted.compareAndSet(false, true)
+            ) {
                 runCatching { close() }
                 onAccepted()
                 return client
