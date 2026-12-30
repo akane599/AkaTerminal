@@ -136,8 +136,7 @@ class SftpTransferManager internal constructor(
     private var activeJob: Job? = null
     private var activeUploadDir: String? = null
 
-    /** Transfers have a session of their own, so browsing never waits for them. */
-    @Volatile
+    /** Transfers have a session of their own, so browsing never waits for them. Guarded by [lock]. */
     private var activeSession: SftpSession? = null
 
     fun download(
@@ -181,7 +180,7 @@ class SftpTransferManager internal constructor(
             var isWritten = false
             var isComplete = false
             try {
-                withTransferSession(openSession) { session ->
+                withTransferSession(transferId, openSession) { session ->
                     if (!isTransferAllowed.isVaultAccessible()) {
                         throw CancellationException("Transfer cancelled: vault locked")
                     }
@@ -240,7 +239,7 @@ class SftpTransferManager internal constructor(
         uploadDir = dir,
     ) { transferId ->
         val reporter = ProgressReporter(transferId)
-        withTransferSession(openSession) { session ->
+        withTransferSession(transferId, openSession) { session ->
             val files = withUniqueNames(resolveSources())
             val existing = session.list(dir, showHidden = true).mapTo(HashSet()) { it.name }
             val taken = files.filter { it.name in existing }
@@ -302,6 +301,7 @@ class SftpTransferManager internal constructor(
         val current: SftpTransferState
         val jobToCancel: Job?
         val promptToCancel: SftpOverwritePrompt?
+        val sessionToClose: SftpSession?
         val uploadDir: String?
         synchronized(lock) {
             val state = _transferState.value ?: return false
@@ -312,12 +312,14 @@ class SftpTransferManager internal constructor(
             jobToCancel = activeJob
             promptToCancel = _overwritePrompt.value
             _overwritePrompt.value = null
+            sessionToClose = activeSession
+            activeSession = null
             uploadDir = activeUploadDir
         }
         promptToCancel?.answer?.cancel()
         jobToCancel?.cancel()
         // Cancelling alone waits for the next chunk, which a dead connection never delivers.
-        activeSession?.closeAfterCancelling()
+        sessionToClose?.closeAfterCancelling()
         _events.tryEmit(
             SftpTransferEvent.Cancelled(
                 hostId = current.hostId,
@@ -365,27 +367,47 @@ class SftpTransferManager internal constructor(
             job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                 try {
                     val message = work(transferId)
-                    _events.tryEmit(
-                        SftpTransferEvent.Completed(
-                            hostId = initial.hostId,
-                            isUpload = initial.isUpload,
-                            uploadDir = uploadDir,
-                            message = message,
-                        ),
-                    )
+                    val shouldEmitCompleted = synchronized(lock) {
+                        if (activeTransferId == transferId && _transferState.value?.isCancelling != true) {
+                            clearActiveTransferLocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldEmitCompleted) {
+                        _events.tryEmit(
+                            SftpTransferEvent.Completed(
+                                hostId = initial.hostId,
+                                isUpload = initial.isUpload,
+                                uploadDir = uploadDir,
+                                message = message,
+                            ),
+                        )
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     // Cancelling closes the session, which can come out as a failure too.
                     ensureActive()
-                    _events.tryEmit(
-                        SftpTransferEvent.Failed(
-                            hostId = initial.hostId,
-                            isUpload = initial.isUpload,
-                            uploadDir = uploadDir,
-                            message = e.readable(),
-                        ),
-                    )
+                    val shouldEmitFailed = synchronized(lock) {
+                        if (activeTransferId == transferId && _transferState.value?.isCancelling != true) {
+                            clearActiveTransferLocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldEmitFailed) {
+                        _events.tryEmit(
+                            SftpTransferEvent.Failed(
+                                hostId = initial.hostId,
+                                isUpload = initial.isUpload,
+                                uploadDir = uploadDir,
+                                message = e.readable(),
+                            ),
+                        )
+                    }
                 }
             }
             activeJob = job
@@ -393,15 +415,20 @@ class SftpTransferManager internal constructor(
         job.invokeOnCompletion {
             synchronized(lock) {
                 if (activeTransferId == transferId) {
-                    _transferState.value = null
-                    _overwritePrompt.value = null
-                    activeJob = null
-                    activeUploadDir = null
+                    clearActiveTransferLocked()
                 }
             }
         }
         job.start()
         return true
+    }
+
+    private fun clearActiveTransferLocked() {
+        _transferState.value = null
+        _overwritePrompt.value = null
+        activeJob = null
+        activeUploadDir = null
+        activeSession = null
     }
 
     /** Counts only actual I/O against the active transfer refcount, never interactive prompts. */
@@ -415,16 +442,26 @@ class SftpTransferManager internal constructor(
     }
 
     private suspend fun <T> withTransferSession(
+        transferId: Long,
         openSession: suspend () -> SftpSession,
         work: suspend (SftpSession) -> T,
     ): T = openSession().use { opened ->
-        activeSession = opened
+        synchronized(lock) {
+            if (activeTransferId != transferId || _transferState.value?.isCancelling == true) {
+                throw CancellationException("Transfer cancelled")
+            }
+            activeSession = opened
+        }
         try {
             // [cancelTransfer] either saw the session, or is seen here.
             currentCoroutineContext().ensureActive()
             work(opened)
         } finally {
-            activeSession = null
+            synchronized(lock) {
+                if (activeTransferId == transferId && activeSession === opened) {
+                    activeSession = null
+                }
+            }
         }
     }
 

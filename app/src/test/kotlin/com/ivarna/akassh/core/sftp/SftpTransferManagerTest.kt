@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -903,6 +904,123 @@ class SftpTransferManagerTest {
                 listOf(
                     SftpTransferEvent.Rejected("web", "Unlock the vault to transfer files"),
                     SftpTransferEvent.Rejected("web", "Unlock the vault to transfer files"),
+                ),
+                events,
+            )
+            collector.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun staleCancel_doesNotCloseNextTransfersSession() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val channel1 = FakeSftpChannel(files = mutableMapOf("first.txt" to "old1".toByteArray()))
+            val channel2 = FakeSftpChannel(files = mutableMapOf("second.txt" to "old2".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            var transfer2Started = false
+            var sawFirstTransfer = false
+            val starter = launch(dispatcher) {
+                manager.transferState.collect { state ->
+                    if (state != null) {
+                        sawFirstTransfer = true
+                    } else if (sawFirstTransfer && !transfer2Started) {
+                        transfer2Started = true
+                        // Start Transfer #2 as soon as Transfer #1's job completion clears _transferState,
+                        // right inside the window before cancelInternal() closes its session.
+                        manager.uploadSources(
+                            hostId = "web",
+                            hostTitle = "web",
+                            dir = "/remote",
+                            openSession = { openFakeSession(dispatcher, runtimeScope, channel2) },
+                            resolveSources = { listOf(SftpUploadSource(null, "second.txt", 4L)) },
+                            openInput = { ByteArrayInputStream("new2".toByteArray()) },
+                        )
+                    }
+                }
+            }
+
+            assertTrue(
+                manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel1) },
+                    resolveSources = { listOf(SftpUploadSource(null, "first.txt", 4L)) },
+                    openInput = { ByteArrayInputStream("new1".toByteArray()) },
+                ),
+            )
+            assertNotNull("Transfer #1 should pause at overwrite prompt", manager.overwritePrompt.value)
+
+            // Cancelling Transfer #1 must snapshot Transfer #1's session under lock and never close Transfer #2's session.
+            manager.cancelTransfer()
+            advanceUntilIdle()
+
+            assertTrue("Transfer #2 should have started when Transfer #1 cleared state", transfer2Started)
+            assertTrue("Transfer #1's channel must be closed", channel1.closed.get())
+            assertFalse("Stale cancel of Transfer #1 must NOT close Transfer #2's active session", channel2.closed.get())
+            assertNotNull("Transfer #2 should remain waiting on its own overwrite prompt", manager.overwritePrompt.value)
+
+            assertTrue(manager.respondToOverwrite(replace = true))
+            advanceUntilIdle()
+            assertEquals("new2", channel2.files["second.txt"]?.decodeToString())
+            assertNull(manager.transferState.value)
+            starter.cancel()
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelAfterWorkCompletes_doesNotEmitContradictoryCancelledEvent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val channel = FakeSftpChannel()
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            val events = mutableListOf<SftpTransferEvent>()
+            val collector = launch(Dispatchers.Unconfined) {
+                manager.events.collect { event ->
+                    events += event
+                    if (event is SftpTransferEvent.Completed) {
+                        assertNull("transferState must be cleared before Completed is emitted", manager.transferState.value)
+                        // A cancel racing right as Completed is emitted must see cleared state and no-op.
+                        manager.cancelTransfer()
+                    }
+                }
+            }
+
+            assertTrue(
+                manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                    resolveSources = { listOf(SftpUploadSource(null, "done.txt", 2L)) },
+                    openInput = { ByteArrayInputStream("ok".toByteArray()) },
+                ),
+            )
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf(
+                    SftpTransferEvent.Completed(
+                        hostId = "web",
+                        isUpload = true,
+                        uploadDir = "/remote",
+                        message = "Uploaded done.txt",
+                    ),
                 ),
                 events,
             )
