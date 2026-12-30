@@ -288,6 +288,21 @@ public class TerminalBufferTest {
         }
     }
 
+    /** Once the scrollback is full, scrolling uses the same row objects again. */
+    @Test
+    public void lineCutBelowFixedRows_isForgottenWhenTheWholeScreenScrolls() {
+        // The emulator has 100 rows in all.
+        for (int lines = 95; lines <= 105; lines++) {
+            TerminalEmulator e = emulator(10, 5);
+            feed(e, "header\r\nabcdefghijKLM\r\nthree\u001b[2;5r\u001b[5;1H\n\u001b[r\u001b[5;1H");
+            for (int i = 0; i < lines; i++) feed(e, "\r\nline-" + i);
+            feed(e, "\u001b[2;5r\u001b[5;1H\n");
+            for (String line : e.getScreen().getTranscriptText().split("\n")) {
+                assertEquals(lines + " lines, glued: " + line, line.lastIndexOf("line-"), line.indexOf("line-"));
+            }
+        }
+    }
+
     @Test
     public void widthChange_keepsTheCombiningMarksUnderTheCursor() {
         for (int columns : new int[]{20, 8}) {

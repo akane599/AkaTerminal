@@ -486,6 +486,9 @@ public final class TerminalBuffer {
             mCutRowRest = isCut ? allocateFullLineIfNecessary(externalToInternalRow(topMargin + 1)) : null;
             endLineAt(topMargin - 1);
             endLineAt(topMargin);
+        } else {
+            // The rows are used again later, for other lines.
+            mCutRow = mCutRowRest = null;
         }
 
         // Copy the fixed topMargin lines one line down so that they remain on screen in same position:
