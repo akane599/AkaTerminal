@@ -853,4 +853,234 @@ public class TerminalEmulatorSecurityTest {
         }
         assertEquals("Total column display width must equal mColumns", cols, currentCol);
     }
+
+    @Test
+    public void bug012_decsed_erasesLinearScreenRangesAndPreservesProtectedCells() {
+        // DECSED 0 (CSI ? 0 J): erase from cursor to end of display, preserving protected cells.
+        TerminalEmulator emu0 = new TerminalEmulator(new RecordingOutput(), 10, 4, 100, new RecordingClient());
+        feed(emu0, "0123456789\r\nabcdefghij\r\nA\u001b[1\"qB\u001b[0\"qCDEFGHIJ\r\n9876543210");
+        feed(emu0, "\u001b[2;6H\u001b[?0J");
+        assertEquals("0123456789", emu0.getScreen().getSelectedText(0, 0, 9, 0));
+        assertEquals("abcde", emu0.getScreen().getSelectedText(0, 1, 9, 1));
+        assertEquals(" B", emu0.getScreen().getSelectedText(0, 2, 9, 2));
+        assertEquals("", emu0.getScreen().getSelectedText(0, 3, 9, 3));
+
+        // DECSED 1 (CSI ? 1 J): erase from start of display through cursor, preserving protected cells.
+        TerminalEmulator emu1 = new TerminalEmulator(new RecordingOutput(), 10, 4, 100, new RecordingClient());
+        feed(emu1, "01234567\u001b[1\"q8\u001b[0\"q9\r\nabcdefghij\r\nABCDEFGHIJ\r\n9876543210");
+        feed(emu1, "\u001b[3;5H\u001b[?1J");
+        assertEquals("        8", emu1.getScreen().getSelectedText(0, 0, 9, 0));
+        assertEquals("", emu1.getScreen().getSelectedText(0, 1, 9, 1));
+        assertEquals("     FGHIJ", emu1.getScreen().getSelectedText(0, 2, 9, 2));
+        assertEquals("9876543210", emu1.getScreen().getSelectedText(0, 3, 9, 3));
+
+        // DECSEL (CSI ? 0 K / CSI ? 1 K) must continue erasing only the cursor row.
+        TerminalEmulator lineEmu = new TerminalEmulator(new RecordingOutput(), 6, 3, 100, new RecordingClient());
+        feed(lineEmu, "111111\r\n222222\r\n333333");
+        feed(lineEmu, "\u001b[2;4H\u001b[?0K");
+        assertEquals("111111\n222\n333333", lineEmu.getScreen().getTranscriptText());
+        feed(lineEmu, "\u001b[2;2H\u001b[?1K");
+        assertEquals("111111\n  2\n333333", lineEmu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug013_originMode_cnlCplVprHpa_doNotDoubleAddMargins() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        // Vertical scroll region rows 6..20 (0-based [5, 20)) and enable DECOM.
+        feed(emu, "\u001b[6;20r\u001b[?6h");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+
+        // HPA (CSI n `) must not shift cursor row by mTopMargin.
+        feed(emu, "\u001b[1`");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[4`");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(3, emu.getCursorCol());
+
+        // CNL (CSI n E) and CPL (CSI n F) must move relative to current row without adding mTopMargin.
+        feed(emu, "\u001b[1E");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[1F");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+
+        // Enable DECLRMM with left/right margins 6..40 (0-based [5, 40)); cursor homes to (5, 5).
+        feed(emu, "\u001b[?69h\u001b[6;40s");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // VPR (CSI n e) must keep column at 5 and move row by +1 to 6.
+        feed(emu, "\u001b[1e");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // HPA under DECLRMM + DECOM moves relative to left margin without altering row.
+        feed(emu, "\u001b[3`");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(7, emu.getCursorCol());
+
+        // CNL / CPL under DECLRMM + DECOM reset column to left margin and stay clamped inside margins.
+        feed(emu, "\u001b[2E");
+        assertEquals(8, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[1F");
+        assertEquals(7, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        feed(emu, "\u001b[99E");
+        assertEquals(19, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[99F");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[99e");
+        assertEquals(19, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // Disabling DECOM restores absolute behavior.
+        feed(emu, "\u001b[?6l\u001b[3;5H");
+        assertEquals(2, emu.getCursorRow());
+        assertEquals(4, emu.getCursorCol());
+        feed(emu, "\u001b[1e");
+        assertEquals(3, emu.getCursorRow());
+        assertEquals(4, emu.getCursorCol());
+        feed(emu, "\u001b[2`");
+        assertEquals(3, emu.getCursorRow());
+        assertEquals(1, emu.getCursorCol());
+        feed(emu, "\u001b[1E");
+        assertEquals(4, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[2F");
+        assertEquals(2, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+    }
+
+    @Test
+    public void bug014_truncatedUtf8InEscapes_andOverlongBoundarySequences() {
+        // 1. Truncated UTF-8 inside CSI must abort CSI and not leak U+FFFD to the screen.
+        TerminalEmulator csiEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncCsi = new byte[]{0x1b, '[', '3', '1', (byte) 0xC2, 'm', 'X'};
+        csiEmu.append(truncCsi, truncCsi.length);
+        assertEquals("mX", csiEmu.getScreen().getTranscriptText());
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND,
+            TextStyle.decodeForeColor(csiEmu.getScreen().getStyleAt(0, 1)));
+
+        // 2. Truncated UTF-8 inside OSC 52 must stay inside OSC (no screen leak, invalid Base64 ignored).
+        RecordingOutput osc52Out = new RecordingOutput();
+        TerminalEmulator osc52Emu = new TerminalEmulator(osc52Out, 40, 4, 100, new RecordingClient());
+        byte[] truncOsc52 = new byte[]{
+            0x1b, ']', '5', '2', ';', 'c', ';', 'a', 'G', 'V', 's', (byte) 0xC2, 'b', 'G', '8', '=', 0x07
+        };
+        osc52Emu.append(truncOsc52, truncOsc52.length);
+        assertEquals("", osc52Emu.getScreen().getTranscriptText());
+        assertTrue("Truncated UTF-8 inside OSC 52 Base64 must not decode cleanly",
+            osc52Out.clipboardCopies.isEmpty());
+
+        // 3. Truncated UTF-8 inside OSC 0 title enters title as U+FFFD without leaking to screen.
+        TerminalEmulator osc0Emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncOsc0 = new byte[]{0x1b, ']', '0', ';', 'h', 'i', (byte) 0xC2, '!', 0x07};
+        osc0Emu.append(truncOsc0, truncOsc0.length);
+        assertEquals("", osc0Emu.getScreen().getTranscriptText());
+        assertEquals("hi\uFFFD!", osc0Emu.getTitle());
+
+        // 4. Truncated UTF-8 inside APC is swallowed without leaking U+FFFD to screen.
+        TerminalEmulator apcEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncApc = new byte[]{0x1b, '_', (byte) 0xC2, 'x', 0x1b, '\\', 'A'};
+        apcEmu.append(truncApc, truncApc.length);
+        assertEquals("A", apcEmu.getScreen().getTranscriptText());
+
+        // 5. Overlong 3-byte U+07FF (0xE0 0x9F 0xBF) and 4-byte U+FFFF (0xF0 0x8F 0xBF 0xBF) must become U+FFFD,
+        //    while valid boundary sequences U+07FF, U+0800, and U+10000 decode normally.
+        TerminalEmulator utf8Emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] overlongAndValid = new byte[]{
+            (byte) 0xE0, (byte) 0x9F, (byte) 0xBF,             // overlong U+07FF -> U+FFFD
+            (byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF, // overlong U+FFFF -> U+FFFD
+            (byte) 0xDF, (byte) 0xBF,                          // valid 2-byte U+07FF
+            (byte) 0xE0, (byte) 0xA0, (byte) 0x80,             // valid 3-byte U+0800
+            (byte) 0xF0, (byte) 0x90, (byte) 0x80, (byte) 0x80  // valid 4-byte U+10000
+        };
+        utf8Emu.append(overlongAndValid, overlongAndValid.length);
+        assertEquals("\uFFFD\uFFFD\u07FF\u0800\uD800\uDC00", utf8Emu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug015_osc10ChainedQueriesAndSkippedSlots_replyWithCorrectCodesAndParseAllColors() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        // 1. Chained OSC 10;?;?;? must reply with OSC 10, 11, and 12 (not three OSC 10 replies).
+        feed(emu, "\u001b]10;?;?;?\u0007");
+        assertEquals(3, out.writes.size());
+        assertTrue("First reply must be OSC 10, got " + out.writes.get(0),
+            out.writes.get(0).startsWith("\u001b]10;rgb:"));
+        assertTrue("Second reply must be OSC 11, got " + out.writes.get(1),
+            out.writes.get(1).startsWith("\u001b]11;rgb:"));
+        assertTrue("Third reply must be OSC 12, got " + out.writes.get(2),
+            out.writes.get(2).startsWith("\u001b]12;rgb:"));
+
+        // 2. Chained OSC 11;?;? with ST terminator replies with OSC 11 and 12.
+        out.writes.clear();
+        feed(emu, "\u001b]11;?;?\u001b\\");
+        assertEquals(2, out.writes.size());
+        assertTrue(out.writes.get(0).startsWith("\u001b]11;rgb:") && out.writes.get(0).endsWith("\u001b\\"));
+        assertTrue(out.writes.get(1).startsWith("\u001b]12;rgb:") && out.writes.get(1).endsWith("\u001b\\"));
+
+        // 3. Consecutive empty slots OSC 10;;;#112233 skip fg & bg and update cursor color.
+        int origFg = emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND];
+        int origBg = emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND];
+        feed(emu, "\u001b]10;;;#112233\u0007");
+        assertEquals(origFg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND]);
+        assertEquals(origBg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]);
+        assertEquals(0xFF112233, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR]);
+
+        // 4. Middle empty slot OSC 10;#223344;;#556677 updates fg & cursor while preserving bg.
+        feed(emu, "\u001b]10;#223344;;#556677\u0007");
+        assertEquals(0xFF223344, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND]);
+        assertEquals(origBg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]);
+        assertEquals(0xFF556677, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR]);
+
+        // 5. Skipped slots ending in a query OSC 10;;;? replies with OSC 12 for cursor color.
+        out.writes.clear();
+        feed(emu, "\u001b]10;;;?\u0007");
+        assertEquals(List.of("\u001b]12;rgb:5555/6666/7777\u0007"), out.writes);
+    }
+
+    @Test
+    public void bug016_apcWithConsecutiveEscBeforeSt_terminatesCleanly() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(emu, "before\u001b_payload\u001b\u001b\\after");
+        feed(emu, "\r\n1\u001b_x\u001b\u001b\u001b\\2");
+        feed(emu, "\r\n3\u001b_a\u001bb\\c\u001b\\4");
+        assertEquals("beforeafter\n12\n34", emu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug017_csiOver32Params_discardsExcessWithoutCorruptingParam32OrSubParams() {
+        // 1. 33 semicolon-separated SGR params: param 32 is 3 (italic), param 33 is 1 (discarded).
+        //    Must not merge into 31 (red foreground).
+        TerminalEmulator sgrEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(sgrEmu, "\u001b[" + "0;".repeat(31) + "3;1mX");
+        long styleX = sgrEmu.getScreen().getStyleAt(0, 0);
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(styleX));
+        assertEquals(TextStyle.CHARACTER_ATTRIBUTE_ITALIC, TextStyle.decodeEffect(styleX));
+
+        // 2. Colon sub-parameter overflow on 33rd slot must neither merge into mArgs[31] nor wrap
+        //    bit shift (1 << 32 == 1) onto bit 0 and suppress mArgs[0].
+        TerminalEmulator colonEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(colonEmu, "\u001b[1;" + "23;".repeat(30) + "3:1mY");
+        long styleY = colonEmu.getScreen().getStyleAt(0, 0);
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(styleY));
+        assertEquals(TextStyle.CHARACTER_ATTRIBUTE_BOLD | TextStyle.CHARACTER_ATTRIBUTE_ITALIC,
+            TextStyle.decodeEffect(styleY));
+
+        // 3. DECSET with >32 params: param 32 is 1 (DECCKM), param 33 is 000 (discarded, not merged to 1000).
+        TerminalEmulator decsetEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(decsetEmu, "\u001b[?" + "0;".repeat(31) + "1;000h");
+        assertTrue("32nd DECSET param (1 = DECCKM) must be applied", decsetEmu.isCursorKeysApplicationMode());
+        assertFalse("Excess 33rd DECSET param must not merge into 1000 (mouse tracking)",
+            decsetEmu.isMouseTrackingActive());
+    }
 }

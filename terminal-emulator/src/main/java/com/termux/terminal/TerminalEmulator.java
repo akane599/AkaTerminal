@@ -526,8 +526,8 @@ public final class TerminalEmulator {
                     int codePoint = (mUtf8InputBuffer[0] & firstByteMask);
                     for (int i = 1; i < mUtf8Index; i++)
                         codePoint = ((codePoint << 6) | (mUtf8InputBuffer[i] & 0b00111111));
-                    if (((codePoint <= 0b1111111) && mUtf8Index > 1) || (codePoint < 0b11111111111 && mUtf8Index > 2)
-                        || (codePoint < 0b1111111111111111 && mUtf8Index > 3)) {
+                    if (((codePoint <= 0x7F) && mUtf8Index > 1) || ((codePoint <= 0x7FF) && mUtf8Index > 2)
+                        || ((codePoint <= 0xFFFF) && mUtf8Index > 3)) {
                         // Overlong encoding.
                         codePoint = UNICODE_REPLACEMENT_CHAR;
                     }
@@ -552,7 +552,7 @@ public final class TerminalEmulator {
             } else {
                 // Not a UTF-8 continuation byte so replace the entire sequence up to now with the replacement char:
                 mUtf8Index = mUtf8ToFollow = 0;
-                emitCodePoint(UNICODE_REPLACEMENT_CHAR);
+                processCodePoint(UNICODE_REPLACEMENT_CHAR);
                 // The Unicode Standard Version 6.2 – Core Specification
                 // (http://www.unicode.org/versions/Unicode6.2.0/ch03.pdf):
                 // "If the converter encounters an ill-formed UTF-8 code unit sequence which starts with a valid first
@@ -1082,7 +1082,7 @@ public final class TerminalEmulator {
         if (b == '\\') {
             // A String Terminator (ST), ending the APC escape sequence.
             finishSequence();
-        } else {
+        } else if (b != 27) {
             // The Escape character was not the start of a String Terminator (ST),
             // but instead just data inside of the APC escape sequence.
             continueSequence(ESC_APC);
@@ -1138,7 +1138,8 @@ public final class TerminalEmulator {
                 int endCol = -1;
                 int endRow = -1;
                 boolean justRow = (b == 'K');
-                switch (getArg0(0)) {
+                int eraseMode = getArg0(0);
+                switch (eraseMode) {
                     case 0: // Erase from the active position to the end, inclusive (default).
                         startCol = mCursorCol;
                         startRow = mCursorRow;
@@ -1159,11 +1160,13 @@ public final class TerminalEmulator {
                         break;
                     default:
                         unknownSequence(b);
-                        break;
+                        return;
                 }
                 long style = getStyle();
                 for (int row = startRow; row < endRow; row++) {
-                    for (int col = startCol; col < endCol; col++) {
+                    int colStart = (!justRow && eraseMode == 0 && row > mCursorRow) ? 0 : startCol;
+                    int colEnd = (!justRow && eraseMode == 1 && row < mCursorRow) ? mColumns : endCol;
+                    for (int col = colStart; col < colEnd; col++) {
                         if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0)
                             mScreen.setChar(col, row, fillChar, style);
                     }
@@ -1599,11 +1602,17 @@ public final class TerminalEmulator {
                 setCursorCol(Math.max(mLeftMargin, mCursorCol - getArg0(1)));
                 break;
             case 'E': // "CSI{n}E - Cursor Next Line (CNL). From ISO-6428/ECMA-48.
-                setCursorPosition(0, mCursorRow + getArg0(1));
+            {
+                int topOff = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE) ? mTopMargin : 0;
+                setCursorPosition(0, (mCursorRow - topOff) + getArg0(1));
                 break;
+            }
             case 'F': // "CSI{n}F - Cursor Previous Line (CPL). From ISO-6428/ECMA-48.
-                setCursorPosition(0, mCursorRow - getArg0(1));
+            {
+                int topOff = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE) ? mTopMargin : 0;
+                setCursorPosition(0, (mCursorRow - topOff) - getArg0(1));
                 break;
+            }
             case 'G': // "CSI${n}G" - Cursor horizontal absolute (CHA) to column ${n}.
                 setCursorCol(Math.min(Math.max(1, getArg0(1)), mColumns) - 1);
                 break;
@@ -1790,8 +1799,13 @@ public final class TerminalEmulator {
                 setCursorRow(Math.min(Math.max(1, getArg0(1)), mRows) - 1);
                 break;
             case 'e': // Vertical Position Relative (VPR). From ISO-6429 (ECMA-48).
-                setCursorPosition(mCursorCol, mCursorRow + getArg0(1));
+            {
+                boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
+                int topOff = originMode ? mTopMargin : 0;
+                int leftOff = originMode ? mLeftMargin : 0;
+                setCursorPosition(mCursorCol - leftOff, (mCursorRow - topOff) + getArg0(1));
                 break;
+            }
             // case 'f': "${CSI}${ROW};${COLUMN}f" - Horizontal and Vertical Position (HVP). Grouped with case 'H'.
             case 'g': // Clear tab stop
                 switch (getArg0(0)) {
@@ -2156,16 +2170,18 @@ public final class TerminalEmulator {
                                 int r = (65535 * ((rgb & 0x00FF0000) >> 16)) / 255;
                                 int g = (65535 * ((rgb & 0x0000FF00) >> 8)) / 255;
                                 int b = (65535 * ((rgb & 0x000000FF))) / 255;
-                                mSession.write("\033]" + value + ";rgb:" + String.format(Locale.US, "%04x", r) + "/" + String.format(Locale.US, "%04x", g) + "/"
+                                int oscCode = 10 + (specialIndex - TextStyle.COLOR_INDEX_FOREGROUND);
+                                mSession.write("\033]" + oscCode + ";rgb:" + String.format(Locale.US, "%04x", r) + "/" + String.format(Locale.US, "%04x", g) + "/"
                                     + String.format(Locale.US, "%04x", b) + bellOrStringTerminator);
-                            } else {
+                            } else if (!colorSpec.isEmpty()) {
                                 mColors.tryParseColor(specialIndex, colorSpec);
                                 mSession.onColorsChanged();
                             }
                             specialIndex++;
-                            if (endOfInput || (specialIndex > TextStyle.COLOR_INDEX_CURSOR) || ++charIndex >= textParameter.length())
+                            int nextStart = charIndex + 1;
+                            if (endOfInput || (specialIndex > TextStyle.COLOR_INDEX_CURSOR) || nextStart >= textParameter.length())
                                 break;
-                            lastSemiIndex = charIndex;
+                            lastSemiIndex = nextStart;
                         } catch (NumberFormatException e) {
                             // Ignore.
                         }
@@ -2311,9 +2327,9 @@ public final class TerminalEmulator {
             }
             continueSequence(mEscapeState);
         } else if (b == ';' || b == ':') {
-            if (mArgIndex + 1 < mArgs.length) {
+            if (mArgIndex < mArgs.length) {
                 mArgIndex++;
-                if (b == ':') {
+                if (b == ':' && mArgIndex < mArgs.length) {
                     mArgsSubParamsBitSet |= 1 << mArgIndex;
                 }
             } else {
@@ -2372,8 +2388,8 @@ public final class TerminalEmulator {
             buf.append(", escapeState=");
             buf.append(mEscapeState);
             boolean firstArg = true;
-            if (mArgIndex >= mArgs.length) mArgIndex = mArgs.length - 1;
-            for (int i = 0; i <= mArgIndex; i++) {
+            int maxArgIndex = Math.min(mArgIndex, mArgs.length - 1);
+            for (int i = 0; i <= maxArgIndex; i++) {
                 int value = mArgs[i];
                 if (value >= 0) {
                     if (firstArg) {
@@ -2499,7 +2515,8 @@ public final class TerminalEmulator {
 
     /** Set the cursor mode, but limit it to margins if {@link #DECSET_BIT_ORIGIN_MODE} is enabled. */
     private void setCursorColRespectingOriginMode(int col) {
-        setCursorPosition(col, mCursorRow);
+        int topOff = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE) ? mTopMargin : 0;
+        setCursorPosition(col, mCursorRow - topOff);
     }
 
     /** TODO: Better name, distinguished from {@link #setCursorPosition(int, int)} by not regarding origin mode. */
