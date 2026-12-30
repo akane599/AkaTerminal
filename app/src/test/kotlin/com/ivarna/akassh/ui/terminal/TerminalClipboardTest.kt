@@ -124,6 +124,29 @@ class TerminalClipboardTest {
     }
 
     @Test
+    fun validatedWebUri_rejectsBidiFormatUnicodeWhitespaceControlsAndOversizedUrls() {
+        val disallowed = listOf(
+            "https://example.com/dl/doc_\u202Efdp.kpa",
+            "https://example.com/\u2066isolate",
+            "https://example.com/\u200Bzwsp",
+            "https://example.com/\uFEFFbom",
+            "https://example.com/a\u00A0nbsp",
+            "https://example.com/a\u202Fnnbsp",
+            "https://example.com/a\u3000ideographic",
+            "https://example.com/a\u0085nel",
+            "https://example.com/a\uDB40\uDC01tag",
+            "https://example.com/" + "a".repeat(8_193),
+            "www.example.com/" + "a".repeat(8_192 - 8 - "www.example.com/".length + 1),
+        )
+        for (url in disallowed) {
+            assertNull("Expected validatedWebUri to reject: ${url.take(80)}", TerminalClipboard.validatedWebUri(url))
+        }
+
+        val maxHttps = "https://example.com/" + "a".repeat(8_192 - "https://example.com/".length)
+        assertEquals(maxHttps, TerminalClipboard.validatedWebUri(maxHttps))
+    }
+
+    @Test
     fun singleTapUp_doesNotOpenLinkDirectlyWithoutConfirmation() {
         val src = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
         val tapHandler = src.substringAfter("override fun onSingleTapUp(").substringBefore("override fun onKeyDown(")

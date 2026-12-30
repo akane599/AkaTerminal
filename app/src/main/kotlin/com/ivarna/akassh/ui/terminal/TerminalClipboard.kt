@@ -1,6 +1,5 @@
 package com.ivarna.akassh.ui.terminal
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -118,12 +117,17 @@ object TerminalClipboard {
         return (TextStyle.decodeEffect(style) and TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) != 0
     }
 
+    internal const val MAX_URI_LENGTH = TerminalLinks.MAX_URI_LENGTH
+
     /** Normalizes [url] and accepts only `http://` or `https://` URIs with a host (defense in depth). */
     internal fun validatedWebUri(url: String): String? {
-        val normalized = TerminalLinks.toUri(url.trim())
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_URI_LENGTH) return null
+        val normalized = TerminalLinks.toUri(trimmed)
+        if (normalized.length > MAX_URI_LENGTH) return null
         val lower = normalized.lowercase()
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
-        if (normalized.any { it <= ' ' || it == '\u007f' }) return null
+        if (TerminalLinks.hasDisallowedUriCodePoint(normalized)) return null
         val rest = normalized.substringAfter("://")
         if (rest.isEmpty() || !(rest[0].isLetterOrDigit() || rest[0] == '[')) return null
         return normalized
@@ -140,10 +144,9 @@ object TerminalClipboard {
         return try {
             ctx.startActivity(intent)
             true
-        } catch (_: ActivityNotFoundException) {
-            Toast.makeText(ctx, R.string.terminal_link_no_app, Toast.LENGTH_SHORT).show()
-            false
-        } catch (_: SecurityException) {
+        } catch (_: RuntimeException) {
+            // Covers ActivityNotFoundException, SecurityException, and Binder failures
+            // (e.g. TransactionTooLargeException wrapped in RuntimeException by Instrumentation).
             Toast.makeText(ctx, R.string.terminal_link_no_app, Toast.LENGTH_SHORT).show()
             false
         }
