@@ -13,7 +13,13 @@ import java.io.ByteArrayOutputStream
 import java.security.KeyPairGenerator
 import java.security.Provider
 import java.security.Security
+import java.security.spec.InvalidKeySpecException
 import java.util.Base64
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 /** Private keys are made on the spot, so none (not even a throwaway) is in the repository. */
 class SshKeyManagerTest {
@@ -248,6 +254,39 @@ class SshKeyManagerTest {
                 Security.removeProvider(bcName)
                 Security.addProvider(BouncyCastleProvider())
             }
+        }
+    }
+
+    @Test
+    fun bouncyCastlePbkdf2_rejectsExcessiveIterationCount_cve202617508() {
+        SshCryptoSupport.ensureBouncyCastleProvider()
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256", BouncyCastleProvider.PROVIDER_NAME)
+        // BouncyCastle 1.86 (CVE-2026-17508) enforces org.bouncycastle.pbe.max_iteration_count
+        // (default 10,000,000) and rejects higher counts immediately with InvalidKeySpecException.
+        val spec = PBEKeySpec("pw".toCharArray(), ByteArray(16) { 1 }, 10_000_001, 256)
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "bc-pbkdf2-test").apply { isDaemon = true }
+        }
+        try {
+            val future = executor.submit<Throwable?> {
+                try {
+                    factory.generateSecret(spec)
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+            }
+            val thrown = try {
+                future.get(1, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                null
+            }
+            assertTrue(
+                "Expected BouncyCastle PBKDF2 to immediately reject >10,000,000 iterations (CVE-2026-17508), got: $thrown",
+                thrown is InvalidKeySpecException,
+            )
+        } finally {
+            executor.shutdownNow()
         }
     }
 
