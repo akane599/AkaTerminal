@@ -645,6 +645,63 @@ public class TerminalSessionTransportTest {
         assertEquals(1, client.textChanges);
     }
 
+    @Test(timeout = 60_000)
+    public void saturatedOutput_keepsOneDrainMessage() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        byte[] lines = bytes("y\r\n".repeat(2730));
+        Thread io = new Thread(() -> {
+            for (int i = 0; i < 100; i++) transport.listener.onOutput(lines, 0, lines.length);
+            transport.receive("THE-END");
+        });
+        io.start();
+
+        int mostWaiting = 0;
+        while (true) {
+            // Let the producer go on until it blocks on the full queue again.
+            while (io.getState() != Thread.State.WAITING && io.isAlive()) Thread.onSpinWait();
+            boolean done = !io.isAlive();
+            mostWaiting = Math.max(mostWaiting, mainThread.pendingCount());
+            if (!mainThread.runOneMessage(session) && done) break;
+        }
+
+        assertEquals("Messages of the rest of the app wait behind these", 1, mostWaiting);
+        assertTrue(screenText().endsWith("THE-END"));
+    }
+
+    @Test
+    public void outputArrivingDuringADrain_isDrawn() {
+        // The clock is read in the middle of a drain, after the queue was emptied.
+        int[] clockReads = {0};
+        boolean[] armed = {false};
+        timedSession = new TerminalSession(transport, 100, client, mainThread, () -> {
+            if (armed[0] && ++clockReads[0] == 2) transport.receive("late");
+            return 0L;
+        }, TerminalSession.DEFAULT_DRAIN_BUDGET_NS);
+        timedSession.updateSize(COLUMNS, ROWS);
+        transport.receive("early ");
+        armed[0] = true;
+
+        mainThread.runMessages(timedSession);
+
+        assertEquals("early late", screenText(timedSession));
+        assertEquals(2, client.textChanges);
+    }
+
+    @Test
+    public void outputQueuedBehindAnUnfinishedDrain_isDrawn() {
+        long[] clockNs = {0L};
+        timedSession = new TerminalSession(transport, 100, client, mainThread,
+            () -> clockNs[0] += 5_000_000L, TerminalSession.DEFAULT_DRAIN_BUDGET_NS);
+        timedSession.updateSize(COLUMNS, ROWS);
+        transport.receive("A".repeat(TerminalSession.DRAIN_SLICE_BYTES * 3));
+        assertTrue(mainThread.runOneMessage(timedSession));
+        transport.receive("late");
+
+        mainThread.runMessages(timedSession);
+
+        assertTrue(screenText(timedSession).endsWith("late"));
+    }
+
     @Test
     public void dec1003AnyEventMouseTracking_activatesAndIsMutuallyExclusiveWith1000And1002() throws Exception {
         session.updateSize(COLUMNS, ROWS);

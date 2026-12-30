@@ -86,6 +86,9 @@ public final class TerminalSession extends TerminalOutput {
     /** Set by whoever ends the session first; later ends are ignored. */
     private final AtomicBoolean mEnded = new AtomicBoolean();
 
+    /** True while a MSG_NEW_INPUT waits in the looper: one is enough, as it empties the queue. */
+    private final AtomicBoolean mDrainScheduled = new AtomicBoolean();
+
     private final AtomicBoolean mTransportClosed = new AtomicBoolean();
 
     /** Only valid once {@link #mRunning} is false. */
@@ -213,8 +216,8 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     /**
-     * Queues remote output for the main thread. In chunks, each announced on its own: one buffer
-     * larger than the queue would otherwise block here with the main thread never told to drain it.
+     * Queues remote output for the main thread. In chunks, each followed by {@link #scheduleDrain}: one
+     * buffer larger than the queue would otherwise block here with the main thread never told to drain it.
      */
     private void queueOutput(byte[] data, int offset, int length) {
         // One producer at a time: ByteQueue wakes a single waiter, and output must not interleave.
@@ -241,11 +244,16 @@ public final class TerminalSession extends TerminalOutput {
         while (length > 0 && !mEnded.get()) {
             int chunk = Math.min(length, CHUNK_SIZE);
             if (!mProcessToTerminalIOQueue.write(data, offset, chunk)) return false;
-            mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
+            scheduleDrain();
             offset += chunk;
             length -= chunk;
         }
         return !mEnded.get();
+    }
+
+    /** From any thread, after the output was queued. */
+    private void scheduleDrain() {
+        if (mDrainScheduled.compareAndSet(false, true)) mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
     }
 
     /** The writer thread: forwards user input until the session ends or the connection is lost. */
@@ -466,10 +474,9 @@ public final class TerminalSession extends TerminalOutput {
             }
             mClient.onSessionFinished(this);
         } else {
-            boolean morePending = drainOutput(false);
-            if (morePending) {
-                mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
-            }
+            // First, so that output queued during the drain announces itself.
+            mDrainScheduled.set(false);
+            if (drainOutput(false)) scheduleDrain();
         }
     }
 
@@ -478,12 +485,14 @@ public final class TerminalSession extends TerminalOutput {
      *
      * @param drainUntilQueueEmpty when true (exit path), keeps reading from the queue until empty
      *                             or the time budget is exceeded.
-     * @return true if unread output remains and the caller must yield and re-post.
+     * @return true if unread output remains, or may remain, and the caller must yield and re-post.
      */
     private boolean drainOutput(boolean drainUntilQueueEmpty) {
         final long startNs = mNanoTime.getAsLong();
         boolean appendedAny = false;
         boolean budgetExceeded = false;
+        // Finishing what an earlier turn left does not look at the queue, so it takes one more turn.
+        final boolean hadLeftover = !drainUntilQueueEmpty && mReceiveOffset < mReceiveLength;
 
         do {
             if (mReceiveOffset >= mReceiveLength) {
@@ -533,7 +542,7 @@ public final class TerminalSession extends TerminalOutput {
                 notifyScreenUpdate();
             }
         }
-        if (mReceiveOffset < mReceiveLength) return true;
+        if (hadLeftover || mReceiveOffset < mReceiveLength) return true;
         return drainUntilQueueEmpty && budgetExceeded;
     }
 
