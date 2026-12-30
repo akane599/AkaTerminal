@@ -467,6 +467,13 @@ class Socks5ServerTest {
         assertTrue("65th client should be rejected by default MAX_CLIENTS = 64", sixtyFifth.isEnded())
         singleClients.last().assertEchoes("ok".encodeToByteArray())
         singleClients.forEach { it.close() }
+        streams.forEach { assertTrue(it.closed.await(5, TimeUnit.SECONDS)) }
+        first.close()
+        val drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (acceptedSocketsOf(first).isNotEmpty() && System.nanoTime() < drainDeadline) {
+            Thread.sleep(5)
+        }
+        assertEquals(emptyList<Socket>(), acceptedSocketsOf(first))
     }
 
     private fun dispatcherOf(server: Socks5Server): ContinuationInterceptor? {
