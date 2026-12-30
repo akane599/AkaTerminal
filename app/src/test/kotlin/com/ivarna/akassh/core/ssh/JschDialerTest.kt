@@ -456,4 +456,39 @@ class JschDialerTest {
         assertEquals(2, passwordCalls)
         assertEquals(1, kbiCalls)
     }
+
+    @Test
+    fun configure_zeroesTransientPasswordBytes_andLeavesSessionPasswordUnsetBeforeConnect() {
+        val dialer = JschDialer(HostKeyVerifier(FakeKnownHosts()))
+        val session = com.jcraft.jsch.JSch().getSession("alice", "127.0.0.1", 22)
+        val profile = host("pw").copy(authMethod = AuthMethod.PASSWORD, password = "super-secret-password")
+        val options = SshConnectOptions()
+        val sockets = TrackingSocketFactory(connectTimeoutMs = 1_000)
+        val interaction = FakeInteraction()
+        val prompts = AuthPrompts(profile, interaction)
+
+        dialer.configure(session, profile, options, sockets, prompts, interaction)
+
+        // Simulating cancellation before Session.connect() runs: disconnect() must not leave password in Session.
+        session.disconnect()
+
+        val passwordField = com.jcraft.jsch.Session::class.java.getDeclaredField("password").apply {
+            isAccessible = true
+        }
+        val retained = passwordField.get(session) as? ByteArray
+        assertTrue(
+            "configure() must not populate session.password before Session.connect()",
+            retained == null || retained.isEmpty(),
+        )
+
+        // Applying password bytes right before connect must zero the transient caller buffer immediately.
+        val transientBuf = "super-secret-password".encodeToByteArray()
+        JschDialer.applySessionPassword(session, transientBuf)
+        assertTrue(
+            "applySessionPassword() must zero the caller's transient ByteArray",
+            transientBuf.all { it == 0.toByte() },
+        )
+        val copied = passwordField.get(session) as? ByteArray
+        assertEquals("super-secret-password", copied?.decodeToString())
+    }
 }
