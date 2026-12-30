@@ -425,6 +425,7 @@ public final class TerminalEmulator {
             throw new IllegalArgumentException("rows=" + rows + ", columns=" + columns);
         }
 
+        final boolean wrapPendingAtOldWidth = mAboutToAutoWrap && mColumns != columns;
         if (mRows != rows) {
             mRows = rows;
             mTopMargin = 0;
@@ -443,6 +444,12 @@ public final class TerminalEmulator {
         }
 
         resizeScreen();
+
+        if (wrapPendingAtOldWidth && mCursorCol + 1 < mColumns) {
+            // The cursor is still on the last character of a line that was full, which now has room behind it.
+            mCursorCol++;
+            mAboutToAutoWrap = false;
+        }
     }
 
     private void resizeScreen() {

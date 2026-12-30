@@ -123,11 +123,38 @@ public class TerminalBufferTest {
         for (int[] c : columnsAndCursor) {
             TerminalEmulator e = emulator(10, 5);
             feedHistory(e, 8);
-            feed(e, "$ 123456\u4e2d");
+            // Moving the cursor ends the pending wrap, which would add a column of its own.
+            feed(e, "$ 123456\u4e2d\u001b[10G");
             assertCursor(e, 4, 9);
             e.resize(c[0], 5);
             assertCursor(e, c[1], c[2]);
         }
+    }
+
+    @Test
+    public void widthChangeDuringAPendingWrap_losesNothing() {
+        for (int columns : new int[]{20, 11, 9, 8, 5}) assertWidthChangeKeeps("0123456789", columns);
+        for (int columns : new int[]{20, 11, 8, 5}) assertWidthChangeKeeps("01234567\u4e2d", columns);
+    }
+
+    /** {@code line} fills 10 columns, so the wrap is pending when the width changes. */
+    private static void assertWidthChangeKeeps(String line, int columns) {
+        TerminalEmulator e = emulator(10, 5);
+        feed(e, "\u001b[H" + line);
+        e.resize(columns, 5);
+        feed(e, "AB");
+        assertEquals(columns + " columns", line + "AB", rows(e, 0, 4).trim());
+    }
+
+    @Test
+    public void rowChangeDuringAPendingWrap_keepsItPending() {
+        TerminalEmulator e = emulator(10, 5);
+        feed(e, "\u001b[H0123456789");
+        e.resize(10, 4);
+        assertCursor(e, 0, 9);
+        feed(e, "AB");
+        assertEquals("0123456789AB", rows(e, 0, 1));
+        assertCursor(e, 1, 2);
     }
 
     @Test
