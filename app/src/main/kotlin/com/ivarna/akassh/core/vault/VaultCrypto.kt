@@ -24,14 +24,58 @@ interface VaultCipher {
     fun decrypt(ciphertext: ByteArray): ByteArray
 }
 
+/** Key generation parameters requested by [AndroidKeystoreVaultCipher]. */
+internal data class VaultKeySpec(
+    val alias: String,
+    val algorithm: String,
+    val purposes: Int,
+    val blockMode: String,
+    val encryptionPadding: String,
+    val keySizeBits: Int,
+    val randomizedEncryptionRequired: Boolean,
+)
+
+/** Narrow seam over AndroidKeyStore lookup/creation so JVM tests can exercise locking and error paths. */
+internal interface KeystoreBackend {
+    fun findKey(alias: String): SecretKey?
+    fun generateKey(spec: VaultKeySpec): SecretKey
+    fun newCipher(): Cipher = Cipher.getInstance(VaultEnvelope.TRANSFORMATION)
+}
+
+private object AndroidKeystoreBackend : KeystoreBackend {
+    private const val KEYSTORE = "AndroidKeyStore"
+
+    override fun findKey(alias: String): SecretKey? =
+        KeyStore.getInstance(KEYSTORE).apply { load(null) }.getKey(alias, null) as? SecretKey
+
+    override fun generateKey(spec: VaultKeySpec): SecretKey =
+        KeyGenerator.getInstance(spec.algorithm, KEYSTORE).run {
+            init(
+                KeyGenParameterSpec.Builder(spec.alias, spec.purposes)
+                    .setBlockModes(spec.blockMode)
+                    .setEncryptionPaddings(spec.encryptionPadding)
+                    .setKeySize(spec.keySizeBits)
+                    .setRandomizedEncryptionRequired(spec.randomizedEncryptionRequired)
+                    .build(),
+            )
+            generateKey()
+        }
+}
+
 /** AES-256-GCM under a non-exportable AndroidKeyStore key, created on the first [encrypt]. */
-class AndroidKeystoreVaultCipher(
-    private val keyAlias: String = "AkaSshVaultMasterKey",
+class AndroidKeystoreVaultCipher internal constructor(
+    private val keyAlias: String,
+    private val backend: KeystoreBackend,
 ) : VaultCipher {
+
+    constructor(keyAlias: String = "AkaSshVaultMasterKey") : this(
+        keyAlias = keyAlias,
+        backend = AndroidKeystoreBackend,
+    )
 
     override fun encrypt(plaintext: ByteArray): ByteArray = VaultEnvelope.seal {
         // No IV is passed in: with randomized encryption required, the keystore makes its own.
-        val cipher = Cipher.getInstance(VaultEnvelope.TRANSFORMATION)
+        val cipher = backend.newCipher()
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         cipher.iv to cipher.doFinal(plaintext)
     }
@@ -39,34 +83,28 @@ class AndroidKeystoreVaultCipher(
     override fun decrypt(ciphertext: ByteArray): ByteArray = VaultEnvelope.open(ciphertext) { iv, body ->
         // A key made here could never open existing data, so a missing one is an error.
         val key = findKey() ?: throw VaultCryptoException("The vault master key is missing from the Android Keystore")
-        val cipher = Cipher.getInstance(VaultEnvelope.TRANSFORMATION)
+        val cipher = backend.newCipher()
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(VaultEnvelope.TAG_BITS, iv))
         cipher.doFinal(body)
     }
 
-    private fun findKey(): SecretKey? =
-        KeyStore.getInstance(KEYSTORE).apply { load(null) }.getKey(keyAlias, null) as? SecretKey
+    private fun findKey(): SecretKey? = backend.findKey(keyAlias)
 
     private fun getOrCreateKey(): SecretKey = synchronized(keyCreationLock) {
-        findKey() ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
-            init(
-                KeyGenParameterSpec.Builder(
-                    keyAlias,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(VaultEnvelope.KEY_BYTES * 8)
-                    .setRandomizedEncryptionRequired(true)
-                    .build(),
-            )
-            generateKey()
-        }
+        findKey() ?: backend.generateKey(
+            VaultKeySpec(
+                alias = keyAlias,
+                algorithm = KeyProperties.KEY_ALGORITHM_AES,
+                purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                blockMode = KeyProperties.BLOCK_MODE_GCM,
+                encryptionPadding = KeyProperties.ENCRYPTION_PADDING_NONE,
+                keySizeBits = VaultEnvelope.KEY_BYTES * 8,
+                randomizedEncryptionRequired = true,
+            ),
+        )
     }
 
     private companion object {
-        const val KEYSTORE = "AndroidKeyStore"
-
         /** Generating under an existing alias replaces the key, so creation is serialized process-wide. */
         val keyCreationLock = Any()
     }

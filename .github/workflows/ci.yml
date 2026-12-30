@@ -25,11 +25,12 @@ jobs:
         with:
           install-test-servers: 'true'
 
-      - name: Unit tests, lint, debug and release APKs
+      - name: Unit tests, androidTest compile, lint, debug and release APKs
         run: >-
           ./gradlew --continue --console=plain
           :app:testDebugUnitTest
           :terminal-emulator:testDebugUnitTest
+          :app:compileDebugAndroidTestKotlin
           :app:lintDebug
           :terminal-emulator:lintDebug
           :app:assembleDebug
