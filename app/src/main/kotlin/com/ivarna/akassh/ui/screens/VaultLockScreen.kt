@@ -101,6 +101,8 @@ fun authenticateWithDeviceCredential(
     activity: FragmentActivity,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
+    title: String = "Unlock AkaSSH",
+    subtitle: String = "Your hosts and keys are locked",
 ) {
     // The prompt would silently not appear.
     if (activity.isFinishing || activity.supportFragmentManager.isStateSaved) {
@@ -125,8 +127,8 @@ fun authenticateWithDeviceCredential(
         )
     }
     val prompt = BiometricPrompt.PromptInfo.Builder()
-        .setTitle("Unlock AkaSSH")
-        .setSubtitle("Your hosts and keys are locked")
+        .setTitle(title)
+        .setSubtitle(subtitle)
         .setAllowedAuthenticators(vaultAuthenticators())
         .build()
     BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback).authenticate(prompt)

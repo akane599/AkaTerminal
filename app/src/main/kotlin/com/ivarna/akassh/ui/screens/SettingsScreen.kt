@@ -79,6 +79,7 @@ fun SettingsScreen(
     onOpenKnownHosts: () -> Unit,
     onBatteryPolicyChanged: () -> Unit,
     onAppLockChanged: () -> Unit,
+    onAuthenticateDisableAppLock: (onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -90,7 +91,15 @@ fun SettingsScreen(
     }
     var autoReconnect by remember { mutableStateOf(BatteryPreferences.isAutoReconnectForeground(context)) }
     var appLock by remember { mutableStateOf(BatteryPreferences.isBiometricLockEnabled(context)) }
+    var disableAuthInFlight by remember { mutableStateOf(false) }
+    var confirmDisableWithoutCredentials by rememberSaveable { mutableStateOf(false) }
     var choosing by rememberSaveable { mutableStateOf<KeepAliveSetting?>(null) }
+
+    fun applyAppLock(enabled: Boolean) {
+        appLock = enabled
+        BatteryPreferences.setBiometricLockEnabled(context, enabled)
+        onAppLockChanged()
+    }
 
     SettingsPageScaffold(title = "Settings", onBack = onBack, modifier = modifier) { padding ->
         SettingsPageColumn(padding) {
@@ -153,14 +162,31 @@ fun SettingsScreen(
                 supporting = "Ask for your fingerprint, face or screen lock before showing the vault",
                 checked = appLock,
                 onCheckedChange = { wanted ->
-                    val problem = if (wanted) appLockProblem(context) else null
-                    if (problem == null) {
-                        appLock = wanted
-                        BatteryPreferences.setBiometricLockEnabled(context, wanted)
-                        onAppLockChanged()
-                    } else {
-                        Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
-                    }
+                    if (!wanted && disableAuthInFlight) return@SettingsPageSwitchRow
+                    handleAppLockToggle(
+                        wanted = wanted,
+                        appLockProblem = { appLockProblem(context) },
+                        persistAndNotify = { applyAppLock(it) },
+                        authenticateToDisable = { onSuccess, onError ->
+                            disableAuthInFlight = true
+                            onAuthenticateDisableAppLock(
+                                {
+                                    disableAuthInFlight = false
+                                    onSuccess()
+                                },
+                                { message ->
+                                    disableAuthInFlight = false
+                                    onError(message)
+                                },
+                            )
+                        },
+                        onRequireConfirmWithoutCredentials = { confirmDisableWithoutCredentials = true },
+                        onError = { message ->
+                            if (message.isNotBlank()) {
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        },
+                    )
                 },
             )
             AkaRow(
@@ -205,6 +231,55 @@ fun SettingsScreen(
         )
 
         null -> Unit
+    }
+
+    if (confirmDisableWithoutCredentials) {
+        AkaConfirmDialog(
+            title = "Disable app lock?",
+            text = "No screen lock is configured on this device. Turning off app lock also disables screenshot protection.",
+            confirmLabel = "Disable",
+            onConfirm = {
+                confirmDisableWithoutCredentials = false
+                applyAppLock(false)
+            },
+            onDismiss = { confirmDisableWithoutCredentials = false },
+        )
+    }
+}
+
+internal enum class AppLockToggleOutcome {
+    ENABLED,
+    ENABLE_BLOCKED,
+    REAUTH_STARTED,
+    CONFIRM_WITHOUT_CREDENTIALS,
+}
+
+internal fun handleAppLockToggle(
+    wanted: Boolean,
+    appLockProblem: () -> String?,
+    persistAndNotify: (Boolean) -> Unit,
+    authenticateToDisable: (onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit,
+    onRequireConfirmWithoutCredentials: () -> Unit,
+    onError: (String) -> Unit,
+): AppLockToggleOutcome {
+    if (wanted) {
+        val problem = appLockProblem()
+        if (problem == null) {
+            persistAndNotify(true)
+            return AppLockToggleOutcome.ENABLED
+        }
+        onError(problem)
+        return AppLockToggleOutcome.ENABLE_BLOCKED
+    }
+    return if (appLockProblem() == null) {
+        authenticateToDisable(
+            { persistAndNotify(false) },
+            onError,
+        )
+        AppLockToggleOutcome.REAUTH_STARTED
+    } else {
+        onRequireConfirmWithoutCredentials()
+        AppLockToggleOutcome.CONFIRM_WITHOUT_CREDENTIALS
     }
 }
 

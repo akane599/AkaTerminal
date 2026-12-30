@@ -121,6 +121,23 @@ class MainActivity : FragmentActivity() {
                     unlockErrorFlow = unlockErrorFlow,
                     onRequestUnlock = { triggerUnlock(auto = false) },
                     onAppLockChanged = ::updateSecureFlag,
+                    onAuthenticateDisableAppLock = { onSuccess, onError ->
+                        authenticateWithDeviceCredential(
+                            activity = this,
+                            title = "Disable app lock",
+                            subtitle = "Confirm your identity to turn off lock and screenshot protection",
+                            onSuccess = {
+                                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                                    !AppRuntime.vaultAccessGate.isVaultAccessible()
+                                ) {
+                                    onError("")
+                                    return@authenticateWithDeviceCredential
+                                }
+                                onSuccess()
+                            },
+                            onError = onError,
+                        )
+                    },
                 )
             }
         }
@@ -220,6 +237,7 @@ private fun AkaSshRoot(
     unlockErrorFlow: MutableStateFlow<String?>,
     onRequestUnlock: () -> Unit,
     onAppLockChanged: () -> Unit,
+    onAuthenticateDisableAppLock: (onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit,
 ) {
     val vault = AppRuntime.vault
     val sessions = AppRuntime.sessions
@@ -449,6 +467,7 @@ private fun AkaSshRoot(
                             onOpenKnownHosts = { currentScreen = AppScreen.SETTINGS_KNOWN_HOSTS },
                             onBatteryPolicyChanged = { AppRuntime.powerMonitor.reapplyPreferences() },
                             onAppLockChanged = onAppLockChanged,
+                            onAuthenticateDisableAppLock = onAuthenticateDisableAppLock,
                             onBack = null,
                             modifier = tabModifier,
                         )
