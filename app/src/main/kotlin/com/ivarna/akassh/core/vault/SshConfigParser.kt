@@ -84,9 +84,7 @@ object SshConfigParser {
 
 private const val DEFAULT_PORT = 22
 private const val MAX_JUMP_HOPS = 16
-private const val MAX_HOSTNAME_LENGTH = 255
-private const val LOOPBACK = "127.0.0.1"
-private const val ALL_INTERFACES = "0.0.0.0"
+private const val MAX_HOSTNAME_LENGTH = PortForwardValidation.MAX_ADDRESS_LENGTH
 private const val URI_SCHEME = "ssh://"
 
 private class Option(val line: Int, val keyword: String, val args: List<String>)
@@ -535,10 +533,17 @@ private class ConfigResolver(
             warn(option, SshConfigWarning.Reason.UNSUPPORTED)
             return null
         }
-        val listen = splitPort(option.args.first())
-        val destination = target?.let(::splitPort)
+        val listen = splitPort(
+            option.args.first(),
+            allowEphemeral = PortForwardValidation.allowsEphemeralListenPort(direction),
+        )
+        val destination = target?.let { splitPort(it, allowEphemeral = false) }
         val destinationHost = destination?.first.orEmpty()
-        if (listen == null || (direction != ForwardDirection.DYNAMIC && destinationHost.isEmpty())) {
+        val rawBind = listen?.first
+        val bindValid = rawBind == null || rawBind.isEmpty() || PortForwardValidation.isValidBindAddress(rawBind)
+        val destValid = direction == ForwardDirection.DYNAMIC ||
+            (destination != null && destinationHost.isNotEmpty() && PortForwardValidation.isValidTargetHost(destinationHost))
+        if (listen == null || !bindValid || !destValid) {
             warn(option, SshConfigWarning.Reason.INVALID_VALUE)
             return null
         }
@@ -550,8 +555,8 @@ private class ConfigResolver(
             hostId = hostId,
             direction = direction,
             bindAddress = when (bind) {
-                null -> LOOPBACK
-                "", "*" -> ALL_INTERFACES
+                null -> PortForwardValidation.DEFAULT_LOOPBACK
+                "", "*" -> PortForwardValidation.ALL_INTERFACES
                 else -> bind
             },
             localPort = listenPort,
@@ -601,21 +606,11 @@ private fun isValidAliasName(alias: String): Boolean =
         alias.length <= MAX_HOSTNAME_LENGTH &&
         alias.none { isUnsafeDisplayChar(it) || (it.isWhitespace() && it != ' ') }
 
-private fun isValidHostname(hostname: String): Boolean {
-    if (hostname.isEmpty() || hostname.length > MAX_HOSTNAME_LENGTH) return false
-    if (hostname.startsWith("-")) return false
-    if (hostname.any { isUnsafeDisplayChar(it) || it.isWhitespace() || it == '/' || it == '@' }) return false
-    val isBareIpv6 = hostname.count { it == ':' } > 1
-    return if (isBareIpv6) {
-        IPV6.matches(hostname)
-    } else {
-        hostname.none { it in "[]:" }
-    }
-}
+private fun isValidHostname(hostname: String): Boolean = PortForwardValidation.isValidHostname(hostname)
 
 /** Only ASCII digits: [String.toIntOrNull] alone would take `+22` and other scripts' digits. */
-private fun parsePort(text: String): Int? =
-    text.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..65535 }
+private fun parsePort(text: String, allowEphemeral: Boolean = false): Int? =
+    PortForwardValidation.parsePort(text, allowEphemeral = allowEphemeral)
 
 /** OpenSSH time: `45`, `90s`, `1m30s`, `1h`. */
 private fun parseSeconds(text: String): Int? {
@@ -650,16 +645,16 @@ private fun parseSeconds(text: String): Int? {
 }
 
 /** Splits `port`, `host:port` or `[ipv6]:port`; the host is null when there is none. */
-private fun splitPort(value: String): Pair<String?, Int>? {
+private fun splitPort(value: String, allowEphemeral: Boolean = false): Pair<String?, Int>? {
     if (value.startsWith("[")) {
         val end = value.indexOf("]:")
         if (end < 0) return null
-        return parsePort(value.substring(end + 2))?.let { value.substring(1, end) to it }
+        return parsePort(value.substring(end + 2), allowEphemeral)?.let { value.substring(1, end) to it }
     }
     val colon = value.lastIndexOf(':')
     val host = if (colon < 0) null else value.substring(0, colon)
     if (host != null && ':' in host) return null
-    return parsePort(value.substring(colon + 1))?.let { host to it }
+    return parsePort(value.substring(colon + 1), allowEphemeral)?.let { host to it }
 }
 
 private class Target(val username: String?, val hostname: String, val port: Int?)

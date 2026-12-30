@@ -47,6 +47,7 @@ import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.ImportedConfigEntry
 import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.PortForwardValidation
 import com.ivarna.akassh.core.vault.SshConfigImport
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshConfigWarning
@@ -528,14 +529,9 @@ internal fun formatWarning(warning: SshConfigWarning): String {
 
 internal fun countLabel(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
 
-private val LOOPBACK_BIND_ADDRESSES = setOf("127.0.0.1", "localhost", "::1", "[::1]")
-
 /** True when [bindAddress] exposes the listener beyond loopback (e.g. `0.0.0.0`, `*`, `::`, LAN IP). */
-internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean {
-    val trimmed = bindAddress.trim().lowercase()
-    if (trimmed.isEmpty()) return direction == ForwardDirection.REMOTE
-    return trimmed !in LOOPBACK_BIND_ADDRESSES
-}
+internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean =
+    PortForwardValidation.isNonLoopbackBind(bindAddress, direction)
 
 /** Security warnings for an imported port-forward rule; empty for plain loopback -L/-D rules. */
 internal fun tunnelWarnings(rule: PortForwardRule): List<String> = buildList {

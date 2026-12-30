@@ -4,6 +4,7 @@ import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.PortForwardValidation
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -21,39 +22,31 @@ internal fun interface TunnelForwarder {
 internal object JschForwarder : TunnelForwarder {
 
     override fun open(lease: SshSessionLease, rule: PortForwardRule, options: SshConnectOptions): OpenForward {
-        // JSch would register "*" under one name and look it up under another.
-        val bindAddress = if (rule.bindAddress.trim() == "*") ALL_INTERFACES else rule.bindAddress.trim()
+        PortForwardValidation.validateRule(rule)
+        val bindAddress = PortForwardValidation.normalizeBindAddress(rule.bindAddress, rule.direction)
         return when (rule.direction) {
             ForwardDirection.LOCAL -> {
-                requirePort(rule.remotePort, "target")
-                // JSch takes a blank address for all interfaces, which nobody should get by accident.
-                val address = bindAddress.ifEmpty { LOOPBACK }
-                val port = lease.setPortForwardingL(address, rule.localPort, rule.remoteHost, rule.remotePort)
+                // normalizeBindAddress defaults blank local binds to 127.0.0.1.
+                val address = requireNotNull(bindAddress)
+                val remoteHost = PortForwardValidation.normalizeTargetHost(rule.remoteHost)
+                val port = lease.setPortForwardingL(address, rule.localPort, remoteHost, rule.remotePort)
                 OpenForward(port) { lease.delPortForwardingL(address, port) }
             }
 
             ForwardDirection.REMOTE -> {
-                // With 0 the server would pick a port, which JSch doesn't pass on.
-                requirePort(rule.remotePort, "remote")
-                requirePort(rule.localPort, "target")
-                val address = bindAddress.ifEmpty { null }
-                lease.setPortForwardingR(address, rule.remotePort, rule.localHost, rule.localPort)
-                OpenForward(rule.remotePort) { lease.delPortForwardingR(address, rule.remotePort) }
+                val localHost = PortForwardValidation.normalizeTargetHost(rule.localHost)
+                lease.setPortForwardingR(bindAddress, rule.remotePort, localHost, rule.localPort)
+                OpenForward(rule.remotePort) { lease.delPortForwardingR(bindAddress, rule.remotePort) }
             }
 
             ForwardDirection.DYNAMIC -> {
+                val address = requireNotNull(bindAddress)
                 val opener = directTcpOpenerFor(lease, options.connectTimeoutMs)
-                val server = Socks5Server(bindAddress.ifEmpty { LOOPBACK }, rule.localPort, opener)
+                val server = Socks5Server(address, rule.localPort, opener)
                 OpenForward(server.boundPort, server::close)
             }
         }
     }
-
-    private fun requirePort(port: Int, name: String) =
-        require(port in 1..65535) { "The $name port has to be between 1 and 65535" }
-
-    private const val LOOPBACK = "127.0.0.1"
-    private const val ALL_INTERFACES = "0.0.0.0"
 }
 
 /** Opens connections from the SSH server, which also resolves the names. */
