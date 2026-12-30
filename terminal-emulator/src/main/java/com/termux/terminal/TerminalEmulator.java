@@ -1191,7 +1191,11 @@ public final class TerminalEmulator {
                         Logger.logWarn(mClient, LOG_TAG, "Ignoring request to save/recall decset bit=" + externalBit);
                     } else {
                         if (b == 's') {
-                            mSavedDecSetFlags |= internalBit;
+                            if (isDecsetInternalBitSet(internalBit)) {
+                                mSavedDecSetFlags |= internalBit;
+                            } else {
+                                mSavedDecSetFlags &= ~internalBit;
+                            }
                         } else {
                             doDecSetOrReset((mSavedDecSetFlags & internalBit) != 0, externalBit);
                         }

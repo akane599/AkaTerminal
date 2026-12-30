@@ -631,4 +631,32 @@ public class TerminalEmulatorSecurityTest {
         assertFalse("CSI 2 J must clear mLineWrap", emu.getScreen().getLineWrap(0));
         assertEquals("hi\nbye", emu.getScreen().getTranscriptText());
     }
+
+    @Test
+    public void bug011_xtsaveAndXtrestore_preserveOffAndOnModes() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        // Modes 1000 (mouse), 1 (DECCKM), 5 (DECSCNM), 2004 (bracketed paste) are initially OFF.
+        assertFalse(emu.isMouseTrackingActive());
+        assertFalse(emu.isCursorKeysApplicationMode());
+        assertFalse(emu.isReverseVideo());
+
+        // Save OFF state, enable modes, then restore via XTRESTORE: all must return to OFF.
+        feed(emu, "\u001b[?1000;1;5;2004s\u001b[?1000;1;5;2004h\u001b[?1000;1;5;2004r");
+        assertFalse("XTRESTORE must restore mouse tracking to OFF", emu.isMouseTrackingActive());
+        assertFalse("XTRESTORE must restore DECCKM to OFF", emu.isCursorKeysApplicationMode());
+        assertFalse("XTRESTORE must restore reverse video to OFF", emu.isReverseVideo());
+        emu.paste("hi");
+        assertEquals("XTRESTORE must restore bracketed paste to OFF", "hi", out.joinedWrites());
+
+        // Saving a disabled cursor (25), re-enabling it, and restoring must keep it OFF.
+        feed(emu, "\u001b[?25l\u001b[?25s\u001b[?25h\u001b[?25r");
+        assertFalse("XTRESTORE must restore saved disabled cursor to OFF", emu.isCursorEnabled());
+
+        // Saving an ON mode (1000, 1), disabling it, and restoring must turn it back ON.
+        feed(emu, "\u001b[?1000;1h\u001b[?1000;1s\u001b[?1000;1l\u001b[?1000;1r");
+        assertTrue("XTRESTORE must restore saved ON mouse tracking", emu.isMouseTrackingActive());
+        assertTrue("XTRESTORE must restore saved ON DECCKM", emu.isCursorKeysApplicationMode());
+    }
 }

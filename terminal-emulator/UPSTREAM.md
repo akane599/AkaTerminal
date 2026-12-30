@@ -84,6 +84,7 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
 | `CONC-001` | `TerminalEmulator.java` | Marks `mCurrentDecSetFlags` `volatile` for safe cross-thread `paste()` reads of bracketed-paste mode. |
 | `TEST-002` | `TerminalEmulatorSecurityTest.java` | Adds paste sanitization, OSC 52, malformed escape/UTF-8, and resize regression tests. |
 | `BUG-010` (2026-12-30) | `TerminalRow.java`, `TerminalBuffer.java` | Resets `mLineWrap = false` in `TerminalRow.clear(...)` and clears `mLineWrap` in `TerminalBuffer.blockSet(...)` when blanking to the right edge so recycled/erased rows do not glue unrelated lines on copy, reflow, or word lookup. |
+| `BUG-011` (2026-12-30) | `TerminalEmulator.java` | Fixes `XTSAVE` (`CSI ? Pm s`) to copy the actual current bit state from `mCurrentDecSetFlags` instead of unconditionally setting `mSavedDecSetFlags |= internalBit`. |
 
 ## Re-Syncing with Future Upstream Releases
 
