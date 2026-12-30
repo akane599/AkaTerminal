@@ -63,6 +63,20 @@ class MoshSspTransportTest {
         server.awaitFirst()
     }
 
+    /** Lets everything that is due go out, and waits until the server has it. */
+    private fun settle(active: MoshSspTransport) {
+        advance(SEND_INTERVAL_MS)
+        assertTrue(active.awaitLoopQuiescent())
+        await { server.received.size.toLong() == active.transmittedPacketCountForTest }
+    }
+
+    private fun sendAndAwaitProcessed(active: MoshSspTransport, send: () -> Unit) {
+        val before = active.receivedDatagramCountForTest
+        send()
+        await { active.receivedDatagramCountForTest > before }
+        assertTrue(active.awaitLoopQuiescent())
+    }
+
     private fun MoshSspTransport.type(text: String) = text.encodeToByteArray().let { write(it, 0, it.size) }
 
     private fun keys(text: String) = UserAction.Keystroke(text.encodeToByteArray())
@@ -809,6 +823,51 @@ class MoshSspTransportTest {
 
         advance(SEND_INTERVAL_MS)
         await { server.received.last().actions.lastOrNull() == UserAction.Resize(100, 30) }
+    }
+
+    /** mosh-server applies only the last of consecutive resizes, so its diff may show none of them. */
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshCoalescedByTheServer_doesNotBlockLaterRefreshes() {
+        val mosh = started()
+        sendAndAwaitProcessed(mosh) { server.send(0, 1, screen("ready")) }
+        settle(mosh)
+
+        // The keyboard opens and closes before the server answers.
+        mosh.refreshSize(100, 30)
+        mosh.resize(100, 15)
+        mosh.resize(100, 30)
+        settle(mosh)
+        assertEquals(
+            listOf(UserAction.Resize(99, 30), UserAction.Resize(100, 15), UserAction.Resize(100, 30)),
+            server.received.last().actions,
+        )
+        sendAndAwaitProcessed(mosh) { server.send(1, 2, screen("+")) }
+        settle(mosh)
+        sendAndAwaitProcessed(mosh) { server.send(2, 3) }
+
+        mosh.refreshSize(100, 30)
+        settle(mosh)
+        assertEquals(listOf(UserAction.Resize(99, 30)), server.received.last().actions)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun secondRefreshBeforeTheRestore_endsAtTheRealWidth() {
+        val mosh = started()
+        sendAndAwaitProcessed(mosh) { server.send(0, 1, screen("ready")) }
+        settle(mosh)
+
+        mosh.refreshSize(100, 30)
+        await { server.received.last().actions == listOf(UserAction.Resize(99, 30)) }
+        sendAndAwaitProcessed(mosh) { server.send(1, 2, HostAction.Resize(99, 30), screen("narrow")) }
+
+        // The real width is queued, but the clock stands still. The server gets it with a narrowing after it.
+        mosh.refreshSize(100, 30)
+        await {
+            server.received.last().actions == listOf(UserAction.Resize(100, 30), UserAction.Resize(99, 30))
+        }
+        sendAndAwaitProcessed(mosh) { server.send(2, 3, screen("still narrow")) }
+        settle(mosh)
+        assertEquals(listOf(UserAction.Resize(100, 30)), server.received.last().actions)
     }
 
     @Test(timeout = TIMEOUT_MS)

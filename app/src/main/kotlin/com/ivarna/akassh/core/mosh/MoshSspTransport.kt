@@ -229,6 +229,9 @@ class MoshSspTransport private constructor(
     private var unacknowledgedDiffs = 0
     private var staleBaseSince: Long? = null
     private var isRepaintRequested = false
+
+    /** Where the queued narrowing ends, in the terms of [SentState.end]. */
+    private var repaintEnd = 0L
     private var isGoodbyeAcknowledged = false
     private var end: End? = null
 
@@ -311,6 +314,7 @@ class MoshSspTransport private constructor(
                 // Narrowing by 1 column guarantees mosh-server clears/repaints the screen and sends
                 // SIGWINCH to tmux/TUIs; onRepainted() immediately restores the real width.
                 actions.addLast(target.copy(width = if (target.width > 1) target.width - 1 else 2))
+                repaintEnd = ackedEnd() + actions.size
             }
             isSyncRequested = true
         }
@@ -600,6 +604,8 @@ class MoshSspTransport private constructor(
         }
         repeat(index) { sentStates.removeFirst() }
         backgroundRetries = 0
+        // The server may have merged the narrowing with other resizes: then no diff shows it.
+        if (isRepaintRequested && ackedEnd() >= repaintEnd) onRepainted()
     }
 
     private fun clearPendingActions() {
@@ -643,6 +649,7 @@ class MoshSspTransport private constructor(
         isRepaintRequested = true
         // Narrower rather than wider: that fits the terminal.
         actions.addLast(size.copy(width = if (size.width > 1) size.width - 1 else 2))
+        repaintEnd = ackedEnd() + actions.size
     }
 
     private fun onRepainted() {

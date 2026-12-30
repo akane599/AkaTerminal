@@ -128,6 +128,42 @@ class MoshRealServerIntegrationTest {
         }
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshMergedWithOtherResizes_doesNotDisableLaterOnes() = withSizeReport { mosh, proxy, terminal ->
+        proxy.isUpstreamOpen = false
+        mosh.refreshSize(80, 24)
+        mosh.resize(80, 12)
+        mosh.resize(80, 24)
+        Thread.sleep(500)
+        proxy.isUpstreamOpen = true
+        Thread.sleep(3_000)
+
+        val signals = terminal.signals()
+        mosh.refreshSize(80, 24)
+        await { terminal.signals() > signals }
+        await { terminal.lines().first().startsWith("S=24x80 ") }
+    }
+
+    /** A session whose remote program keeps printing its size and how many SIGWINCH it got: `S=24x80 W=0`. */
+    private fun withSizeReport(test: (MoshSspTransport, LossyProxy, ScreenListener) -> Unit) {
+        val terminal = ScreenListener()
+        LossyProxy(session.udpPort, lossPercent = 0, seed = LOSS_SEED).use { proxy ->
+            val mosh = MoshSspTransport("127.0.0.1", proxy.port, session.keyBase64)
+            transport = mosh
+            mosh.start(80, 24, terminal)
+            // Without job control, so that the signal reaches the shell and not only what it runs.
+            mosh.type(
+                "set +m; n=0; trap 'n=\$((n+1))' WINCH; while :; do " +
+                    "printf '\\033[H\\033[2JS=%s W=%s' \"\$(stty size | tr ' ' x)\" \$n; sleep 0.2; done\n",
+            )
+            await { terminal.lines().first().startsWith("S=24x80 W=") }
+            Thread.sleep(500)
+            test(mosh, proxy, terminal)
+        }
+    }
+
+    private fun ScreenListener.signals(): Int = lines().first().substringAfter("W=", "").toIntOrNull() ?: 0
+
     private class ScreenListener : TerminalTransport.Listener {
         private val output = object : TerminalOutput() {
             override fun write(data: ByteArray, offset: Int, count: Int) = Unit
@@ -156,12 +192,15 @@ class MoshRealServerIntegrationTest {
         private val back = DatagramSocket(0, loopback)
         @Volatile private var client: SocketAddress? = null
 
+        /** Whether what the client sends gets through. */
+        @Volatile var isUpstreamOpen = true
+
         val port: Int get() = front.localPort
 
         init {
             forward(front, seed) { datagram ->
                 client = datagram.socketAddress
-                back.send(DatagramPacket(datagram.data, datagram.length, loopback, serverPort))
+                if (isUpstreamOpen) back.send(DatagramPacket(datagram.data, datagram.length, loopback, serverPort))
             }
             forward(back, seed + 1) { datagram ->
                 client?.let { front.send(DatagramPacket(datagram.data, datagram.length, it)) }
