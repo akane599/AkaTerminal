@@ -1,9 +1,11 @@
 package com.ivarna.akassh
 
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /**
@@ -17,6 +19,24 @@ class BuildPackagingContractTest {
         File("app/build.gradle.kts"),
     ).firstOrNull { it.isFile }
         ?: error("Could not locate app/build.gradle.kts from ${File("").absolutePath}")
+
+    private fun repoRoot(): File {
+        val buildGradle = appBuildGradle().canonicalFile
+        return buildGradle.parentFile.parentFile
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     private fun extractPackagingResourceExcludes(buildScript: String): List<String> {
         val blockRegex = Regex(
@@ -127,6 +147,51 @@ class BuildPackagingContractTest {
             "incomplete keystore.properties must fail release signing tasks without breaking non-release tasks",
             buildScript.contains("missingSigningKeys") &&
                 buildScript.contains("gradle.taskGraph.whenReady"),
+        )
+    }
+
+    @Test
+    fun bundledFontLicenses_areDocumentedAndPackagedInAssets() {
+        val root = repoRoot()
+        val thirdPartyFontsDir = File(root, "third_party/fonts")
+        val assetLicensesDir = File(root, "app/src/main/assets/licenses")
+        val bundledTerminalFont = File(root, "app/src/main/assets/fonts/font.ttf")
+
+        assertTrue("Expected bundled terminal font at $bundledTerminalFont", bundledTerminalFont.isFile)
+
+        val requiredLicenses = mapOf(
+            "OFL-Archivo.txt" to listOf("The Archivo Project Authors", "SIL OPEN FONT LICENSE Version 1.1"),
+            "OFL-JetBrainsMono.txt" to listOf("The JetBrains Mono Project Authors", "SIL OPEN FONT LICENSE Version 1.1"),
+            "LICENSE-NerdFonts.txt" to listOf("The MIT License (MIT)", "Ryan L McIntyre", "Nerd Fonts"),
+        )
+
+        for ((fileName, expectedSnippets) in requiredLicenses) {
+            val sourceFile = File(thirdPartyFontsDir, fileName)
+            val assetFile = File(assetLicensesDir, fileName)
+            assertTrue("Missing source font license file: $sourceFile", sourceFile.isFile)
+            assertTrue("Missing APK-packaged asset font license file: $assetFile", assetFile.isFile)
+            assertEquals(
+                "Packaged asset license $fileName must match third_party/fonts/$fileName byte-for-byte",
+                sourceFile.readText(),
+                assetFile.readText(),
+            )
+            val text = assetFile.readText()
+            for (snippet in expectedSnippets) {
+                assertTrue(
+                    "Expected $fileName to contain \"$snippet\"",
+                    text.contains(snippet),
+                )
+            }
+        }
+
+        val readme = File(thirdPartyFontsDir, "README.md").readText()
+        val fontSha256 = sha256Hex(bundledTerminalFont)
+        assertTrue("third_party/fonts/README.md must document font.ttf", readme.contains("font.ttf"))
+        assertTrue("third_party/fonts/README.md must record Nerd Fonts 3.2.1 provenance", readme.contains("3.2.1"))
+        assertTrue("third_party/fonts/README.md must reference LICENSE-NerdFonts.txt", readme.contains("LICENSE-NerdFonts.txt"))
+        assertTrue(
+            "third_party/fonts/README.md must record current font.ttf SHA-256 ($fontSha256)",
+            readme.contains(fontSha256, ignoreCase = true),
         )
     }
 }
