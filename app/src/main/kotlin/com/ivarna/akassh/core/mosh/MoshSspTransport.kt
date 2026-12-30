@@ -239,6 +239,9 @@ class MoshSspTransport private constructor(
     private var isGoodbyeAcknowledged = false
     private var end: End? = null
 
+    /** The listener has been told the [end], so that an exception from [write] can't get ahead of it. */
+    private var isEndDelivered = false
+
     private var hasHeard = false
     private var lastHeardAt = 0L
 
@@ -292,7 +295,9 @@ class MoshSspTransport private constructor(
 
     override fun write(data: ByteArray, offset: Int, length: Int) {
         synchronized(lock) {
-            if (isClosing || end != null) throw IOException("The connection is closed")
+            if (isClosing || isEndDelivered) throw IOException("The connection is closed")
+            // Dropped: an exception would end the terminal session before the real reason gets there.
+            if (end != null) return
             enqueueKeys(data, offset, length)
         }
         wake.trySend(Unit)
@@ -1059,7 +1064,11 @@ class MoshSspTransport private constructor(
         val safeReason = sanitizeMoshMessage(ended.reason)
         synchronized(receiveLock) { isEndReported = true }
         synchronized(lock) { publishStatus(now(), MoshConnectionState.DISCONNECTED, safeReason) }
-        listener.onClosed(ended.code, safeReason)
+        try {
+            listener.onClosed(ended.code, safeReason)
+        } finally {
+            synchronized(lock) { isEndDelivered = true }
+        }
     }
 
     private fun describeNoAnswer(server: Server) =

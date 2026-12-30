@@ -27,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class MoshSspTransportTest {
 
@@ -49,6 +50,7 @@ class MoshSspTransportTest {
     private fun started(
         startupCommand: String = "",
         timings: MoshTimings = MoshTimings(),
+        on: TerminalTransport.Listener = listener,
         beforeStart: (MoshSspTransport) -> Unit = {},
     ) = MoshSspTransport(
         resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
@@ -59,7 +61,7 @@ class MoshSspTransportTest {
     ).also {
         transport = it
         beforeStart(it)
-        it.start(100, 30, listener)
+        it.start(100, 30, on)
         server.awaitFirst()
     }
 
@@ -268,7 +270,31 @@ class MoshSspTransportTest {
         assertTrue(listener.output.endsWith("onebye"))
         await { server.received.last().instruction.ackNum == -1L }
         assertEquals(MoshConnectionState.DISCONNECTED, transport.statusFlow.value.state)
-        assertThrows(IOException::class.java) { transport.type("x") }
+        // Input fails from when onClosed has returned, which can be a moment after awaitClosed().
+        await { runCatching { transport.type("x") }.exceptionOrNull() is IOException }
+    }
+
+    /** An exception from write() would end the session as a lost connection, ahead of onClosed. */
+    @Test(timeout = TIMEOUT_MS)
+    fun keyDuringACleanEnd_staysClean() {
+        val mosh = AtomicReference<MoshSspTransport>()
+        val writes = CopyOnWriteArrayList<Result<Unit>>()
+        val closed = CopyOnWriteArrayList<Pair<Int, String?>>()
+        val typing = object : TerminalTransport.Listener {
+            override fun onOutput(data: ByteArray, offset: Int, length: Int) = Unit
+            override fun onClosed(exitCode: Int, reason: String?) {
+                writes += runCatching { mosh.get().type("late") }
+                closed += exitCode to reason
+            }
+        }
+        val transport = started(on = typing, beforeStart = mosh::set)
+        server.send(0, -1, screen("bye"))
+        await { closed.isNotEmpty() }
+
+        assertEquals(null, writes.single().exceptionOrNull())
+        assertEquals(listOf<Pair<Int, String?>>(0 to "The remote session ended"), closed)
+        await { runCatching { transport.type("x") }.exceptionOrNull() is IOException }
+        assertTrue(server.received.none { "late" in typed(it) })
     }
 
     @Test(timeout = TIMEOUT_MS)
