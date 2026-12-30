@@ -271,6 +271,31 @@ class SshRealServerIntegrationTest {
         assertFalse(lost.toString(), isLoginRefused(lost))
     }
 
+    @Test
+    fun connectionLostDuringLogin_isNotARefusal() {
+        fun failure(timeoutMs: Int = 15_000): Throwable? {
+            val connections = SshConnectionManager(JschDialer(HostKeyVerifier(FakeKnownHosts())), Dispatchers.IO)
+            val options = SshConnectOptions(connectTimeoutMs = timeoutMs)
+            return runCatching { runBlocking { connections.acquire(profile, lookup, FakeInteraction(), options) } }
+                .exceptionOrNull().also { connections.closeAll() }
+        }
+        assertEquals(null, failure())
+        val loginBytes = network.receivedBytes
+        val lost = mutableMapOf<String, Throwable?>()
+        for (missing in listOf(1, 60, 100, 140, 1_000)) {
+            network.byteLimit = loginBytes - missing
+            lost["cut $missing bytes before the end"] = failure()
+        }
+        network.byteLimit = loginBytes - 60
+        network.isSilentAtLimit = true
+        lost["no answer"] = failure(timeoutMs = 1_000)
+
+        for ((what, error) in lost) {
+            assertTrue(what, error != null)
+            assertFalse("$what: $error", isLoginRefused(checkNotNull(error)))
+        }
+    }
+
     private inner class WinchCounter : Closeable {
         private val output = StringBuffer()
         private val transport = SshShellTransport(manager, profile, lookup, FakeInteraction())
@@ -341,25 +366,49 @@ class SshRealServerIntegrationTest {
         @Volatile
         var isSilent = false
 
+        /** After this much from the server a connection is closed, or with [isSilentAtLimit] only falls silent. */
+        @Volatile
+        var byteLimit = Long.MAX_VALUE
+
+        @Volatile
+        var isSilentAtLimit = false
+
+        /** From the server, over the latest connection. */
+        @Volatile
+        var receivedBytes = 0L
+            private set
+
         init {
             thread(isDaemon = true) {
                 runCatching {
                     while (true) {
                         val client = listener.accept().also { sockets += it }
                         val server = Socket("127.0.0.1", serverPort).also { sockets += it }
-                        thread(isDaemon = true) { relay(client, server) }
-                        thread(isDaemon = true) { relay(server, client) }
+                        thread(isDaemon = true) { relay(client, server) { true } }
+                        var received = 0L
+                        thread(isDaemon = true) {
+                            relay(server, client) { count ->
+                                received += count
+                                receivedBytes = received
+                                received <= byteLimit
+                            }
+                        }
                     }
                 }
             }
         }
 
-        private fun relay(from: Socket, to: Socket) {
+        private fun relay(from: Socket, to: Socket, isLet: (count: Int) -> Boolean) {
             runCatching {
                 val buffer = ByteArray(32 * 1024)
                 while (true) {
                     val count = from.getInputStream().read(buffer)
                     if (count < 0) break
+                    if (!isLet(count)) {
+                        if (isSilentAtLimit) continue
+                        from.close()
+                        break
+                    }
                     if (!isSilent) to.getOutputStream().write(buffer, 0, count)
                 }
             }

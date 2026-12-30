@@ -5,6 +5,7 @@ import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.jcraft.jsch.JSchException
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +13,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -491,4 +494,45 @@ class JschDialerTest {
         val copied = passwordField.get(session) as? ByteArray
         assertEquals("super-secret-password", copied?.decodeToString())
     }
+
+    @Test
+    fun `a server without further login methods has refused the login`() {
+        assertTrue(isLoginRefused(disconnectBy(reasonCode = 14, "No more auth methods available")))
+        assertFalse(isLoginRefused(disconnectBy(reasonCode = 11, "Shutting down")))
+    }
+
+    /** What connecting to a server fails with that only says SSH_MSG_DISCONNECT. */
+    private fun disconnectBy(reasonCode: Int, description: String): Throwable =
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            thread(isDaemon = true) {
+                runCatching {
+                    val text = description.toByteArray()
+                    val payload = ByteArrayOutputStream().also {
+                        with(DataOutputStream(it)) {
+                            writeByte(1)
+                            writeInt(reasonCode)
+                            writeInt(text.size)
+                            write(text)
+                            writeInt(0)
+                        }
+                    }.toByteArray()
+                    val padding = (8 - (5 + payload.size) % 8).let { if (it < 4) it + 8 else it }
+                    with(DataOutputStream(server.accept().getOutputStream())) {
+                        write("SSH-2.0-test\r\n".toByteArray())
+                        writeInt(1 + payload.size + padding)
+                        writeByte(padding)
+                        write(payload)
+                        write(ByteArray(padding))
+                        flush()
+                    }
+                }
+            }
+            val profile = HostProfile(
+                id = "a", name = "a", hostname = "127.0.0.1", port = server.localPort, username = "u",
+                authMethod = AuthMethod.PASSWORD, password = "pw",
+            )
+            val connections = SshConnectionManager(JschDialer(HostKeyVerifier(FakeKnownHosts())))
+            runCatching { runBlocking { connections.acquire(profile, FakeLookup(), FakeInteraction()) } }
+                .also { connections.closeAll() }.exceptionOrNull() ?: error("Connected")
+        }
 }

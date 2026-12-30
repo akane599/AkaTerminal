@@ -24,6 +24,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -44,12 +45,17 @@ class SshAuthCancelledException : JSchException("Authentication was cancelled")
  */
 internal fun isLoginRefused(error: Throwable): Boolean = when (error) {
     is SshAuthCancelledException, is JSchHostKeyException -> true
-    // OpenSSH hangs up like this after its MaxAuthTries, with the same reason code as for protocol errors.
-    is JSchSessionDisconnectException -> "authentication failures" in error.description.orEmpty()
+    is JSchSessionDisconnectException ->
+        error.reasonCode == NO_MORE_AUTH_METHODS ||
+            // OpenSSH hangs up like this after its MaxAuthTries, with the reason code of a protocol error.
+            "authentication failures" in error.description.orEmpty()
     // JSch has no public type for its own verdict, only this text.
     is JSchException -> error.message.orEmpty().let { it.startsWith("Auth fail") || it.startsWith("Auth cancel") }
     else -> false
 }
+
+/** SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE, RFC 4253 section 11.1. */
+private const val NO_MORE_AUTH_METHODS = 14
 
 /** [error] for the user. Its message may be the server's own words, from before its host key was checked. */
 internal fun readableMessage(error: Throwable, maxChars: Int = 256): String =
@@ -250,7 +256,13 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
             }
             isConnected = true
         } catch (e: JSchException) {
-            throw if (prompts.isCancelled) SshAuthCancelledException().apply { initCause(e) } else e
+            throw when {
+                prompts.isCancelled -> SshAuthCancelledException().apply { initCause(e) }
+                // JSch says "Auth fail" also when the connection broke during the login.
+                sockets.isBroken && e.message.orEmpty().startsWith("Auth fail") ->
+                    IOException("The connection was lost while logging in", e)
+                else -> e
+            }
         } finally {
             watcher.cancel()
         }
@@ -345,6 +357,11 @@ internal class TrackingSocketFactory(
     var isAwaitingData = false
         private set
 
+    /** The connection ended or failed while it was in use. */
+    @Volatile
+    var isBroken = false
+        private set
+
     override fun createSocket(host: String, port: Int): Socket {
         val addresses = resolveAddresses(host)
         if (addresses.isEmpty()) throw IOException("$host has no address")
@@ -391,7 +408,7 @@ internal class TrackingSocketFactory(
 
     override fun getInputStream(socket: Socket): InputStream = WatchedInput(socket.getInputStream())
 
-    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+    override fun getOutputStream(socket: Socket): OutputStream = WatchedOutput(socket.getOutputStream())
 
     /** Closes the socket, which ends any I/O on it, and refuses to open another. */
     @Synchronized
@@ -416,10 +433,24 @@ internal class TrackingSocketFactory(
         private inline fun watch(read: () -> Int): Int {
             isAwaitingData = true
             try {
-                return read().also { if (it >= 0) lastReadAtNanos = System.nanoTime() }
+                return read().also { if (it >= 0) lastReadAtNanos = System.nanoTime() else isBroken = true }
+            } catch (e: IOException) {
+                isBroken = true
+                throw e
             } finally {
                 isAwaitingData = false
             }
+        }
+    }
+
+    private inner class WatchedOutput(stream: OutputStream) : FilterOutputStream(stream) {
+
+        // Not super: that writes byte by byte.
+        override fun write(b: ByteArray, off: Int, len: Int) = try {
+            out.write(b, off, len)
+        } catch (e: IOException) {
+            isBroken = true
+            throw e
         }
     }
 }
