@@ -244,6 +244,20 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun tapAfterACancelledSwipe_isSent() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+
+        touch(view, MotionEvent.ACTION_DOWN, 100f)
+        for (i in 1..5) touch(view, MotionEvent.ACTION_MOVE, 100f + i * 10f)
+        touch(view, MotionEvent.ACTION_CANCEL, 150f)
+        idle(600)
+        assertEquals(0, sentCount(view, "\u001b[<0;"))
+
+        tap(view)
+        assertEquals("press and release", 2, sentCount(view, "\u001b[<0;"))
+    }
+
+    @Test
     fun middleClickWithDrag_pastesOnce() {
         val view = createViewInWindow("")
         setClipboard("make deploy\n")

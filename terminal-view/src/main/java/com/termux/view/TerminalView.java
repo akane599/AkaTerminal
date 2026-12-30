@@ -287,6 +287,8 @@ public final class TerminalView extends View {
             @Override
             public boolean onDown(float x, float y) {
                 mScrollRemainder = 0.0f;
+                // A cancelled swipe ends without onUp().
+                scrolledWithFinger = false;
                 if (!mScroller.isFinished() || mFlingRunnable != null) {
                     abortFling();
                     abortedFlingOnDown = true;
