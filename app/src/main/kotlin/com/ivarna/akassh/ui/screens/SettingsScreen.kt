@@ -134,7 +134,8 @@ fun SettingsScreen(
             )
             ValueRow(
                 title = "SSH keepalive in the background",
-                supporting = "Every check wakes the radio. Off leaves it to TCP.",
+                supporting = "Every check wakes the radio. Only exact while the phone is awake or the wakelock " +
+                    "is held. Off leaves it to TCP.",
                 value = keepAliveLabel(backgroundSeconds),
                 onClick = { choosing = KeepAliveSetting.BACKGROUND },
             )
@@ -293,7 +294,8 @@ private val MoshBackgroundMode.title: String
 private val MoshBackgroundMode.explanation: String
     get() = when (this) {
         MoshBackgroundMode.ECO -> "Sends nothing until you come back, then catches up"
-        MoshBackgroundMode.NAT_KEEPALIVE_60S -> "One small packet a minute, for networks that forget idle connections"
+        MoshBackgroundMode.NAT_KEEPALIVE_60S ->
+            "Fetches output for about 40 seconds of every minute while the phone is awake. Uses more battery than Eco."
         MoshBackgroundMode.ALWAYS_ACTIVE -> "The full heartbeat, which uses the most battery"
     }
 

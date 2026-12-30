@@ -7,7 +7,10 @@ enum class MoshBackgroundMode {
     /** Sends nothing until the app is back; Mosh resumes from the last known state. */
     ECO,
 
-    /** One small packet a minute, so NAT mappings on the way stay open. */
+    /**
+     * One packet a minute, which keeps NAT mappings open and has the server send its output for about 40 s
+     * each time. The timer stands still while the phone sleeps.
+     */
     NAT_KEEPALIVE_60S,
 
     /** Keeps the foreground heartbeat running. */
@@ -49,7 +52,10 @@ object BatteryPreferences {
         prefs(context).edit().putInt(KEY_SSH_KEEP_ALIVE_SECONDS, seconds.coerceAtLeast(0)).apply()
     }
 
-    /** Seconds between SSH keepalives in the background; see [SSH_BACKGROUND_KEEP_ALIVE_DEFAULT_SECONDS]. */
+    /**
+     * Seconds between SSH keepalives in the background; see [SSH_BACKGROUND_KEEP_ALIVE_DEFAULT_SECONDS].
+     * Only exact while the phone is awake: the timer stands still while it sleeps.
+     */
     fun getSshBackgroundKeepAliveSeconds(context: Context): Int =
         prefs(context)
             .getInt(KEY_SSH_BACKGROUND_KEEP_ALIVE_SECONDS, SSH_BACKGROUND_KEEP_ALIVE_DEFAULT_SECONDS)
