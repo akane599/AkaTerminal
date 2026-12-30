@@ -65,6 +65,8 @@ import com.ivarna.akassh.ui.screens.authenticateWithDeviceCredential
 import com.ivarna.akassh.ui.theme.AkaSshTheme
 import com.ivarna.akassh.ui.theme.AkaTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -386,35 +388,23 @@ private fun AkaSshRoot(
                             onQuickConnect = { quick -> openSessionAndGo(quick) },
                             onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },
                             onOpenActiveTerminal = { currentScreen = AppScreen.TERMINAL },
-                            onSaveHost = { host ->
-                                scope.launch {
-                                    runCatching { vault.upsertHost(host) }
-                                        .onFailure { toast(it.message ?: "Couldn't save host") }
-                                }
-                            },
+                            onSaveHost = { host -> vault.upsertHost(host) },
                             onSaveAndConnect = { host ->
-                                scope.launch {
-                                    // Saved first: the session looks the host up in the vault.
-                                    runCatching { vault.upsertHost(host) }
-                                        .onSuccess { openSessionAndGo(host) }
-                                        .onFailure { toast(it.message ?: "Couldn't save host") }
-                                }
+                                // Saved first: the session looks the host up in the vault.
+                                vault.upsertHost(host)
+                                openSessionAndGo(host)
                             },
                             onDeleteHost = { hostId ->
-                                scope.launch {
-                                    tunnels.stopTunnelsForHost(hostId)
-                                    runCatching { vault.deleteHost(hostId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete host") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete host",
+                                    onError = { toast(it) },
+                                ) {
+                                    deleteHostAndStopTunnels(vault, hostId) { tunnels.stopTunnelsForHost(it) }
                                 }
                             },
                             onImportConfig = { importedHosts, importedTunnels ->
-                                scope.launch {
-                                    runCatching { vault.importHostsAndTunnels(importedHosts, importedTunnels) }
-                                        .onSuccess {
-                                            toast("Imported ${importedHosts.size} host(s)")
-                                        }
-                                        .onFailure { toast(it.message ?: "Import failed") }
-                                }
+                                vault.importHostsAndTunnels(importedHosts, importedTunnels)
+                                toast("Imported ${importedHosts.size} host(s)")
                             },
                             modifier = tabModifier,
                         )
@@ -438,17 +428,13 @@ private fun AkaSshRoot(
                                 scope.launch { tunnels.stopTunnel(ruleId) }
                             },
                             onStopAll = { AppRuntime.stopAllTunnels() },
-                            onSaveRule = { rule ->
-                                scope.launch {
-                                    runCatching { vault.upsertTunnel(rule) }
-                                        .onFailure { toast(it.message ?: "Couldn't save tunnel") }
-                                }
-                            },
+                            onSaveRule = { rule -> vault.upsertTunnel(rule) },
                             onDeleteRule = { ruleId ->
-                                scope.launch {
-                                    tunnels.stopTunnel(ruleId)
-                                    runCatching { vault.deleteTunnel(ruleId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete tunnel") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete tunnel",
+                                    onError = { toast(it) },
+                                ) {
+                                    deleteTunnelAndStop(vault, ruleId) { tunnels.stopTunnel(it) }
                                 }
                             },
                             modifier = tabModifier,
@@ -458,9 +444,11 @@ private fun AkaSshRoot(
                             keys = data.keys,
                             onUpsertKey = { record -> vault.upsertKey(record) },
                             onDeleteKey = { keyId ->
-                                scope.launch {
-                                    runCatching { vault.deleteKey(keyId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete key") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete key",
+                                    onError = { toast(it) },
+                                ) {
+                                    vault.deleteKey(keyId)
                                 }
                             },
                             modifier = tabModifier,
@@ -521,9 +509,11 @@ private fun AkaSshRoot(
                     AppScreen.SETTINGS_KNOWN_HOSTS -> KnownHostsScreen(
                         entries = data.knownHosts,
                         onRemove = { hostKeyId, algorithm ->
-                            scope.launch {
-                                runCatching { vault.remove(hostKeyId, algorithm) }
-                                    .onFailure { toast(it.message ?: "Couldn't remove host key") }
+                            scope.launchVaultMutation(
+                                fallbackError = "Couldn't remove host key",
+                                onError = { toast(it) },
+                            ) {
+                                vault.remove(hostKeyId, algorithm)
                             }
                         },
                         onClearAll = {
@@ -612,15 +602,49 @@ internal fun clearSftpQuickHostIfLocked(
     }
 }
 
-internal suspend fun clearAllKnownHosts(
-    vault: VaultRepository,
-    onError: (String) -> Unit,
+internal suspend inline fun runVaultMutation(
+    fallbackError: String,
+    crossinline onError: (String) -> Unit,
+    crossinline block: suspend () -> Unit,
 ) {
     try {
-        vault.clearKnownHosts()
+        block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        onError(e.message ?: "Couldn't clear known hosts")
+        onError(e.message?.takeIf { it.isNotBlank() } ?: fallbackError)
     }
+}
+
+internal inline fun CoroutineScope.launchVaultMutation(
+    fallbackError: String,
+    crossinline onError: (String) -> Unit,
+    crossinline block: suspend () -> Unit,
+): Job = launch {
+    runVaultMutation(fallbackError, onError, block)
+}
+
+internal suspend fun deleteHostAndStopTunnels(
+    vault: VaultRepository,
+    hostId: String,
+    stopTunnelsForHost: suspend (String) -> Unit,
+) {
+    vault.deleteHost(hostId)
+    stopTunnelsForHost(hostId)
+}
+
+internal suspend fun deleteTunnelAndStop(
+    vault: VaultRepository,
+    ruleId: String,
+    stopTunnel: suspend (String) -> Unit,
+) {
+    vault.deleteTunnel(ruleId)
+    stopTunnel(ruleId)
+}
+
+internal suspend fun clearAllKnownHosts(
+    vault: VaultRepository,
+    onError: (String) -> Unit,
+) = runVaultMutation("Couldn't clear known hosts", onError) {
+    vault.clearKnownHosts()
 }

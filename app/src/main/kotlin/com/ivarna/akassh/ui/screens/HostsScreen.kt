@@ -1,5 +1,6 @@
 package com.ivarna.akassh.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,13 +54,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -86,6 +91,8 @@ import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.AkaTheme
 import com.ivarna.akassh.ui.theme.CodeStyle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 /** With fewer hosts than this, all of them are in view anyway. */
@@ -108,12 +115,14 @@ fun HostsScreen(
     onQuickConnect: (HostProfile) -> Unit,
     onOpenSftp: (HostProfile) -> Unit,
     onOpenActiveTerminal: () -> Unit,
-    onSaveHost: (HostProfile) -> Unit,
-    onSaveAndConnect: (HostProfile) -> Unit,
+    onSaveHost: suspend (HostProfile) -> Unit,
+    onSaveAndConnect: suspend (HostProfile) -> Unit,
     onDeleteHost: (String) -> Unit,
-    onImportConfig: (List<HostProfile>, List<PortForwardRule>) -> Unit,
+    onImportConfig: suspend (List<HostProfile>, List<PortForwardRule>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var dialog by rememberSaveable { mutableStateOf<HostsDialog?>(null) }
     /** The host that EDIT and DELETE are about. */
     var targetId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -152,7 +161,16 @@ fun HostsScreen(
                 onQueryChange = { query = it },
                 onConnect = onConnectHost,
                 onOpenSftp = onOpenSftp,
-                onSave = onSaveHost,
+                onSave = { updated ->
+                    scope.launch {
+                        runDialogSubmit(
+                            fallbackError = "Couldn't save host",
+                            onError = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                        ) {
+                            onSaveHost(updated)
+                        }
+                    }
+                },
                 onEdit = {
                     targetId = it.id
                     dialog = HostsDialog.EDIT
@@ -176,10 +194,7 @@ fun HostsScreen(
             initial = null,
             existingHosts = hosts,
             keys = keys,
-            onSave = {
-                closeDialog()
-                onSaveHost(it)
-            },
+            onSave = onSaveHost,
             onDismiss = closeDialog,
         )
         HostsDialog.EDIT -> if (target != null) {
@@ -187,10 +202,7 @@ fun HostsScreen(
                 initial = target,
                 existingHosts = hosts,
                 keys = keys,
-                onSave = {
-                    closeDialog()
-                    onSaveHost(it)
-                },
+                onSave = onSaveHost,
                 onDismiss = closeDialog,
             )
         }
@@ -209,16 +221,12 @@ fun HostsScreen(
         HostsDialog.QUICK_CONNECT -> QuickConnectDialog(
             keys = keys,
             onConnect = { host, save ->
-                closeDialog()
                 if (save) onSaveAndConnect(host) else onQuickConnect(host)
             },
             onDismiss = closeDialog,
         )
         HostsDialog.IMPORT -> SshConfigImportDialog(
-            onImport = { importedHosts, importedTunnels ->
-                closeDialog()
-                onImportConfig(importedHosts, importedTunnels)
-            },
+            onImport = onImportConfig,
             onDismiss = closeDialog,
         )
     }
@@ -599,9 +607,10 @@ private fun DeleteHostDialog(
 @Composable
 private fun QuickConnectDialog(
     keys: List<SshKeyRecord>,
-    onConnect: (host: HostProfile, save: Boolean) -> Unit,
+    onConnect: suspend (host: HostProfile, save: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var address by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
     var protocol by rememberSaveable { mutableStateOf(ConnectionProtocol.SSH) }
@@ -609,16 +618,19 @@ private fun QuickConnectDialog(
     // Not saveable: that would hand the password to the system in plain text.
     var password by remember { mutableStateOf("") }
     var save by rememberSaveable { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
     val key = keys.find { it.id == keyId }
 
     fun connect() {
+        if (isBusy) return
         val target = SshConfigParser.parseQuickConnect(address)
         val username = target?.username
         when {
             target == null -> error = "Use the form user@host or user@host:port"
             username == null -> error = "Add a username, such as root@${target.hostname}"
-            else -> onConnect(
-                HostProfile(
+            else -> {
+                val profile = HostProfile(
                     id = UUID.randomUUID().toString(),
                     name = "",
                     hostname = target.hostname,
@@ -632,16 +644,33 @@ private fun QuickConnectDialog(
                     },
                     keyId = key?.id,
                     password = password.takeIf { key == null && it.isNotEmpty() },
-                ),
-                save,
-            )
+                )
+                isBusy = true
+                saveError = null
+                scope.launch {
+                    runDialogSubmit(
+                        fallbackError = "Couldn't save host",
+                        onError = { saveError = it },
+                        onFinished = { isBusy = false },
+                        onSuccess = onDismiss,
+                    ) {
+                        onConnect(profile, save)
+                    }
+                }
+            }
         }
     }
 
     PromptDialog(
         title = "Quick connect",
-        onDismiss = onDismiss,
-        confirm = { AkaButton(if (save) "Save & connect" else "Connect", onClick = { connect() }) },
+        onDismiss = { if (!isBusy) onDismiss() },
+        confirm = {
+            AkaButton(
+                if (save) "Save & connect" else "Connect",
+                onClick = { connect() },
+                enabled = !isBusy,
+            )
+        },
         dismiss = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
@@ -689,7 +718,7 @@ private fun QuickConnectDialog(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .toggleable(value = save, role = Role.Checkbox, onValueChange = { save = it })
+                .toggleable(value = save, enabled = !isBusy, role = Role.Checkbox, onValueChange = { save = it })
                 .heightIn(min = AkaSpacing.touch),
             horizontalArrangement = Arrangement.spacedBy(AkaSpacing.md),
             verticalAlignment = Alignment.CenterVertically,
@@ -698,10 +727,47 @@ private fun QuickConnectDialog(
             Checkbox(
                 checked = save,
                 onCheckedChange = null,
+                enabled = !isBusy,
                 colors = CheckboxDefaults.colors(checkedColor = colors.secondary, checkmarkColor = colors.onSecondary),
             )
             Text("Save to my hosts", style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
         }
+        saveError?.let { InlineFailureRow(it) }
+    }
+}
+
+/**
+ * Runs a suspending dialog persistence action so dialogs stay open with inline errors on failure,
+ * dismiss only on success, reset busy state on completion, and never swallow [CancellationException].
+ */
+internal suspend inline fun runDialogSubmit(
+    fallbackError: String,
+    crossinline onError: (String) -> Unit,
+    crossinline onFinished: () -> Unit = {},
+    crossinline onSuccess: () -> Unit = {},
+    crossinline block: suspend () -> Unit,
+) {
+    try {
+        block()
+        onSuccess()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onError(e.message?.takeIf { it.isNotBlank() } ?: fallbackError)
+    } finally {
+        onFinished()
+    }
+}
+
+@Composable
+internal fun InlineFailureRow(message: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm),
+    ) {
+        StatusMark(MarkState.FAILED)
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = AkaTheme.inks.failed)
     }
 }
 

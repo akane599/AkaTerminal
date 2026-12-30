@@ -3,7 +3,6 @@ package com.ivarna.akassh.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -66,11 +65,12 @@ import kotlinx.coroutines.withContext
 
 /**
  * Reads an OpenSSH client config from a file or pasted text, then lets the user choose which hosts to
- * add. [onImport] gets only what was chosen; closing the dialog afterwards is up to the caller.
+ * add. [onImport] gets only what was chosen and may throw; on failure the dialog shows the error
+ * inline and stays open, and dismisses only after [onImport] succeeds.
  */
 @Composable
 fun SshConfigImportDialog(
-    onImport: (List<HostProfile>, List<PortForwardRule>) -> Unit,
+    onImport: suspend (List<HostProfile>, List<PortForwardRule>) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var found by remember { mutableStateOf<SshConfigImport?>(null) }
@@ -83,7 +83,12 @@ fun SshConfigImportDialog(
             onFound = { found = it },
             onDismiss = onDismiss,
         )
-        else -> ConfigPreview(import = import, onImport = onImport, onBack = { found = null })
+        else -> ConfigPreview(
+            import = import,
+            onImport = onImport,
+            onBack = { found = null },
+            onDismiss = onDismiss,
+        )
     }
 }
 
@@ -183,14 +188,18 @@ private fun ConfigSource(
 @Composable
 private fun ConfigPreview(
     import: SshConfigImport,
-    onImport: (List<HostProfile>, List<PortForwardRule>) -> Unit,
+    onImport: suspend (List<HostProfile>, List<PortForwardRule>) -> Unit,
     onBack: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val entries = import.entries
     var picked by remember(import) { mutableStateOf(entries.map { it.host.id }.toSet()) }
     var defaultUsername by remember(import) { mutableStateOf("") }
     // Port forwards (especially -R or 0.0.0.0 from Host *) require explicit opt-in.
     var importTunnels by remember(import) { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
 
     val included = withJumpHosts(entries, picked)
     val chosen = entries.filter { it.host.id in included }
@@ -203,22 +212,38 @@ private fun ConfigPreview(
 
     AkaFormDialog(
         title = "Choose hosts",
-        onClose = onBack,
+        onClose = { if (!isBusy) onBack() },
         closeIcon = Icons.AutoMirrored.Sharp.ArrowBack,
         closeLabel = "Back",
         bottomBar = {
-            Box(
+            Column(
                 Modifier
                     .windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
                     )
                     .padding(AkaSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(AkaSpacing.sm),
             ) {
+                importError?.let { InlineFailureRow(it) }
                 AkaButton(
                     importButtonLabel(hosts.size, tunnelsToImport.size),
-                    onClick = { onImport(hosts, tunnelsToImport) },
+                    onClick = {
+                        if (isBusy) return@AkaButton
+                        isBusy = true
+                        importError = null
+                        scope.launch {
+                            runDialogSubmit(
+                                fallbackError = "Import failed",
+                                onError = { importError = it },
+                                onFinished = { isBusy = false },
+                                onSuccess = onDismiss,
+                            ) {
+                                onImport(hosts, tunnelsToImport)
+                            }
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = hosts.isNotEmpty() && hosts.all { SshConfigParser.isValidUsername(it.username) },
+                    enabled = !isBusy && hosts.isNotEmpty() && hosts.all { SshConfigParser.isValidUsername(it.username) },
                 )
             }
         },

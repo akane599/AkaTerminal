@@ -27,6 +27,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +58,7 @@ import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.AkaTheme
 import com.ivarna.akassh.ui.theme.CodeStyle
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 private const val LOOPBACK = "127.0.0.1"
@@ -74,7 +76,7 @@ fun TunnelsScreen(
     onStartTunnel: (PortForwardRule, HostProfile) -> Unit,
     onStopTunnel: (String) -> Unit,
     onStopAll: () -> Unit,
-    onSaveRule: (PortForwardRule) -> Unit,
+    onSaveRule: suspend (PortForwardRule) -> Unit,
     onDeleteRule: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -141,10 +143,13 @@ fun TunnelsScreen(
                 hosts = hosts,
                 isRunning = tunnelsById[id]?.isOn == true,
                 onSave = { saved ->
-                    editingId = null
-                    // It would go on forwarding the old way under the new description.
-                    if (rule != null && !saved.forwardsLike(rule) && tunnelsById[id] != null) onStopTunnel(id)
-                    onSaveRule(saved)
+                    saveTunnelRule(
+                        previous = rule,
+                        saved = saved,
+                        isActive = tunnelsById[id] != null,
+                        persistRule = onSaveRule,
+                        stopTunnel = onStopTunnel,
+                    )
                 },
                 onDismiss = { editingId = null },
             )
@@ -161,7 +166,6 @@ fun TunnelsScreen(
             confirmLabel = "Delete",
             onConfirm = {
                 deletingId = null
-                if (tunnelsById[rule.id] != null) onStopTunnel(rule.id)
                 onDeleteRule(rule.id)
             },
             onDismiss = { deletingId = null },
@@ -191,6 +195,21 @@ private val ActiveTunnel.boundRule: PortForwardRule
 /** Whether a running tunnel of [other] already does what this rule says. */
 private fun PortForwardRule.forwardsLike(other: PortForwardRule): Boolean =
     this == other.copy(name = name, autoStartWithSession = autoStartWithSession)
+
+/** Persists [saved] first, then stops any active tunnel whose forwarding endpoint changed. */
+internal suspend fun saveTunnelRule(
+    previous: PortForwardRule?,
+    saved: PortForwardRule,
+    isActive: Boolean,
+    persistRule: suspend (PortForwardRule) -> Unit,
+    stopTunnel: (String) -> Unit,
+) {
+    persistRule(saved)
+    // It would go on forwarding the old way under the new description.
+    if (previous != null && !saved.forwardsLike(previous) && isActive) {
+        stopTunnel(previous.id)
+    }
+}
 
 @Composable
 private fun RunningBar(count: Int, onStopAll: () -> Unit) {
@@ -449,9 +468,10 @@ private fun PortForwardEditorDialog(
     rule: PortForwardRule?,
     hosts: List<HostProfile>,
     isRunning: Boolean,
-    onSave: (PortForwardRule) -> Unit,
+    onSave: suspend (PortForwardRule) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val isSocksRule = rule?.direction == ForwardDirection.DYNAMIC
     var name by rememberSaveable { mutableStateOf(rule?.name.orEmpty()) }
     var hostId by rememberSaveable { mutableStateOf(if (rule != null) rule.hostId else hosts.singleOrNull()?.id) }
@@ -472,6 +492,8 @@ private fun PortForwardEditorDialog(
     var autoStart by rememberSaveable { mutableStateOf(rule?.autoStartWithSession ?: false) }
     // Empty fields aren't mistakes before the first try.
     var showsMissing by rememberSaveable { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     val draft = ForwardDraft(
         name = name,
@@ -490,14 +512,31 @@ private fun PortForwardEditorDialog(
 
     AkaDialog(
         title = if (rule == null) "New forward" else "Edit forward",
-        onDismiss = onDismiss,
+        onDismiss = { if (!isBusy) onDismiss() },
         confirmButton = {
             AkaButton(
                 "Save",
                 onClick = {
+                    if (isBusy) return@AkaButton
                     val saved = draft.toRule(rule?.id ?: UUID.randomUUID().toString())
-                    if (saved != null) onSave(saved) else showsMissing = true
+                    if (saved == null) {
+                        showsMissing = true
+                        return@AkaButton
+                    }
+                    isBusy = true
+                    saveError = null
+                    scope.launch {
+                        runDialogSubmit(
+                            fallbackError = "Couldn't save tunnel",
+                            onError = { saveError = it },
+                            onFinished = { isBusy = false },
+                            onSuccess = onDismiss,
+                        ) {
+                            onSave(saved)
+                        }
+                    }
                 },
+                enabled = !isBusy,
             )
         },
         dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
@@ -614,6 +653,7 @@ private fun PortForwardEditorDialog(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        saveError?.let { InlineFailureRow(it) }
     }
 }
 
