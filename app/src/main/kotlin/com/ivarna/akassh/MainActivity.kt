@@ -56,6 +56,7 @@ import com.ivarna.akassh.ui.screens.HostsScreen
 import com.ivarna.akassh.ui.screens.KeysScreen
 import com.ivarna.akassh.ui.screens.KnownHostsScreen
 import com.ivarna.akassh.ui.screens.SettingsScreen
+import com.ivarna.akassh.ui.screens.SftpOverwriteDialog
 import com.ivarna.akassh.ui.screens.SftpScreen
 import com.ivarna.akassh.ui.screens.TerminalScreen
 import com.ivarna.akassh.ui.screens.TerminalSettingsScreen
@@ -257,6 +258,7 @@ private fun AkaSshRoot(
     val isUnlockDue by AppRuntime.vaultAutoLock.isUnlockDue.collectAsState()
     val unlockError by unlockErrorFlow.collectAsState()
     val pendingPrompt by interactionBridge.pendingPrompt.collectAsState()
+    val pendingOverwrite by sftpTransfers.overwritePrompt.collectAsState()
     val openSessions by sessions.sessions.collectAsState()
     val activeTunnels by tunnels.activeTunnels.collectAsState()
     val wakeLockHeld by TerminalWakeLock.held.collectAsState()
@@ -531,6 +533,16 @@ private fun AkaSshRoot(
             // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen. Not while
             // locked or covered: whoever holds the phone could trust a host key.
             SshPromptHost(prompt = pendingPrompt)
+            // Global SFTP overwrite confirmation above every screen so navigating away from SftpScreen
+            // while preparing never orphans the prompt or obscures which host it targets.
+            pendingOverwrite?.let { prompt ->
+                SftpOverwriteDialog(
+                    prompt = prompt,
+                    onReplace = { sftpTransfers.respondToOverwrite(replace = true) },
+                    onSkip = { sftpTransfers.respondToOverwrite(replace = false) },
+                    onCancel = { sftpTransfers.cancelTransfer() },
+                )
+            }
         }
     }
 }

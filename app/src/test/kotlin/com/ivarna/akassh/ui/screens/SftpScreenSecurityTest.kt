@@ -10,6 +10,7 @@ import com.ivarna.akassh.core.sftp.RemoteFileEntry
 import com.ivarna.akassh.core.sftp.SftpAttributes
 import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
+import com.ivarna.akassh.core.sftp.SftpOverwritePrompt
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.sftp.SftpSession
 import com.ivarna.akassh.core.sftp.SftpSort
@@ -47,6 +48,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
@@ -536,6 +538,53 @@ class SftpScreenSecurityTest {
             uiScope.cancel()
             runtimeScope.cancel()
         }
+    }
+
+    // BUG-006
+
+    @Test
+    fun overwritePrompt_formattingIncludesHostTitleAndDir_andPromptIsHoistedToMainActivity() {
+        val single = SftpOverwritePrompt(
+            hostId = "prod-id",
+            hostTitle = "Prod API",
+            remoteDir = "/etc/app",
+            names = listOf("config.yml"),
+            canSkip = false,
+        )
+        assertEquals("Replace config.yml?", sftpOverwritePromptTitle(single))
+        assertEquals("Already on Prod API (/etc/app): config.yml.", sftpOverwritePromptMessage(single))
+
+        val many = SftpOverwritePrompt(
+            hostId = "prod-id",
+            hostTitle = "Prod API",
+            remoteDir = "/var/www",
+            names = listOf("a", "b", "c", "d", "e", "f", "g"),
+            canSkip = true,
+        )
+        assertEquals("Replace 7 files?", sftpOverwritePromptTitle(many))
+        assertEquals(
+            "Already on Prod API (/var/www): a, b, c, d, e and 2 more.",
+            sftpOverwritePromptMessage(many),
+        )
+
+        val mainSrc = File("src/main/kotlin/com/ivarna/akassh/MainActivity.kt").readText()
+        val unlockedBranch = mainSrc.substringAfter("vaultState is VaultState.Unlocked -> {")
+        assertTrue(
+            "MainActivity must hoist SftpOverwriteDialog inside the unlocked & uncovered branch alongside SshPromptHost",
+            unlockedBranch.contains("SftpOverwriteDialog("),
+        )
+
+        val sftpSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/SftpScreen.kt").readText()
+        val browserContent = sftpSrc.substringAfter("private fun SftpBrowserContent(")
+            .substringBefore("private fun SftpTopBar(")
+        assertFalse(
+            "SftpBrowserContent must not duplicate overwrite prompt rendering after hoisting to MainActivity",
+            browserContent.contains("overwrite?.let"),
+        )
+        assertFalse(
+            "SftpBrowserContent must not collect overwritePrompt directly after hoisting to MainActivity",
+            browserContent.contains("browser.overwritePrompt.collectAsState()"),
+        )
     }
 
     private suspend fun openFakeSession(

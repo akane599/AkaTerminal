@@ -48,6 +48,8 @@ data class SftpTransferState(
  */
 class SftpOverwritePrompt internal constructor(
     val hostId: String,
+    val hostTitle: String,
+    val remoteDir: String,
     val names: List<String>,
     val canSkip: Boolean,
 ) {
@@ -243,7 +245,7 @@ class SftpTransferManager internal constructor(
             val files = withUniqueNames(resolveSources())
             val existing = session.existingNames(dir, files.map { it.name })
             val taken = files.filter { it.name in existing }
-            val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, taken, files)) {
+            val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, hostTitle, dir, taken, files)) {
                 files
             } else {
                 files - taken.toSet()
@@ -490,11 +492,15 @@ class SftpTransferManager internal constructor(
     private suspend fun askToReplace(
         transferId: Long,
         hostId: String,
+        hostTitle: String,
+        remoteDir: String,
         taken: List<SftpUploadSource>,
         all: List<SftpUploadSource>,
     ): Boolean {
         val prompt = SftpOverwritePrompt(
             hostId = hostId,
+            hostTitle = hostTitle,
+            remoteDir = SftpPaths.normalize(remoteDir),
             names = taken.map { it.name },
             canSkip = taken.size < all.size,
         )

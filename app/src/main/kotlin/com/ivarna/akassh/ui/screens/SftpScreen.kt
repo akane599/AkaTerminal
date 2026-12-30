@@ -129,6 +129,8 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaDestructiveButton
+import com.ivarna.akassh.ui.components.aka.AkaDialog
 import com.ivarna.akassh.ui.components.aka.AkaRow
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -614,6 +616,51 @@ internal fun copySftpPreviewText(
     return SftpPreviewCopyResult(copiedText = copiedText, wasTruncated = wasTruncated)
 }
 
+internal fun sftpOverwritePromptTitle(prompt: SftpOverwritePrompt): String =
+    if (prompt.names.size == 1) {
+        "Replace ${prompt.names.first()}?"
+    } else {
+        "Replace ${prompt.names.size} files?"
+    }
+
+internal fun sftpOverwritePromptMessage(prompt: SftpOverwritePrompt): String {
+    val host = prompt.hostTitle.ifBlank { "the server" }
+    val dir = prompt.remoteDir.ifBlank { "/" }
+    val shown = prompt.names.take(5).joinToString()
+    val suffix = if (prompt.names.size > 5) " and ${prompt.names.size - 5} more." else "."
+    return "Already on $host ($dir): $shown$suffix"
+}
+
+/**
+ * Global upload overwrite confirmation rendered at root level so leaving [SftpScreen] while an
+ * upload is preparing never orphans the prompt or obscures which host and folder will be modified.
+ */
+@Composable
+internal fun SftpOverwriteDialog(
+    prompt: SftpOverwritePrompt,
+    onReplace: () -> Unit,
+    onSkip: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    key(prompt) {
+        AkaDialog(
+            title = sftpOverwritePromptTitle(prompt),
+            onDismiss = onCancel,
+            confirmButton = { AkaDestructiveButton("Replace", onClick = onReplace) },
+            dismissButton = {
+                AkaButton(
+                    text = if (prompt.canSkip) "Skip" else "Cancel",
+                    onClick = if (prompt.canSkip) onSkip else onCancel,
+                    kind = AkaButtonKind.SECONDARY,
+                )
+            },
+            dismissOnClickOutside = false,
+        ) {
+            Text(sftpOverwritePromptMessage(prompt))
+        }
+    }
+}
+
 @Composable
 private fun SftpBrowserContent(
     browser: SftpBrowser,
@@ -624,7 +671,6 @@ private fun SftpBrowserContent(
 ) {
     val context = LocalContext.current
     val transfer by browser.transferState.collectAsState()
-    val overwrite by browser.overwritePrompt.collectAsState()
     var selected by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var renaming by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isNamingFolder by remember { mutableStateOf(false) }
@@ -788,20 +834,6 @@ private fun SftpBrowserContent(
             confirm = if (request.childCount == null) "Delete" else "Delete everything",
             onConfirm = { browser.delete(request) },
             onDismiss = { browser.pendingDelete = null },
-        )
-    }
-    overwrite?.let { request ->
-        SftpConfirmDialog(
-            title = if (request.names.size == 1) "Replace ${request.names.first()}?" else "Replace ${request.names.size} files?",
-            text = "Already on the server: " + request.names.take(5).joinToString() +
-                if (request.names.size > 5) " and ${request.names.size - 5} more." else ".",
-            confirm = "Replace",
-            dismiss = if (request.canSkip) "Skip" else "Cancel",
-            onConfirm = { browser.respondToOverwrite(replace = true) },
-            onDecline = {
-                if (request.canSkip) browser.respondToOverwrite(replace = false) else browser.cancelTransfer()
-            },
-            onDismiss = { browser.cancelTransfer() },
         )
     }
     browser.preview?.let { preview ->

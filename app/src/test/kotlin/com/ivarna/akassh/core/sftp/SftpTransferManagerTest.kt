@@ -1105,6 +1105,92 @@ class SftpTransferManagerTest {
         }
     }
 
+    @Test
+    fun overwritePrompt_carriesHostTitleAndNormalizedRemoteDir_andResolvesAfterSftpBrowserClose() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val openGate = CompletableDeferred<Unit>()
+            val channel = FakeSftpChannel(files = mutableMapOf("config.yml" to "old".toByteArray()))
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            val prodHost = host("prod").copy(name = "Prod Server")
+            val browser = SftpBrowser(
+                context = FakePrefsContext(),
+                host = prodHost,
+                openSession = {
+                    openGate.await()
+                    openFakeSession(dispatcher, runtimeScope, channel)
+                },
+                scope = uiScope,
+                initialPath = "/remote",
+                transferManager = manager,
+            )
+
+            // User starts a colliding upload on Prod Server and leaves SftpScreen while still "Preparing…".
+            browser.uploadSources(
+                resolveSources = {
+                    listOf(
+                        SftpUploadSource(null, "config.yml", 3L),
+                        SftpUploadSource(null, "extra.txt", 5L),
+                    )
+                },
+                openInput = { source ->
+                    ByteArrayInputStream(if (source.name == "config.yml") "new".toByteArray() else "fresh".toByteArray())
+                },
+                dir = "/remote/",
+            )
+            advanceUntilIdle()
+
+            // SftpScreen unmounts (browser.close() + uiScope cancel) before session.existingNames completes.
+            browser.close()
+            uiScope.cancel()
+
+            openGate.complete(Unit)
+            advanceUntilIdle()
+
+            // Prompt must still be emitted on the process-scoped manager with full host/dir identity.
+            val prompt = manager.overwritePrompt.value
+            assertNotNull("Expected overwrite prompt after SftpBrowser closed", prompt)
+            assertEquals("prod", prompt!!.hostId)
+            assertEquals("Prod Server", prompt.hostTitle)
+            assertEquals("/remote", prompt.remoteDir)
+            assertEquals(listOf("config.yml"), prompt.names)
+            assertTrue(prompt.canSkip)
+
+            // Root-level UI (MainActivity) answers the prompt even though no SftpScreen is mounted.
+            assertTrue(manager.respondToOverwrite(replace = true))
+            advanceUntilIdle()
+
+            assertNull(manager.overwritePrompt.value)
+            assertNull(manager.transferState.value)
+            assertEquals("new", channel.files["config.yml"]?.decodeToString())
+            assertEquals("fresh", channel.files["extra.txt"]?.decodeToString())
+
+            // Transfer slot must be clean so a subsequent transfer on another host succeeds.
+            val stagingChannel = FakeSftpChannel()
+            assertTrue(
+                manager.uploadSources(
+                    hostId = "staging",
+                    hostTitle = "Staging",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, stagingChannel) },
+                    resolveSources = { listOf(SftpUploadSource(null, "next.txt", 2L)) },
+                    openInput = { ByteArrayInputStream("ok".toByteArray()) },
+                ),
+            )
+            advanceUntilIdle()
+            assertEquals("ok", stagingChannel.files["next.txt"]?.decodeToString())
+        } finally {
+            uiScope.cancel()
+            runtimeScope.cancel()
+        }
+    }
+
     private suspend fun openFakeSession(
         dispatcher: CoroutineDispatcher,
         cleanupScope: CoroutineScope,
