@@ -77,11 +77,15 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshKeyRecord
-import com.ivarna.akassh.ui.components.DestructiveButton
-import com.ivarna.akassh.ui.components.LabeledField
-import com.ivarna.akassh.ui.components.PromptDialog
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaDestructiveButton
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaMenu
+import com.ivarna.akassh.ui.components.aka.AkaPickerField
+import com.ivarna.akassh.ui.components.aka.AkaPickerOption
+import com.ivarna.akassh.ui.components.aka.AkaSegments
+import com.ivarna.akassh.ui.components.aka.AkaTextField
 import com.ivarna.akassh.ui.components.aka.AkaWordmark
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.SectionLabel
@@ -582,11 +586,11 @@ private fun DeleteHostDialog(
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    PromptDialog(
+    AkaDialog(
         title = "Delete ${host.displayTitle}?",
         onDismiss = onDismiss,
-        confirm = { DestructiveButton("Delete", onClick = onDelete) },
-        dismiss = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
+        confirmButton = { AkaDestructiveButton("Delete", onClick = onDelete) },
+        dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
     ) {
         val consequences = listOfNotNull(
             "The host and its saved settings are removed from this phone.",
@@ -661,20 +665,20 @@ private fun QuickConnectDialog(
         }
     }
 
-    PromptDialog(
+    AkaDialog(
         title = "Quick connect",
         onDismiss = { if (!isBusy) onDismiss() },
-        confirm = {
+        confirmButton = {
             AkaButton(
                 if (save) "Save & connect" else "Connect",
                 onClick = { connect() },
                 enabled = !isBusy,
             )
         },
-        dismiss = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
+        dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
-        LabeledField(
+        AkaTextField(
             label = "Address",
             value = address,
             onValueChange = {
@@ -689,23 +693,24 @@ private fun QuickConnectDialog(
             imeAction = ImeAction.Go,
             onImeAction = { connect() },
         )
-        ChoiceTiles(
-            label = "Protocol",
-            options = PROTOCOL_CHOICES,
+        AkaSegments(
+            options = PROTOCOL_CHOICES.map { it.first },
             selected = protocol,
             onSelect = { protocol = it },
+            label = { choice -> PROTOCOL_CHOICES.first { it.first == choice }.second },
+            title = "Protocol",
         )
         if (keys.isNotEmpty()) {
-            PickerField(
+            AkaPickerField(
                 label = "Key",
                 value = key?.name ?: "None",
-                options = listOf(PickerOption<String?>(null, "None")) +
-                    keys.map { PickerOption(it.id, it.name, it.algorithm.name) },
+                options = listOf(AkaPickerOption<String?>(null, "None")) +
+                    keys.map { AkaPickerOption(it.id, it.name, it.algorithm.name) },
                 onPick = { keyId = it },
             )
         }
         if (key == null) {
-            LabeledField(
+            AkaTextField(
                 label = "Password (optional)",
                 value = password,
                 onValueChange = { password = it },

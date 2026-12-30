@@ -505,19 +505,3 @@ internal fun SettingsPageChip(
         Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
     }
 }
-
-/** Asks before something is removed for good. */
-@Composable
-internal fun SettingsPageConfirmDialog(
-    title: String,
-    text: String,
-    confirmLabel: String,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) = AkaConfirmDialog(
-    title = title,
-    text = text,
-    confirmLabel = confirmLabel,
-    onConfirm = onConfirm,
-    onDismiss = onDismiss,
-)

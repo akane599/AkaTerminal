@@ -2,7 +2,6 @@ package com.ivarna.akassh.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -18,9 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import com.ivarna.akassh.core.runtime.PendingSshPrompt
 import com.ivarna.akassh.core.ssh.AuthPrompts
 import com.ivarna.akassh.core.ssh.HostKeyPrompt
@@ -242,61 +239,3 @@ private fun Fingerprint(label: String, value: String) {
         }
     }
 }
-
-@Composable
-internal fun PromptDialog(
-    title: String,
-    onDismiss: () -> Unit,
-    confirm: @Composable () -> Unit,
-    dismiss: @Composable () -> Unit,
-    warningIcon: ImageVector? = null,
-    dismissOnClickOutside: Boolean = true,
-    content: @Composable ColumnScope.() -> Unit,
-) = AkaDialog(
-    title = title,
-    onDismiss = onDismiss,
-    confirmButton = confirm,
-    dismissButton = dismiss,
-    warningIcon = warningIcon,
-    dismissOnClickOutside = dismissOnClickOutside,
-    content = content,
-)
-
-@Composable
-internal fun DestructiveButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) =
-    AkaDestructiveButton(text = text, onClick = onClick, modifier = modifier)
-
-@Composable
-internal fun LabeledField(
-    label: String,
-    value: String,
-    onValueChange: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    placeholder: String? = null,
-    hint: String? = null,
-    error: String? = null,
-    mono: Boolean = false,
-    secret: Boolean = false,
-    autoFocus: Boolean = false,
-    minLines: Int = 1,
-    maxLines: Int = 1,
-    keyboardType: KeyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
-    imeAction: ImeAction = ImeAction.Next,
-    onImeAction: (() -> Unit)? = null,
-) = AkaTextField(
-    label = label,
-    value = value,
-    onValueChange = onValueChange,
-    modifier = modifier,
-    placeholder = placeholder,
-    hint = hint,
-    error = error,
-    mono = mono,
-    secret = secret,
-    autoFocus = autoFocus,
-    minLines = minLines,
-    maxLines = maxLines,
-    keyboardType = keyboardType,
-    imeAction = imeAction,
-    onImeAction = onImeAction,
-)

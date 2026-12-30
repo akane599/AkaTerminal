@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -61,10 +62,8 @@ import androidx.compose.material.icons.sharp.Refresh
 import androidx.compose.material.icons.sharp.Settings
 import androidx.compose.material.icons.sharp.SwapHoriz
 import androidx.compose.material.icons.sharp.VpnKey
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,7 +71,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -127,6 +125,9 @@ import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
+import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaWordmark
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -1139,7 +1140,7 @@ private fun DrawerSessionRow(
                 )
             }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        AkaMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
             SessionMenuItem("Reconnect", Icons.Sharp.Refresh) {
                 menuOpen = false
                 onReconnect()
@@ -1212,63 +1213,62 @@ internal fun TerminalLinksDialog(
 ) {
     val copyLabel = stringResource(R.string.terminal_link_copy)
     val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.terminal_links_title)) },
-        text = {
-            Column {
-                Text(
-                    text = stringResource(R.string.terminal_links_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = AkaSpacing.sm),
-                )
-                LazyColumn(
+    AkaDialog(
+        title = stringResource(R.string.terminal_links_title),
+        onDismiss = onDismiss,
+        confirmButton = {
+            AkaButton(
+                text = stringResource(R.string.terminal_links_close),
+                onClick = onDismiss,
+                kind = AkaButtonKind.SECONDARY,
+            )
+        },
+    ) {
+        Text(
+            text = stringResource(R.string.terminal_links_hint),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant,
+        )
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp),
+        ) {
+            items(links, key = { it }) { url ->
+                val openLabel = stringResource(R.string.terminal_link_open, url)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(max = 360.dp),
+                        .heightIn(min = AkaSpacing.touch)
+                        .clip(MaterialTheme.shapes.small)
+                        .combinedClickable(
+                            role = Role.Button,
+                            onClickLabel = openLabel,
+                            onLongClickLabel = copyLabel,
+                            onLongClick = { onCopy(url) },
+                            onClick = { onOpen(url) },
+                        )
+                        .padding(horizontal = AkaSpacing.sm, vertical = AkaSpacing.md),
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    items(links, key = { it }) { url ->
-                        val openLabel = stringResource(R.string.terminal_link_open, url)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = AkaSpacing.touch)
-                                .clip(MaterialTheme.shapes.small)
-                                .combinedClickable(
-                                    role = Role.Button,
-                                    onClickLabel = openLabel,
-                                    onLongClickLabel = copyLabel,
-                                    onLongClick = { onCopy(url) },
-                                    onClick = { onOpen(url) },
-                                )
-                                .padding(horizontal = AkaSpacing.sm, vertical = AkaSpacing.md),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Sharp.Link,
-                                contentDescription = null,
-                                tint = colors.secondary,
-                                modifier = Modifier.size(SMALL_ICON_SIZE),
-                            )
-                            Text(
-                                text = url,
-                                style = CodeStyle,
-                                color = colors.secondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(start = AkaSpacing.sm),
-                            )
-                        }
-                    }
+                    Icon(
+                        imageVector = Icons.Sharp.Link,
+                        contentDescription = null,
+                        tint = colors.secondary,
+                        modifier = Modifier.size(SMALL_ICON_SIZE),
+                    )
+                    Text(
+                        text = url,
+                        style = CodeStyle,
+                        color = colors.secondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = AkaSpacing.sm),
+                    )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminal_links_close)) }
-        },
-    )
+        }
+    }
 }
 
 /** Confirms opening a URL tapped in the terminal, showing the full target before leaving the app. */
@@ -1280,26 +1280,34 @@ internal fun ConfirmOpenLinkDialog(
     onDismiss: () -> Unit,
 ) {
     val target = TerminalLinks.toUri(url)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Open link?") },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    text = target,
-                    style = CodeStyle,
-                    color = MaterialTheme.colorScheme.secondary,
+    val buttonPadding = PaddingValues(horizontal = AkaSpacing.md, vertical = AkaSpacing.sm)
+    AkaDialog(
+        title = "Open link?",
+        onDismiss = onDismiss,
+        confirmButton = {
+            AkaButton("Open", onClick = onOpen, contentPadding = buttonPadding)
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm)) {
+                AkaButton(
+                    text = stringResource(R.string.terminal_link_copy),
+                    onClick = onCopy,
+                    kind = AkaButtonKind.SECONDARY,
+                    contentPadding = buttonPadding,
+                )
+                AkaButton(
+                    text = "Cancel",
+                    onClick = onDismiss,
+                    kind = AkaButtonKind.SECONDARY,
+                    contentPadding = buttonPadding,
                 )
             }
         },
-        confirmButton = {
-            TextButton(onClick = onOpen) { Text("Open") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onCopy) { Text(stringResource(R.string.terminal_link_copy)) }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
-        },
-    )
+    ) {
+        Text(
+            text = target,
+            style = CodeStyle,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+    }
 }

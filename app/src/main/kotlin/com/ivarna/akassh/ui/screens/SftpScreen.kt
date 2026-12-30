@@ -61,10 +61,6 @@ import androidx.compose.material.icons.sharp.MoreVert
 import androidx.compose.material.icons.sharp.Refresh
 import androidx.compose.material.icons.sharp.Upload
 import androidx.compose.material.icons.sharp.Visibility
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -74,6 +70,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -99,6 +96,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -129,8 +127,11 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
 import com.ivarna.akassh.ui.components.aka.AkaDestructiveButton
 import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaFieldLabel
+import com.ivarna.akassh.ui.components.aka.AkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaRow
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -889,9 +890,9 @@ private fun SftpTopBar(
             SftpBarButton(Icons.AutoMirrored.Sharp.Sort, "Sort and view", enabled && !isCovered) {
                 if (!isCovered) isMenuOpen = true
             }
-            DropdownMenu(
+            AkaMenu(
                 expanded = isSftpTopBarMenuExpanded(isMenuOpen, isCovered),
-                onDismissRequest = { isMenuOpen = false },
+                onDismiss = { isMenuOpen = false },
             ) {
                 val orders = listOf(
                     SftpSort.NAME to "Name",
@@ -1316,38 +1317,56 @@ private fun SftpNameDialog(
         val stem = initial.lastIndexOf('.').takeIf { it > 0 } ?: initial.length
         mutableStateOf(TextFieldValue(initial, TextRange(0, stem)))
     }
+    val colors = MaterialTheme.colorScheme
+    val inks = AkaTheme.inks
     val problem = sftpNameProblem(value.text)
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            OutlinedTextField(
-                value = value,
-                onValueChange = { value = it },
-                label = { Text("Name") },
-                singleLine = true,
-                // An empty field is no mistake yet.
-                isError = problem != null && value.text.isNotEmpty(),
-                supportingText = { if (problem != null && value.text.isNotEmpty()) Text(problem) },
-                keyboardOptions = KeyboardOptions(autoCorrect = false, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { if (problem == null) onConfirm(value.text) }),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(focus),
-            )
-        },
+    AkaDialog(
+        title = title,
+        onDismiss = onDismiss,
         confirmButton = {
             AkaButton(text = confirm, onClick = { onConfirm(value.text) }, enabled = problem == null)
         },
         dismissButton = {
             AkaButton(text = "Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY)
         },
-    )
+        dismissOnClickOutside = false,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
+            AkaFieldLabel("Name")
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                singleLine = true,
+                // An empty field is no mistake yet.
+                isError = problem != null && value.text.isNotEmpty(),
+                supportingText = if (problem != null && value.text.isNotEmpty()) {
+                    { Text(problem) }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(autoCorrect = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (problem == null) onConfirm(value.text) }),
+                shape = MaterialTheme.shapes.small,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = inks.tile,
+                    unfocusedContainerColor = inks.tile,
+                    errorContainerColor = inks.tile,
+                    focusedBorderColor = colors.secondary,
+                    unfocusedBorderColor = inks.controlLine,
+                    cursorColor = colors.secondary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focus)
+                    .semantics { contentDescription = "Name" },
+            )
+        }
+    }
 }
 
-/** For what can't be taken back. [onDecline] is the second button; [onDismiss] also Back and a tap outside. */
+/** For what can't be taken back. */
 @Composable
 private fun SftpConfirmDialog(
     title: String,
@@ -1356,24 +1375,15 @@ private fun SftpConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
     dismiss: String = "Cancel",
-    onDecline: () -> Unit = onDismiss,
 ) {
-    val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { Text(text) },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                shape = MaterialTheme.shapes.small,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
-                modifier = Modifier.heightIn(min = AkaSpacing.touch),
-            ) { Text(confirm) }
-        },
-        dismissButton = {
-            AkaButton(text = dismiss, onClick = onDecline, kind = AkaButtonKind.SECONDARY)
-        },
+    AkaConfirmDialog(
+        title = title,
+        text = text,
+        confirmLabel = confirm,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
+        dismissLabel = dismiss,
+        destructive = true,
     )
 }
 

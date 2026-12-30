@@ -53,7 +53,6 @@ import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaFormDialog
-import com.ivarna.akassh.ui.components.aka.AkaMenu as SharedAkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaPickerField
 import com.ivarna.akassh.ui.components.aka.AkaPickerOption
 import com.ivarna.akassh.ui.components.aka.AkaSegments
@@ -442,44 +441,3 @@ private fun AdvancedHeader(isOpen: Boolean, onToggle: () -> Unit) {
         )
     }
 }
-
-internal typealias PickerOption<T> = AkaPickerOption<T>
-
-@Composable
-internal fun <T> ChoiceTiles(
-    label: String,
-    options: List<Pair<T, String>>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier,
-) = AkaSegments(
-    options = options.map { it.first },
-    selected = selected,
-    onSelect = onSelect,
-    label = { value -> options.first { it.first == value }.second },
-    modifier = modifier,
-    title = label,
-)
-
-@Composable
-internal fun <T> PickerField(
-    label: String,
-    value: String,
-    options: List<PickerOption<T>>,
-    onPick: (T) -> Unit,
-    modifier: Modifier = Modifier,
-    hint: String? = null,
-    error: String? = null,
-) = AkaPickerField(
-    label = label,
-    value = value,
-    options = options,
-    onPick = onPick,
-    modifier = modifier,
-    hint = hint,
-    error = error,
-)
-
-@Composable
-internal fun AkaMenu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) =
-    SharedAkaMenu(expanded = expanded, onDismiss = onDismiss) { content() }

@@ -349,4 +349,78 @@ class UiHelpersTest {
         )
         assertEquals(listOf("persist:primary db", "persist-inactive"), events)
     }
+
+    // ARCH-006
+
+    @Test
+    fun uiPrimitives_noRawAlertDialogOrDropdownMenuOutsideAka_andNoLegacyAliasWrappers() {
+        val mainRoot = File("src/main/kotlin/com/ivarna/akassh")
+        val akaPrefix = "src/main/kotlin/com/ivarna/akassh/ui/components/aka/"
+        val rawAlertDialog = Regex("""\bAlertDialog\s*\(""")
+        val rawDropdownMenu = Regex("""\bDropdownMenu\s*\(""")
+        val shadowAkaMenuDecl = Regex("""\bfun\s+AkaMenu\b""")
+        val removedAliases = Regex(
+            """\b(PromptDialog|DestructiveButton|LabeledField|PickerOption|ChoiceTiles|PickerField|SettingsPageConfirmDialog|SharedAkaMenu)\b""",
+        )
+
+        val rawDialogOffenders = mutableListOf<String>()
+        val rawMenuOffenders = mutableListOf<String>()
+        val aliasOffenders = mutableListOf<String>()
+
+        mainRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .forEach { file ->
+                val normalized = file.path.replace('\\', '/')
+                val inAka = normalized.contains(akaPrefix)
+                file.readLines().forEachIndexed { idx, line ->
+                    val location = "$normalized:${idx + 1}"
+                    if (!inAka && rawAlertDialog.containsMatchIn(line)) {
+                        rawDialogOffenders += "$location: ${line.trim()}"
+                    }
+                    if (!inAka && rawDropdownMenu.containsMatchIn(line)) {
+                        rawMenuOffenders += "$location: ${line.trim()}"
+                    }
+                    if (!inAka && shadowAkaMenuDecl.containsMatchIn(line)) {
+                        aliasOffenders += "$location: ${line.trim()}"
+                    }
+                    removedAliases.find(line)?.let { match ->
+                        aliasOffenders += "$location: ${match.value}"
+                    }
+                }
+            }
+
+        assertEquals(
+            "Screens and components outside ui/components/aka/ must use AkaDialog/AkaConfirmDialog instead of raw AlertDialog",
+            emptyList<String>(),
+            rawDialogOffenders,
+        )
+        assertEquals(
+            "Screens and components outside ui/components/aka/ must use ui.components.aka.AkaMenu instead of raw DropdownMenu",
+            emptyList<String>(),
+            rawMenuOffenders,
+        )
+        assertEquals(
+            "Removed legacy UI alias wrappers must not remain in main source",
+            emptyList<String>(),
+            aliasOffenders,
+        )
+
+        val sftpSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/SftpScreen.kt").readText()
+        val nameDialogBody = sftpSrc.substringAfter("private fun SftpNameDialog(")
+            .substringBefore("private fun SftpConfirmDialog(")
+        assertTrue(
+            "SftpNameDialog must use AkaDialog",
+            nameDialogBody.contains("AkaDialog("),
+        )
+        assertTrue(
+            "SftpNameDialog must disable outside-click dismissal so typed names aren't lost",
+            nameDialogBody.contains("dismissOnClickOutside = false"),
+        )
+        val confirmDialogBody = sftpSrc.substringAfter("private fun SftpConfirmDialog(")
+            .substringBefore("private fun SftpPreviewDialog(")
+        assertTrue(
+            "SftpConfirmDialog must delegate to AkaConfirmDialog (scrollable AkaDialog + AkaDestructiveButton)",
+            confirmDialogBody.contains("AkaConfirmDialog("),
+        )
+    }
 }

@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
@@ -82,7 +83,7 @@ fun KnownHostsScreen(
     }
 
     removing?.let { entry ->
-        SettingsPageConfirmDialog(
+        AkaConfirmDialog(
             title = "Remove this host key?",
             text = "The next connection to ${entry.hostKeyId} asks you to check its fingerprint again.",
             confirmLabel = "Remove",
@@ -94,7 +95,7 @@ fun KnownHostsScreen(
         )
     }
     if (isClearing) {
-        SettingsPageConfirmDialog(
+        AkaConfirmDialog(
             title = "Remove all host keys?",
             text = "Every server asks you to check its fingerprint again on the next connection.",
             confirmLabel = "Remove all",
