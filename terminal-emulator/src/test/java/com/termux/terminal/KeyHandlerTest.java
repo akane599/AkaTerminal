@@ -145,7 +145,7 @@ public class KeyHandlerTest {
         // Non-digit numpad operators.
         assertEquals("\n", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, 0, false, false));
         assertEquals("\033OM", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, 0, false, true));
-        assertEquals("\033O;2M", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_SHIFT, false, true));
+        assertEquals("\033O2M", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_SHIFT, false, true));
         assertEquals("*", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_MULTIPLY, 0, false, false));
         assertEquals("\033Oj", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_MULTIPLY, 0, false, true));
         assertEquals("+", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ADD, 0, false, false));
@@ -204,6 +204,28 @@ public class KeyHandlerTest {
         assertEquals("\033[A", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_8, 0, false, false));
         assertEquals("\033OA", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_8, 0, true, false));
         assertEquals("\033[5~", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_9, 0, false, false));
+    }
+
+    @Test
+    public void pageKeys_carryModifiers() {
+        int[][] upAndDown = {
+            {KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN},
+            {KeyEvent.KEYCODE_NUMPAD_9, KeyEvent.KEYCODE_NUMPAD_3},
+        };
+        for (int[] keys : upAndDown) {
+            assertEquals("\033[5;5~", KeyHandler.getCode(keys[0], KEYMOD_CTRL, false, false));
+            assertEquals("\033[5;3~", KeyHandler.getCode(keys[0], KEYMOD_ALT, false, false));
+            assertEquals("\033[6;5~", KeyHandler.getCode(keys[1], KEYMOD_CTRL, false, false));
+            assertEquals("\033[6;3~", KeyHandler.getCode(keys[1], KEYMOD_ALT, false, false));
+        }
+    }
+
+    @Test
+    public void applicationKeypadKeys_carryModifiersWithoutSemicolon() {
+        assertEquals("\033O5k", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ADD, KEYMOD_CTRL, false, true));
+        assertEquals("\033O3M", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_ALT, false, true));
+        assertEquals("\033O5y", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_9, KEYMOD_NUM_LOCK | KEYMOD_CTRL, false, true));
+        assertEquals("\033O5n", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_NUM_LOCK | KEYMOD_CTRL, false, true));
     }
 
     @Test

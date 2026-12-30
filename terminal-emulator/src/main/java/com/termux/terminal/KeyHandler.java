@@ -227,9 +227,9 @@ public final class KeyHandler {
                 return transformForModifiers("\033[3", keyMode, '~');
 
             case KEYCODE_PAGE_UP:
-                return "\033[5~";
+                return transformForModifiers("\033[5", keyMode, '~');
             case KEYCODE_PAGE_DOWN:
-                return "\033[6~";
+                return transformForModifiers("\033[6", keyMode, '~');
             case KEYCODE_DEL:
                 String prefix = ((keyMode & KEYMOD_ALT) == 0) ? "" : "\033";
                 // Just do what xterm and gnome-terminal does:
@@ -260,7 +260,7 @@ public final class KeyHandler {
                 return ",";
             case KEYCODE_NUMPAD_DOT:
                 if (numLockOn) {
-                    return keypadApplication ? "\033On" : ".";
+                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'n') : ".";
                 } else {
                     // DELETE
                     return transformForModifiers("\033[3", keyMode, '~');
@@ -295,7 +295,7 @@ public final class KeyHandler {
                     return keypadApplication ? transformForModifiers("\033O", keyMode, 's') : "3";
                 } else {
                     // PGDN
-                    return "\033[6~";
+                    return transformForModifiers("\033[6", keyMode, '~');
                 }
             case KEYCODE_NUMPAD_4:
                 if (numLockOn) {
@@ -332,7 +332,7 @@ public final class KeyHandler {
                     return keypadApplication ? transformForModifiers("\033O", keyMode, 'y') : "9";
                 } else {
                     // PGUP
-                    return "\033[5~";
+                    return transformForModifiers("\033[5", keyMode, '~');
                 }
             case KEYCODE_NUMPAD_EQUALS:
                 return keypadApplication ? transformForModifiers("\033O", keyMode, 'X') : "=";
@@ -368,6 +368,7 @@ public final class KeyHandler {
             default:
                 return start + lastChar;
         }
-        return start + (";" + modifier) + lastChar;
+        // The modifier is a second parameter after a CSI number, but the only one after SS3.
+        return start + (start.endsWith("O") ? "" : ";") + modifier + lastChar;
     }
 }
