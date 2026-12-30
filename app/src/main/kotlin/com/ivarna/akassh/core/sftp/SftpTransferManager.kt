@@ -180,8 +180,8 @@ class SftpTransferManager internal constructor(
             var isWritten = false
             var isComplete = false
             try {
-                trackActiveTransfer {
-                    withTransferSession(openSession) { session ->
+                withTransferSession(openSession) { session ->
+                    trackActiveTransfer {
                         openOutput().use { output ->
                             isWritten = true
                             session.download(remotePath, output, reporter::report)
