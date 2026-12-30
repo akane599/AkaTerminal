@@ -51,6 +51,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "SessionRegistry"
 
@@ -141,6 +142,8 @@ data class ManagedSession(
     internal val pasteDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
     /** Held for a whole paste: where one suspends, the dispatcher alone would let the next one in. */
     internal val pasteMutex: Mutex = Mutex(),
+    /** Pastes that are waiting for another app to deliver the copied file. */
+    internal val pendingFiles: AtomicInteger = AtomicInteger(),
 ) {
     internal val isDisconnected: Boolean get() = connectionState == SessionConnectionState.DISCONNECTED
 
@@ -345,15 +348,28 @@ class SessionRegistry internal constructor(
         if (text.isEmpty()) return false
         val managed = sessions.value.firstOrNull { it.id == sessionId } ?: return false
         if (managed.isDisconnected || managed.connectionState == SessionConnectionState.CONNECTING) return false
-        launchPaste(managed) { deliverComposedInput(managed.session, text, pressEnter, enterDelayMs) }
+        launchPaste(managed, R.string.terminal_send_overtaken) {
+            deliverComposedInput(managed.session, text, pressEnter, enterDelayMs)
+        }
         return true
     }
 
-    /** Runs [paste] once everything pasted or composed for the tab before it is through. */
-    private fun launchPaste(managed: ManagedSession, paste: suspend () -> Unit) {
-        scope.launch(managed.pasteDispatcher) {
+    /**
+     * Runs [paste] once everything pasted or composed for the tab before it is through. If that includes a file that
+     * another app has yet to deliver and the terminal gets other input meanwhile, it shows [ifOvertaken] instead.
+     */
+    private fun launchPaste(managed: ManagedSession, @StringRes ifOvertaken: Int, paste: suspend () -> Unit): Job {
+        val inputBefore = managed.session.userInputCount
+        val waitsForFile = managed.pendingFiles.get() > 0
+        return scope.launch(managed.pasteDispatcher) {
             try {
-                managed.pasteMutex.withLock { paste() }
+                managed.pasteMutex.withLock {
+                    if (waitsForFile && managed.session.userInputCount != inputBefore) {
+                        appContext?.let { toast(it, ifOvertaken) }
+                    } else {
+                        paste()
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: RuntimeException) {
@@ -610,18 +626,21 @@ class SessionRegistry internal constructor(
                 return
             }
             if (file != null) {
-                val typingBefore = session.typingCount
-                launchPaste(managed) {
+                val inputBefore = session.userInputCount
+                launchPaste(managed, R.string.terminal_paste_overtaken) {
                     val read = readClip(ctx, file)
                     when {
                         read == null -> toast(ctx, R.string.terminal_paste_failed)
                         // It would land behind what was meant to follow it, perhaps in another program.
-                        session.typingCount != typingBefore -> toast(ctx, R.string.terminal_paste_overtaken)
+                        session.userInputCount != inputBefore -> toast(ctx, R.string.terminal_paste_overtaken)
                         read.isNotEmpty() -> session.emulator?.paste(read)
                     }
+                }.also { job ->
+                    managed.pendingFiles.incrementAndGet()
+                    job.invokeOnCompletion { managed.pendingFiles.decrementAndGet() }
                 }
             } else if (!text.isNullOrEmpty()) {
-                launchPaste(managed) { session.emulator?.paste(text) }
+                launchPaste(managed, R.string.terminal_paste_overtaken) { session.emulator?.paste(text) }
             }
         }
 

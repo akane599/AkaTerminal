@@ -229,7 +229,7 @@ class SessionRegistryInputTest {
         val answer = CountDownLatch(1)
         setClipFromProvider("from a file", answer)
         tab.session.onPasteTextFromClipboard()
-        tab.session.noteTyping()
+        tab.session.noteUserInput()
         tab.session.write("\r")
         awaitTrue { shell.received == "<CR>" }
 
@@ -238,6 +238,40 @@ class SessionRegistryInputTest {
 
         assertEquals(ctx.getString(R.string.terminal_paste_overtaken), ShadowToast.getTextOfLatestToast())
         assertEquals("<CR>", shell.received)
+    }
+
+    /** What was sent or pasted after the file waits for it, so typing overtakes that as well. */
+    @Test
+    fun whatWaitsBehindAFile_isDroppedIfTheUserTypedMeanwhile() {
+        val answer = CountDownLatch(1)
+        setClipFromProvider("from a file", answer)
+        tab.session.onPasteTextFromClipboard()
+        assertTrue(registry.sendComposedInput(tab.id, "y"))
+        setClip(ClipData.newPlainText("clip", "SECOND"))
+        tab.session.onPasteTextFromClipboard()
+        tab.session.noteUserInput()
+        tab.session.write("rm -i *\r")
+        awaitTrue { shell.received == "rm -i *<CR>" }
+
+        answer.countDown()
+        awaitTrue { ShadowToast.shownToastCount() == 3 }
+
+        assertTrue(ShadowToast.showedToast(ctx.getString(R.string.terminal_send_overtaken)))
+        assertEquals("rm -i *<CR>", shell.received)
+        // Nothing waits any more: typing does not stop a paste.
+        tab.session.onPasteTextFromClipboard()
+        tab.session.noteUserInput()
+        awaitTrue { shell.received == "rm -i *<CR>SECOND" }
+    }
+
+    @Test
+    fun whatWaitsBehindAFile_followsItInOrder() {
+        val answer = CountDownLatch(1)
+        setClipFromProvider("from a file", answer)
+        tab.session.onPasteTextFromClipboard()
+        assertTrue(registry.sendComposedInput(tab.id, " and more"))
+        answer.countDown()
+        awaitTrue { shell.received == "from a file and more<CR>" }
     }
 
     @Test

@@ -349,19 +349,34 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun touchesThatReachTheProgram_areCountedAsInput() {
+        val withMouse = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+        tap(withMouse)
+        assertNotEquals("the tap may have moved the cursor", 0, withMouse.currentSession.userInputCount)
+
+        val alternateScreen = createViewInWindow("\u001b[?1049h")
+        flick(alternateScreen)
+        assertNotEquals("arrow keys moved the cursor", 0, alternateScreen.currentSession.userInputCount)
+
+        val shell = createViewInWindow((1..100).joinToString("") { "line-$it\r\n" })
+        flick(shell)
+        assertEquals("scrolling back sends nothing", 0, shell.currentSession.userInputCount)
+    }
+
+    @Test
     fun typingIsCounted_pastingIsNot() {
         val view = createViewInWindow("$ ")
         setClipboard("PASTED")
         val session = view.currentSession
-        assertEquals(0, session.typingCount)
+        assertEquals(0, session.userInputCount)
 
         view.pasteFromClipboard()
-        assertEquals(0, session.typingCount)
+        assertEquals(0, session.userInputCount)
 
         view.inputCodePoint('x'.code, false, false)
-        assertEquals(1, session.typingCount)
+        assertEquals(1, session.userInputCount)
         view.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-        assertEquals(2, session.typingCount)
+        assertEquals(2, session.userInputCount)
     }
 
     @Test

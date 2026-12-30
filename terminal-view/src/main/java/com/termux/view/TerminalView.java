@@ -576,7 +576,7 @@ public final class TerminalView extends View {
      * scroll steps, which must leave the viewport where it is.
      */
     private void beforeUserInput() {
-        mTermSession.noteTyping();
+        mTermSession.noteUserInput();
         scrollToBottom();
     }
 
@@ -702,6 +702,7 @@ public final class TerminalView extends View {
                 mMouseScrollStartY = y;
             }
         }
+        mTermSession.noteUserInput();
         mEmulator.sendMouseEvent(button, x, y, pressed);
     }
 
@@ -718,7 +719,10 @@ public final class TerminalView extends View {
                 // is for user input and aborts the fling this may be a step of.
                 String code = KeyHandler.getCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0,
                     mEmulator.isCursorKeysApplicationMode(), mEmulator.isKeypadApplicationMode());
-                if (code != null) mTermSession.write(code);
+                if (code != null) {
+                    mTermSession.noteUserInput();
+                    mTermSession.write(code);
+                }
             } else {
                 mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
                 notifyTopRowChangedIfNeeded();

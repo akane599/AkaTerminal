@@ -103,7 +103,7 @@ public final class TerminalSession extends TerminalOutput {
     /** Main thread only. Tracks deferred repaints while DECSET 2026 synchronized output is active. */
     private boolean mPendingSyncUpdate;
     /** Written on the main thread only. */
-    private volatile int mTypingCount;
+    private volatile int mUserInputCount;
 
     private boolean mSyncFlushScheduled;
     private final Runnable mSyncFlush = this::flushSynchronizedUpdate;
@@ -294,14 +294,14 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
-    /** AkaTerminal: the user typed something. On the main thread, before it is written. */
-    public void noteTyping() {
-        mTypingCount++;
+    /** AkaTerminal: typing, a tap or a scroll goes to the program. On the main thread, before it is written. */
+    public void noteUserInput() {
+        mUserInputCount++;
     }
 
-    /** Changes whenever the user types. A paste that had to wait can tell by it that it would come too late. */
-    public int getTypingCount() {
-        return mTypingCount;
+    /** Changes with every input of the user. A paste that had to wait can tell by it that it would come too late. */
+    public int getUserInputCount() {
+        return mUserInputCount;
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
