@@ -7,7 +7,10 @@ import com.ivarna.akassh.core.vault.KeyAlgorithm
 import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.core.vault.SshKeyManager
 import com.ivarna.akassh.core.vault.SshKeyRecord
+import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
+import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSchException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -248,10 +251,46 @@ class JschDialerSecurityTest {
         }
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun midSessionRekey_whileVaultLocked_keepsSessionAlive() = runBlocking {
+        val server = startSshd("rekey-locked", userKey.publicKeyOpenSsh, extraConfig = "RekeyLimit default 1")
+        val profile = profileFor("rekey-locked", server.port, userKey.id)
+        val lookup = mapLookup(listOf(profile), listOf(userKey))
+        val vault = VaultRepository(
+            File(temp.root, "rekey-vault.enc"),
+            SoftwareAesGcmVaultCipher(ByteArray(32) { 13 }),
+        ).also { it.unlock() }
+        val dialer = JschDialer(HostKeyVerifier(vault))
+
+        val link = dialer.dial(profile, lookup, FakeInteraction(trust = true), SshConnectOptions(), via = null)
+        try {
+            assertTrue(link.isConnected)
+            vault.lock()
+
+            // Trigger both client-initiated rekey and wait past server RekeyLimit default 1s.
+            link.session.rekey()
+            Thread.sleep(2_200)
+
+            assertTrue("session must remain connected after mid-session rekey while vault is locked", link.isConnected)
+            val exec = link.session.openChannel("exec") as ChannelExec
+            try {
+                exec.setCommand("true")
+                exec.connect(5_000)
+                awaitTrue { exec.isClosed }
+                assertEquals(0, exec.exitStatus)
+            } finally {
+                exec.disconnect()
+            }
+        } finally {
+            link.disconnect()
+        }
+    }
+
     private fun startSshd(
         label: String,
         authorizedPublicKey: String,
         hostKeyPem: String = SshKeyManager.generateKey("$label-host", KeyAlgorithm.ED25519).privateKeyPem,
+        extraConfig: String = "",
     ): TestSshd {
         val dir = temp.newFolder(label)
         val hostKeyFile = File(dir, "host_key").apply {
@@ -264,15 +303,16 @@ class JschDialerSecurityTest {
         val port = ServerSocket(0).use { it.localPort }
         val configFile = File(dir, "sshd_config").apply {
             writeText(
-                """
-                ListenAddress 127.0.0.1:$port
-                HostKey $hostKeyFile
-                AuthorizedKeysFile $authorizedFile
-                AllowTcpForwarding yes
-                PidFile none
-                StrictModes no
-                UsePAM no
-                """.trimIndent() + "\n",
+                buildString {
+                    appendLine("ListenAddress 127.0.0.1:$port")
+                    appendLine("HostKey $hostKeyFile")
+                    appendLine("AuthorizedKeysFile $authorizedFile")
+                    appendLine("AllowTcpForwarding yes")
+                    appendLine("PidFile none")
+                    appendLine("StrictModes no")
+                    appendLine("UsePAM no")
+                    if (extraConfig.isNotBlank()) appendLine(extraConfig)
+                },
             )
         }
         val logFile = File(dir, "sshd.log")

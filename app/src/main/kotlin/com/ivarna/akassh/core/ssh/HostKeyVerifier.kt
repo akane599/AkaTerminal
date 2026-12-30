@@ -104,9 +104,30 @@ internal class TofuHostKeyRepository(
     private val interaction: SshInteraction,
 ) : HostKeyRepository {
 
+    private class VerifiedKey(val blob: ByteArray, val hostKey: HostKey?)
+
+    @Volatile
+    private var verifiedKey: VerifiedKey? = null
+
     override fun check(host: String?, key: ByteArray): Int {
+        verifiedKey?.let { cached ->
+            return if (cached.blob.contentEquals(key)) HostKeyRepository.OK else HostKeyRepository.CHANGED
+        }
         val outcome = runBlocking {
             verifier.verify(hostname, port, keyTypeFromBlob(key), key, interaction)
+        }
+        if (outcome.isAllowed) {
+            val copy = key.copyOf()
+            val hostKey = try {
+                HostKey(canonicalHostKeyId(hostname, port), copy.copyOf())
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: IndexOutOfBoundsException) {
+                null
+            } catch (_: JSchException) {
+                null
+            }
+            verifiedKey = VerifiedKey(copy, hostKey)
         }
         return when (outcome) {
             TrustOutcome.TRUSTED, TrustOutcome.NEW_ACCEPTED, TrustOutcome.CHANGED_ACCEPTED -> HostKeyRepository.OK
@@ -117,10 +138,16 @@ internal class TofuHostKeyRepository(
 
     /**
      * JSch asks the server for the types listed here first, so a host with several keys keeps
-     * presenting the one that is already trusted.
+     * presenting the one that is already trusted. Once this session's key is verified, rekeying
+     * serves the cached public key so locking the vault in the background does not drop live sessions.
      */
-    override fun getHostKey(host: String?, type: String?): Array<HostKey> =
-        verifier.knownKeys(hostname, port).filter { type == null || it.type == type }.toTypedArray()
+    override fun getHostKey(host: String?, type: String?): Array<HostKey> {
+        verifiedKey?.let { cached ->
+            val hostKey = cached.hostKey ?: return emptyArray()
+            return if (type == null || hostKey.type == type) arrayOf(hostKey) else emptyArray()
+        }
+        return verifier.knownKeys(hostname, port).filter { type == null || it.type == type }.toTypedArray()
+    }
 
     override fun getHostKey(): Array<HostKey> = getHostKey(null, null)
 

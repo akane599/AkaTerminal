@@ -4,6 +4,7 @@ import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
 import com.ivarna.akassh.core.vault.VaultCipher
 import com.ivarna.akassh.core.vault.VaultCryptoException
+import com.ivarna.akassh.core.vault.VaultLockedException
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import com.jcraft.jsch.HostKeyRepository
@@ -255,6 +256,33 @@ class HostKeyVerifierTest {
 
         assertEquals(listOf("ssh-ed25519"), repository.getHostKey("example.com:22", null).map { it.type })
         assertEquals(0, repository.getHostKey("example.com:22", "ssh-rsa").size)
+    }
+
+    @Test
+    fun repository_midSessionRekey_usesCachedVerifiedKeyWhenVaultLocked_andRejectsChangedKey() = runBlocking {
+        val vault = VaultRepository(
+            File(folder.root, "rekey-lock-vault.enc"),
+            SoftwareAesGcmVaultCipher(ByteArray(32) { 11 }),
+        ).also { it.unlock() }
+        val vaultVerifier = HostKeyVerifier(vault, now = { 1234L })
+        val vaultInteraction = FakeInteraction(trust = true)
+        val repository = TofuHostKeyRepository(vaultVerifier, "example.com", 22, vaultInteraction)
+
+        assertEquals(HostKeyRepository.OK, repository.check("example.com:22", firstKey))
+
+        vault.lock()
+
+        val rekeyKeys = repository.getHostKey("example.com:22", null)
+        assertEquals(listOf("ssh-ed25519"), rekeyKeys.map { it.type })
+        assertEquals(0, repository.getHostKey("example.com:22", "ssh-rsa").size)
+        assertEquals(HostKeyRepository.OK, repository.check("example.com:22", firstKey))
+        assertEquals(HostKeyRepository.CHANGED, repository.check("example.com:22", secondKey))
+
+        // Fresh connections must still fail closed when the vault is locked.
+        val freshRepository = TofuHostKeyRepository(vaultVerifier, "example.com", 22, vaultInteraction)
+        assertThrows(VaultLockedException::class.java) { freshRepository.getHostKey("example.com:22", null) }
+        assertThrows(VaultLockedException::class.java) { freshRepository.check("example.com:22", firstKey) }
+        Unit
     }
 
     @Test
