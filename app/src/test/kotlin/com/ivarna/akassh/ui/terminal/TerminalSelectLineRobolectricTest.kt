@@ -102,6 +102,19 @@ class TerminalSelectLineRobolectricTest {
     }
 
     @Test
+    fun selectionStaysOnItsTextWhileOutputScrolls() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = "a\r\nb\r\nhello x\r\nd\r\n")
+        view.onScreenUpdated()
+        val controller = startSelectionAtRow(view, row = 2, col = 1)
+        assertEquals("hello", controller.selectedText)
+
+        append(view, "e\r\nf\r\n")
+
+        assertTrue(controller.isActive)
+        assertEquals("hello", controller.selectedText)
+    }
+
+    @Test
     fun selectionEndsOnTabSwitch() {
         val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
         view.onScreenUpdated()
