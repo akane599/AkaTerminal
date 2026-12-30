@@ -32,6 +32,23 @@ object TerminalLinks {
             .distinct()
             .toList()
 
+    /** Up to [limit] most recent distinct links in [text], newest first. */
+    fun findRecent(text: String, limit: Int): List<String> {
+        if (limit <= 0) return emptyList()
+        val recent = LinkedHashSet<String>(minOf(limit + 1, 256))
+        for (match in CANDIDATE.findAll(text)) {
+            val url = clean(match.value) ?: continue
+            recent.remove(url)
+            recent.add(url)
+            if (recent.size > limit) {
+                val oldest = recent.iterator()
+                oldest.next()
+                oldest.remove()
+            }
+        }
+        return recent.toList().asReversed()
+    }
+
     /**
      * The URI to hand to the browser: bare `www.` links get `https://`, and the scheme is
      * lowercased because Android matches intent schemes case-sensitively (`HTTPS://` finds no app).

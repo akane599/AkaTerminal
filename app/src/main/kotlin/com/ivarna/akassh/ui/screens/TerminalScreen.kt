@@ -42,6 +42,8 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CornerSize
@@ -144,7 +146,10 @@ import com.ivarna.akassh.ui.theme.TerminalBackground
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /** Drawer sheet width cap, so the scrim stays visible (and tappable) on a phone. */
@@ -211,6 +216,7 @@ fun TerminalScreen(
     val style = remember { AppliedTerminalStyle() }
     // Links listed by the clipboard menu's "Open a link…"; null = dialog closed.
     var linkChoices by remember { mutableStateOf<List<String>?>(null) }
+    var linksJob by remember { mutableStateOf<Job?>(null) }
     // Single link tapped in the terminal awaiting user confirmation; null = dialog closed.
     var pendingLink by remember { mutableStateOf<String?>(null) }
 
@@ -253,11 +259,21 @@ fun TerminalScreen(
     }
 
     fun showLinks(view: TerminalView?) {
-        val links = TerminalClipboard.links(view)
-        if (links.isEmpty()) {
+        val snapshot = TerminalClipboard.visibleTranscript(view)
+        if (snapshot.isNullOrEmpty()) {
             Toast.makeText(context, R.string.terminal_links_empty, Toast.LENGTH_SHORT).show()
-        } else {
-            linkChoices = links
+            return
+        }
+        linksJob?.cancel()
+        linksJob = scope.launch {
+            val links = withContext(Dispatchers.Default) {
+                TerminalClipboard.linksFromTranscript(snapshot)
+            }
+            if (links.isEmpty()) {
+                Toast.makeText(context, R.string.terminal_links_empty, Toast.LENGTH_SHORT).show()
+            } else {
+                linkChoices = links
+            }
         }
     }
 
@@ -412,7 +428,7 @@ fun TerminalScreen(
             links = links,
             onOpen = { url ->
                 linkChoices = null
-                TerminalClipboard.openLink(context, url)
+                pendingLink = url
             },
             onCopy = { url ->
                 linkChoices = null
@@ -1175,7 +1191,7 @@ internal fun TerminalEmptyState(onOpenHosts: () -> Unit, modifier: Modifier = Mo
     }
 }
 
-/** Links found in the session's output, newest first: tap opens one in the browser, long-press copies it. */
+/** Links found in the session's output, newest first: tap confirms before opening, long-press copies. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TerminalLinksDialog(
@@ -1197,8 +1213,13 @@ internal fun TerminalLinksDialog(
                     color = colors.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = AkaSpacing.sm),
                 )
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    links.forEach { url ->
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = 360.dp),
+                ) {
+                    items(links, key = { it }) { url ->
                         val openLabel = stringResource(R.string.terminal_link_open, url)
                         Row(
                             modifier = Modifier

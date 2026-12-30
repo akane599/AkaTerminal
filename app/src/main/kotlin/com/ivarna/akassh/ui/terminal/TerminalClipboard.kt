@@ -11,8 +11,10 @@ import android.view.MotionEvent
 import android.widget.Toast
 import com.ivarna.akassh.R
 import com.termux.terminal.TerminalBuffer
+import com.termux.terminal.TerminalRow
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TextStyle
+import com.termux.terminal.WcWidth
 import com.termux.view.TerminalView
 
 /** What a Paste request did, so the caller can say why nothing happened. */
@@ -79,19 +81,57 @@ object TerminalClipboard {
         }
     }
 
+    /** Maximum distinct recent links shown by "Open a link…". */
+    internal const val MAX_LINKS = 200
+
     /** The whole scrollback plus screen of [view]'s session, trailing blank lines trimmed. */
     fun transcript(view: TerminalView?): String? =
         runCatching { view?.currentSession?.emulator?.screen?.transcriptText?.trimEnd() }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
 
-    /** Links in the session's output, newest first; wrapped lines are joined before matching. */
-    fun links(view: TerminalView?): List<String> {
-        val text = runCatching {
-            view?.currentSession?.emulator?.screen?.transcriptTextWithFullLinesJoined
-        }.getOrNull() ?: return emptyList()
-        return TerminalLinks.findAll(text).asReversed()
+    /** Zero-allocation check for whether [view]'s terminal buffer contains any non-whitespace text. */
+    internal fun hasTranscript(view: TerminalView?): Boolean = runCatching {
+        val screen = view?.currentSession?.emulator?.screen ?: return false
+        hasTranscript(screen)
+    }.getOrDefault(false)
+
+    internal fun hasTranscript(screen: TerminalBuffer): Boolean {
+        val activeTranscript = screen.activeTranscriptRows
+        val screenRows = screen.activeRows - activeTranscript
+        for (row in (screenRows - 1) downTo -activeTranscript) {
+            val line = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row))
+            val text = line.mText
+            val used = line.spaceUsed
+            for (i in 0 until used) {
+                if (!text[i].isWhitespace()) return true
+            }
+        }
+        return false
     }
+
+    /**
+     * Snapshots [view]'s scrollback + screen with wrapped/full lines joined and SGR 8 invisible
+     * cells replaced by `' '`. Must run on the main thread (owner of [TerminalBuffer]); pass the
+     * snapshot to [linksFromTranscript] on a background dispatcher.
+     */
+    internal fun visibleTranscript(view: TerminalView?): String? = runCatching {
+        val screen = view?.currentSession?.emulator?.screen ?: return null
+        visibleTranscriptWithFullLinesJoined(screen)
+    }.getOrNull()
+
+    /** Extracts up to [limit] most recent distinct links from [text], newest first. Safe off main thread. */
+    internal fun linksFromTranscript(text: String, limit: Int = MAX_LINKS): List<String> =
+        TerminalLinks.findRecent(text, limit)
+
+    /** Links in the session's visible output, newest first (capped at [MAX_LINKS]). */
+    fun links(view: TerminalView?): List<String> {
+        val text = visibleTranscript(view) ?: return emptyList()
+        return linksFromTranscript(text)
+    }
+
+    internal fun links(screen: TerminalBuffer, limit: Int = MAX_LINKS): List<String> =
+        linksFromTranscript(visibleTranscriptWithFullLinesJoined(screen), limit)
 
     /** The link under a tap, if any (see the [linkAt] overload for the cell rules). */
     fun linkAt(view: TerminalView, event: MotionEvent): String? = runCatching {
@@ -104,17 +144,163 @@ object TerminalClipboard {
      * The link in the word at [column], [row] of [screen]; [row] is relative to the scroll, as
      * TerminalView reports it (negative in the scrollback). The word spans every row of a
      * soft-wrapped line, also rows that have scrolled into the scrollback, so a long URL broken
-     * across rows opens whole whichever of its rows is tapped.
+     * across rows opens whole whichever of its rows is tapped. Any SGR 8 invisible cell is treated
+     * as a space separator so hidden text cannot trigger or alter a tapped link.
      */
     internal fun linkAt(screen: TerminalBuffer, column: Int, row: Int): String? {
-        if (isInvisibleCell(screen, column, row)) return null
-        return TerminalLinks.urlIn(screen.getWordAtLocation(column, row))
+        val word = visibleWordAtLocation(screen, column, row)
+        if (word.isEmpty()) return null
+        return TerminalLinks.urlIn(word)
     }
 
-    private fun isInvisibleCell(screen: TerminalBuffer, column: Int, row: Int): Boolean {
-        if (column < 0 || row < -screen.activeTranscriptRows) return false
-        val style = runCatching { screen.getStyleAt(row, column) }.getOrNull() ?: return false
-        return (TextStyle.decodeEffect(style) and TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) != 0
+    private fun isInvisibleStyle(style: Long): Boolean =
+        (TextStyle.decodeEffect(style) and TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) != 0
+
+    private fun appendVisibleRow(line: TerminalRow, out: StringBuilder): Int {
+        val text = line.mText
+        val spaceUsed = line.spaceUsed
+        var col = 0
+        var i = 0
+        var currentInvisible = false
+        var lastNonSpace = -1
+        while (i < spaceUsed) {
+            val cp = Character.codePointAt(text, i)
+            val charCount = Character.charCount(cp)
+            val width = WcWidth.width(cp)
+            if (width > 0) {
+                currentInvisible = isInvisibleStyle(line.getStyle(col))
+                if (currentInvisible) {
+                    out.append(' ')
+                } else {
+                    out.append(text, i, charCount)
+                    if (cp != ' '.code) lastNonSpace = out.length - 1
+                }
+                col += width
+            } else if (!currentInvisible) {
+                out.append(text, i, charCount)
+                if (cp != ' '.code) lastNonSpace = out.length - 1
+            }
+            i += charCount
+        }
+        return lastNonSpace
+    }
+
+    private fun rowJoinsNext(screen: TerminalBuffer, row: Int): Boolean {
+        val line = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row))
+        if (screen.getLineWrap(row)) return true
+        val text = line.mText
+        val spaceUsed = line.spaceUsed
+        if (spaceUsed <= 0 || text[spaceUsed - 1] == ' ') return false
+        var col = 0
+        var i = 0
+        var lastCellInvisible = false
+        while (i < spaceUsed) {
+            val cp = Character.codePointAt(text, i)
+            val width = WcWidth.width(cp)
+            if (width > 0) {
+                lastCellInvisible = isInvisibleStyle(line.getStyle(col))
+                col += width
+            }
+            i += Character.charCount(cp)
+        }
+        return !lastCellInvisible
+    }
+
+    internal fun visibleTranscriptWithFullLinesJoined(screen: TerminalBuffer): String {
+        val activeTranscript = screen.activeTranscriptRows
+        val screenRows = screen.activeRows - activeTranscript
+        val startRow = -activeTranscript
+        val endRow = screenRows - 1
+        if (startRow > endRow) return ""
+
+        val builder = StringBuilder()
+        val rowBuf = StringBuilder()
+        for (row in startRow..endRow) {
+            val line = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row))
+            val rowLineWrap = screen.getLineWrap(row)
+            rowBuf.setLength(0)
+            val lastVisibleNonSpace = appendVisibleRow(line, rowBuf)
+            val lineFillsWidth = lastVisibleNonSpace != -1 && lastVisibleNonSpace == rowBuf.length - 1
+            if (rowLineWrap) {
+                builder.append(rowBuf)
+            } else if (lastVisibleNonSpace != -1) {
+                builder.append(rowBuf, 0, lastVisibleNonSpace + 1)
+            }
+            if (!rowLineWrap && !lineFillsWidth && row < endRow) {
+                builder.append('\n')
+            }
+        }
+        return builder.toString().trim()
+    }
+
+    internal fun visibleWordAtLocation(screen: TerminalBuffer, column: Int, row: Int): String {
+        val activeTranscript = screen.activeTranscriptRows
+        val screenRows = screen.activeRows - activeTranscript
+        if (column < 0 || row < -activeTranscript || row >= screenRows) return ""
+
+        val targetLine = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row))
+        var targetFound = false
+        run {
+            val text = targetLine.mText
+            val spaceUsed = targetLine.spaceUsed
+            var col = 0
+            var i = 0
+            while (i < spaceUsed) {
+                val cp = Character.codePointAt(text, i)
+                val width = WcWidth.width(cp)
+                if (width > 0) {
+                    if (column in col until (col + width)) {
+                        if (isInvisibleStyle(targetLine.getStyle(col))) return ""
+                        targetFound = true
+                        break
+                    }
+                    col += width
+                }
+                i += Character.charCount(cp)
+            }
+        }
+        if (!targetFound) return ""
+
+        var y1 = row
+        var y2 = row
+        while (y1 > -activeTranscript && rowJoinsNext(screen, y1 - 1)) y1--
+        while (y2 < screenRows - 1 && rowJoinsNext(screen, y2)) y2++
+
+        val builder = StringBuilder()
+        var textOffset = -1
+        for (r in y1..y2) {
+            val line = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(r))
+            val text = line.mText
+            val spaceUsed = line.spaceUsed
+            var col = 0
+            var i = 0
+            var currentInvisible = false
+            while (i < spaceUsed) {
+                val cp = Character.codePointAt(text, i)
+                val charCount = Character.charCount(cp)
+                val width = WcWidth.width(cp)
+                if (width > 0) {
+                    if (r == row && column in col until (col + width)) {
+                        textOffset = builder.length
+                    }
+                    currentInvisible = isInvisibleStyle(line.getStyle(col))
+                    if (currentInvisible) {
+                        builder.append(' ')
+                    } else {
+                        builder.append(text, i, charCount)
+                    }
+                    col += width
+                } else if (!currentInvisible) {
+                    builder.append(text, i, charCount)
+                }
+                i += charCount
+            }
+        }
+        if (textOffset < 0 || textOffset >= builder.length) return ""
+        val x1 = builder.lastIndexOf(' ', textOffset)
+        val x2 = builder.indexOf(' ', textOffset).let { if (it == -1) builder.length else it }
+        if (x1 == x2) return ""
+        return builder.substring(x1 + 1, x2)
     }
 
     internal const val MAX_URI_LENGTH = TerminalLinks.MAX_URI_LENGTH
@@ -177,18 +363,18 @@ object TerminalClipboard {
                 onShowLinks()
                 true
             }
-            val output = transcript(tv)
+            val hasOutput = hasTranscript(tv)
             menu.add(R.string.terminal_menu_copy_all).apply {
-                isEnabled = output != null
+                isEnabled = hasOutput
                 setOnMenuItemClickListener {
-                    output?.let { copy(ctx, tailForShare(it), R.string.terminal_output_copied) }
+                    transcript(tv)?.let { copy(ctx, tailForShare(it), R.string.terminal_output_copied) }
                     true
                 }
             }
             menu.add(R.string.terminal_menu_share).apply {
-                isEnabled = output != null
+                isEnabled = hasOutput
                 setOnMenuItemClickListener {
-                    output?.let { share(ctx, it) }
+                    transcript(tv)?.let { share(ctx, it) }
                     true
                 }
             }

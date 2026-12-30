@@ -159,4 +159,44 @@ class TerminalClipboardTest {
             tapHandler.contains("onLinkTap(url)"),
         )
     }
+
+    @Test
+    fun terminalLinksDialog_routesOpenThroughConfirmation_usesLazyColumn_andOffloadsExtraction() {
+        val screenSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
+        val linksDialogCall = screenSrc.substringAfter("linkChoices?.let { links ->")
+            .substringBefore("pendingLink?.let { url ->")
+        assertFalse(
+            "TerminalLinksDialog.onOpen must not call TerminalClipboard.openLink directly without confirmation",
+            linksDialogCall.contains("TerminalClipboard.openLink("),
+        )
+        assertTrue(
+            "TerminalLinksDialog.onOpen must route through pendingLink (ConfirmOpenLinkDialog)",
+            linksDialogCall.contains("pendingLink = url"),
+        )
+
+        val linksDialogBody = screenSrc.substringAfter("internal fun TerminalLinksDialog(")
+            .substringBefore("internal fun ConfirmOpenLinkDialog(")
+        assertTrue(
+            "TerminalLinksDialog must render links lazily in a LazyColumn",
+            linksDialogBody.contains("LazyColumn("),
+        )
+        assertFalse(
+            "TerminalLinksDialog must not eagerly compose links with links.forEach",
+            linksDialogBody.contains("links.forEach"),
+        )
+
+        val showLinksBody = screenSrc.substringAfter("fun showLinks(")
+            .substringBefore("// By id:")
+        assertTrue(
+            "showLinks must run link extraction off the main thread on Dispatchers.Default",
+            showLinksBody.contains("Dispatchers.Default"),
+        )
+
+        val clipboardSrc = File("src/main/kotlin/com/ivarna/akassh/ui/terminal/TerminalClipboard.kt").readText()
+        val contextMenuBody = clipboardSrc.substringAfter("fun installContextMenu(")
+        assertFalse(
+            "installContextMenu must not eagerly materialize full transcript on menu creation",
+            contextMenuBody.contains("val output = transcript(tv)"),
+        )
+    }
 }
