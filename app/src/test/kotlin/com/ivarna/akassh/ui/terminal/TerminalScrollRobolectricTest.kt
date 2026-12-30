@@ -336,6 +336,19 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun menuPaste_returnsToLiveScreen() {
+        val view = createViewInWindow(lines(60))
+        setClipboard("PASTED")
+        view.topRow = -10
+
+        assertEquals(PasteResult.PASTED, TerminalClipboard.paste(view))
+        receive("PASTED\r\n")
+
+        assertEquals(1, sentCount(view, "PASTED"))
+        assertEquals(0, view.topRow)
+    }
+
+    @Test
     fun multipleKeyEvent_returnsToLiveScreen() {
         val view = createViewInWindow(lines(60))
         view.topRow = -10

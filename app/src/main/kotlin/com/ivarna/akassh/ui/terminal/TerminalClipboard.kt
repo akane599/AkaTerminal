@@ -64,10 +64,9 @@ object TerminalClipboard {
     }.getOrDefault(false)
 
     fun paste(view: TerminalView?): PasteResult {
-        val session = view?.currentSession ?: return PasteResult.NO_SESSION
+        if (view?.currentSession == null) return PasteResult.NO_SESSION
         if (!hasText(view.context)) return PasteResult.EMPTY
-        view.scrollToBottom()
-        session.onPasteTextFromClipboard()
+        view.pasteFromClipboard()
         return PasteResult.PASTED
     }
 
