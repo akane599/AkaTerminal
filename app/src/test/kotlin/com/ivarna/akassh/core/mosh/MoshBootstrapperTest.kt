@@ -143,6 +143,52 @@ class MoshBootstrapperTest {
         assertTrue(failure(3, "hello", "").endsWith("exit status 3"))
     }
 
+    /** The stderr of mosh-server 1.4.0 on a host without the locale it was started with. */
+    @Test
+    fun missingLocale_isNotReportedAsMissingServer() {
+        val stderr = """
+            mosh-server needs a UTF-8 native locale to run.
+
+            Unfortunately, the local environment (LANG=en_US.UTF-8) specifies
+            the character set "US-ASCII",
+
+            The client-supplied environment (LANG=en_US.UTF-8) specifies
+            the character set "US-ASCII".
+
+            locale: Cannot set LC_CTYPE to default locale: No such file or directory
+            locale: Cannot set LC_MESSAGES to default locale: No such file or directory
+            locale: Cannot set LC_ALL to default locale: No such file or directory
+            LANG=en_US.UTF-8
+        """.trimIndent()
+        val message = failure(1, stderr)
+        assertTrue(message, message.contains("LC_ALL=C.UTF-8 mosh-server"))
+    }
+
+    @Test
+    fun setlocaleWarning_isNotReportedAsMissingServer() {
+        val warning = "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8): No such file or directory\n"
+        val message = failure(1, warning + "bind: Address already in use\n")
+        assertTrue(message, message.endsWith(": bind: Address already in use"))
+
+        val notInstalled = failure(1, warning + "sh: 1: mosh-server: not found\n")
+        assertTrue(notInstalled, notInstalled.contains("isn't installed"))
+    }
+
+    @Test
+    fun missingConfiguredCommand_isReportedAsMissingServer() {
+        val message = failure(
+            1,
+            "bash: /home/me/bin/mosh-1.4: No such file or directory\n",
+            profile.copy(moshServerCommand = "LC_ALL=C.UTF-8 ~/bin/mosh-1.4"),
+        )
+        assertTrue(message, message.contains("isn't installed"))
+    }
+
+    private fun failure(exitCode: Int, stderr: String, of: HostProfile = profile): String =
+        assertThrows(MoshBootstrapException::class.java) {
+            bootstrap(FakeConnector(SshExecResult(exitCode, "", stderr, "192.0.2.7")), of)
+        }.message.orEmpty()
+
     @Test
     fun bootstrap_sanitizesControlSequencesAndBoundsRemoteStderr() {
         fun failure(exitCode: Int, stderr: String): String =
@@ -178,8 +224,8 @@ class MoshBootstrapperTest {
         }
     }
 
-    private fun bootstrap(connector: SshConnector) = runBlocking {
-        MoshBootstrapper.bootstrap(connector, profile, NoHosts, NoInteraction, SshConnectOptions())
+    private fun bootstrap(connector: SshConnector, of: HostProfile = profile) = runBlocking {
+        MoshBootstrapper.bootstrap(connector, of, NoHosts, NoInteraction, SshConnectOptions())
     }
 
     private class FakeConnector(private val result: SshExecResult) : SshConnector {

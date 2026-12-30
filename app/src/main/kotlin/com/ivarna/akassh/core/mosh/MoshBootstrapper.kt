@@ -104,13 +104,19 @@ object MoshBootstrapper {
 
     private fun describeFailure(profile: HostProfile, result: SshExecResult): String {
         val host = sanitizeMoshMessage(profile.hostname)
-        if (result.exitCode == COMMAND_NOT_FOUND || notFound.containsMatchIn(result.stderr)) {
-            return "mosh-server isn't installed on $host. Install the mosh package there, " +
-                "or set the path of mosh-server in the host's settings."
-        }
+        // First: what else is printed in this case ends in "No such file or directory".
         if (result.stderr.contains("UTF-8 native locale")) {
             return "mosh-server found no UTF-8 locale on $host. Install en_US.UTF-8 there, " +
                 "or set the host's mosh-server command to: LC_ALL=C.UTF-8 mosh-server"
+        }
+        // In one line with the command's name, as shells also warn of locale files that are not found.
+        val binary = profile.moshServerCommand.trim().ifEmpty { DEFAULT_SERVER_COMMAND }
+            .substringAfterLast(' ').substringAfterLast('/')
+        if (result.exitCode == COMMAND_NOT_FOUND ||
+            result.stderr.lineSequence().any { binary in it && notFound.containsMatchIn(it) }
+        ) {
+            return "mosh-server isn't installed on $host. Install the mosh package there, " +
+                "or set the path of mosh-server in the host's settings."
         }
         val detail = result.stderr.lineSequence().map(::sanitizeMoshMessage).lastOrNull(String::isNotEmpty)
         return "mosh-server didn't start on $host" +
