@@ -584,4 +584,51 @@ public class TerminalEmulatorSecurityTest {
         assertTrue(restoredMain.contains("main-0"));
         assertTrue(restoredMain.contains("main-14"));
     }
+
+    @Test
+    public void bug010_rowWrapReset_onScrollRecycleResizeAndRightEdgeClear() {
+        // 1. Alt-screen ring buffer recycling: wrapped row scrolled past buffer capacity must not stay wrapped.
+        TerminalBuffer alt = new TerminalBuffer(10, 4, 4);
+        alt.setLineWrap(0);
+        alt.scrollDownOneLine(0, 4, TextStyle.NORMAL);
+        assertFalse("Recycled row after scroll must have mLineWrap=false", alt.getLineWrap(3));
+        alt.setChar(0, 3, 'h', TextStyle.NORMAL);
+        alt.setChar(1, 3, 'i', TextStyle.NORMAL);
+        alt.scrollDownOneLine(0, 4, TextStyle.NORMAL);
+        alt.setChar(0, 3, 'b', TextStyle.NORMAL);
+        alt.setChar(1, 3, 'y', TextStyle.NORMAL);
+        alt.setChar(2, 3, 'e', TextStyle.NORMAL);
+        assertEquals("hi\nbye", alt.getSelectedText(0, 2, 10, 3));
+        int[] altCursor = new int[]{3, 3};
+        alt.resize(12, 4, 4, altCursor, TextStyle.NORMAL, true);
+        assertEquals("hi\nbye", alt.getTranscriptText());
+
+        // 2. Vertical shrink & expand fast path in TerminalBuffer.resize() calls TerminalRow.clear().
+        TerminalBuffer main = new TerminalBuffer(10, 20, 6);
+        main.setLineWrap(3);
+        int[] cursor = new int[]{0, 0};
+        main.resize(10, 3, 20, cursor, TextStyle.NORMAL, false);
+        main.resize(10, 6, 20, cursor, TextStyle.NORMAL, false);
+        assertFalse("Expanded row cleared by resize() must have mLineWrap=false", main.getLineWrap(3));
+
+        // 3. Clearing to right edge via CSI 2 J / CSI 0 K / blockSet must reset mLineWrap,
+        //    while partial clears or zero-width clears preserve it.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 6, 4, 100, new RecordingClient());
+        feed(emu, "12345678");
+        assertTrue(emu.getScreen().getLineWrap(0));
+        // Partial clear of columns 0..2 or zero-width clear at right edge does not clear mLineWrap.
+        emu.getScreen().blockSet(0, 0, 2, 1, ' ', TextStyle.NORMAL);
+        emu.getScreen().blockSet(6, 0, 0, 1, ' ', TextStyle.NORMAL);
+        assertTrue("Partial or zero-width clear must preserve mLineWrap", emu.getScreen().getLineWrap(0));
+        // CSI 0 K from col 3 to right edge clears mLineWrap.
+        feed(emu, "\u001b[1;4H\u001b[0K");
+        assertFalse("CSI 0 K clearing to right edge must clear mLineWrap", emu.getScreen().getLineWrap(0));
+
+        // Full screen clear (CSI 2 J) resets mLineWrap so subsequent lines do not glue together.
+        feed(emu, "\u001b[HabcdefXY");
+        assertTrue(emu.getScreen().getLineWrap(0));
+        feed(emu, "\u001b[2J\u001b[Hhi\r\nbye");
+        assertFalse("CSI 2 J must clear mLineWrap", emu.getScreen().getLineWrap(0));
+        assertEquals("hi\nbye", emu.getScreen().getTranscriptText());
+    }
 }
