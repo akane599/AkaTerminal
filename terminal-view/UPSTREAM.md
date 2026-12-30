@@ -1,9 +1,10 @@
-# Upstream Provenance (`:terminal-view`)
+# Upstream Provenance & Local Patches (`:terminal-view`)
 
 This Android library module vendors the Java terminal view widget from Termux
-(`terminal-view`) verbatim alongside `:terminal-emulator`, eliminating the
-mutable third-party JitPack dependency for stronger supply-chain integrity and
-F-Droid build reproducibility.
+(`terminal-view`) alongside `:terminal-emulator`, eliminating the mutable
+third-party JitPack dependency for stronger supply-chain integrity and F-Droid
+build reproducibility. Most files are verbatim; the three under *Local AkaSSH
+Patches* are not and must be merged by hand when syncing.
 
 ## Upstream Base
 
@@ -15,21 +16,38 @@ F-Droid build reproducibility.
 | Exact commit SHA | `5b657c6adf4304e5198951ce815fe0205dcac29c` |
 | License | GPL-3.0-only (GNU General Public License v3.0) |
 
-## Vendored Files (Verbatim vs `v0.118.3`)
+## Upstream Files Kept Verbatim (Unmodified vs `v0.118.3`)
 
 - `src/main/java/com/termux/view/GestureAndScaleRecognizer.java`
 - `src/main/java/com/termux/view/TerminalRenderer.java`
-- `src/main/java/com/termux/view/TerminalView.java`
 - `src/main/java/com/termux/view/TerminalViewClient.java`
 - `src/main/java/com/termux/view/textselection/CursorController.java`
-- `src/main/java/com/termux/view/textselection/TextSelectionCursorController.java`
 - `src/main/java/com/termux/view/textselection/TextSelectionHandleView.java`
 - `src/main/res/drawable/text_select_handle_left_material.xml`
 - `src/main/res/drawable/text_select_handle_right_material.xml`
-- `src/main/res/values/strings.xml`
 
 ## Local Build Adaptation
 
 - Replaced upstream Groovy `build.gradle` (JitPack / Maven publishing) and legacy `<manifest package="com.termux.view">` with Kotlin DSL `build.gradle.kts` declaring `namespace = "com.termux.view"`, `compileSdk = 36`, `minSdk = 26`, Java 17, `libs.androidx.annotation`, and `api(project(":terminal-emulator"))`.
-- Added `ACTION_SELECT_LINE` / `selectLine()` (`Line` ActionMode item in `TextSelectionCursorController.java` + `select_line_text` in `strings.xml`) to expand an active selection to the full logical soft-wrapped line without leaving selection mode.
-- Improved touch scrolling and redraw behavior in `TerminalView.java` for tmux and AI CLIs: sticky scrollback viewport during live streaming, `scrollToBottom()` on user input + `OnTopRowChangedListener`, 3-rows-per-wheel-tick mouse-tracking sensitivity, pixel-space `postOnAnimation` fling physics with cloned `MotionEvent` and immediate touch-down fling abort (without firing a spurious mouse click), and skipping cursor-blink invalidations during DECSET 2026 synchronized updates.
+
+## Local AkaSSH Patches Maintained on Top of `v0.118.3`
+
+- **`src/main/res/values/strings.xml`**: `select_line_text`, the label of the `Line` action.
+- **`src/main/java/com/termux/view/textselection/TextSelectionCursorController.java`**:
+  - `ACTION_SELECT_LINE` / `selectLine()` expands a selection to the whole soft-wrapped line without leaving selection mode.
+  - The toolbar's Paste goes through `TerminalView.pasteFromClipboard()`.
+  - A forced end takes effect at once; upstream ignores every end within 300 ms of the long press.
+- **`src/main/java/com/termux/view/TerminalView.java`**:
+
+| Area | Patch | Audit ID (2026-12-30, second audit) |
+| --- | --- | --- |
+| Viewport | Sticky scrollback while output streams; `scrollToBottom()`, `OnTopRowChangedListener`; every user input returns to the live screen through `beforeUserInput()` | `ARCH-001` |
+| Paste | Public `pasteFromClipboard()` for every paste action; the middle mouse button pastes once per click; text with a control character that a keyboard commits as a block is pasted, not typed | `ARCH-001`, `SEC-002`, `SEC-006` |
+| Drawing | `onDraw` stays inside the rows that exist after a resize or buffer switch; no cursor-blink redraw during a DECSET 2026 block | `BUG-006` |
+| Scrolling | 3 rows per wheel tick with mouse tracking; `postOnAnimation` flings in pixels with a cloned `MotionEvent`, also in the alternate buffer; the touch that stops a fling is not a tap; a tap after a cancelled swipe is | `BUG-009`, `BUG-031`, `BUG-023` |
+| Selection | Ends on a change of the session or grid and when its text is gone | `BUG-019`, `BUG-022` |
+| Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |
+
+Tests for these are in `:app` (`TerminalScrollRobolectricTest`, `TerminalSelectLineRobolectricTest`, `TerminalImeRobolectricTest`), as this module has none of its own.
+
+To sync, follow the steps in [`:terminal-emulator`](../terminal-emulator/UPSTREAM.md#re-syncing-with-future-upstream-releases), for both modules at once.

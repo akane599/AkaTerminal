@@ -51,12 +51,16 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
   - Replaced local `JNI`/PTY subprocess management with `TerminalTransport`, `InputQueue` (2 MiB soft cap), `PtySizeCoalescer`, and a package-private `MainThread` test seam.
   - Exposes upstream `v0.118.3` 4-argument `updateSize(cols, rows, cellWidthPixels, cellHeightPixels)` and `initializeEmulator(cols, rows, cellWidthPixels, cellHeightPixels)` (required by `terminal-view:v0.118.3`) while keeping 2-argument overloads for `:app` callers and unit tests.
   - `getPid()` returns `0` and `getCwd()` returns `null` (remote session).
+  - Output of a DEC 2026 synchronized block is shown when the block ends: `drainOutput(...)` yields after a finished frame, a block that stays open for too long is ended, and frames of a transport that sends whole screens arrive through `queueFrameOutput(...)` (`TerminalTransport.Listener.onFrameOutput`).
+  - `forceRefresh()` asks the remote program to redraw, through `TerminalTransport.refreshSize(...)`.
 - **`TerminalEmulator.java`**:
   - Keeps backward-compatible 5-argument constructor and 2-argument `resize(cols, rows)` overloads delegating to the `v0.118.3` cell-pixel-size signatures.
   - Uses `java.util.Base64` (standard on `minSdk = 26`) instead of `android.util.Base64` in OSC 52 decoding so JVM unit tests execute without Android stubs, and fixes the missing closing single quote in the OSC 52 error log message (matched by `:app`'s `OPS-001` log redactor).
   - Bracketed paste (`paste(String)`) emits the `\033[200~...\033[201~` payload in a single `mSession.write(...)` call so typing cannot interleave and end markers cannot be dropped separately.
   - Note: AkaSSH's earlier local `CSI <` / `CSI =` consumer (`ESC_CSI_UNSUPPORTED_PREFIX`) was superseded by upstream `v0.118.3`'s ECMA-48 `ESC_CSI_UNSUPPORTED_PARAMETER_BYTE` / `ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE` state machine.
+  - DEC private mode 1003 (any-event mouse tracking) counts as mouse tracking, and mode 2026 (synchronized output) is supported, also in `DECRQM` replies.
 - **`TerminalBuffer.java`**:
+  - `getVisibleText(...)` and `getVisibleRows(...)` leave out hidden (SGR 8) cells and are what every copy, share, link and accessibility text uses. `getSelectedText(...)` keeps the upstream behaviour, for counting columns.
   - `getWordAtLocation(int x, int y)` walks wrapped lines across the scrollback transcript (down to `-getActiveTranscriptRows()`) in linear time so tapping wrapped links in scrollback resolves the full URL without quadratic main-thread work.
 - **`TerminalColorScheme.java`**:
   - Sets default foreground (`0xffeef0f5`, Shironeri), background (`0xff000000`, pure black), and cursor (`0xffd2383f`, Akane-iro) to match AkaSSH's theme tokens (`TerminalDefaultColorsTest` enforces parity).
@@ -95,9 +99,28 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
 | `BUG-016` (2026-12-30) | `TerminalEmulator.java` | Keeps `ESC_APC_ESCAPE` active on consecutive `ESC` bytes in `doApcEscape(...)` so APC payloads ending in `ESC ESC \` terminate cleanly instead of hanging terminal output. |
 | `BUG-017` (2026-12-30) | `TerminalEmulator.java` | Allows `mArgIndex` in `parseArg(...)` to reach `mArgs.length` (guarding `mArgsSubParamsBitSet` with `mArgIndex < mArgs.length` and avoiding mutation in `logError(...)`) so 33rd+ CSI parameters are discarded cleanly instead of merging digits into `mArgs[31]`. |
 
+### Patches of the Second Audit of 2026-12-30 (Mosh, Terminal Screen, Battery)
+
+Its IDs start again from 001 and are unrelated to those above.
+
+| Audit ID | File(s) | Summary |
+| --- | --- | --- |
+| `BUG-007`, `PERF-004` | `TerminalEmulator.java`, `TerminalSession.java` | Ends overdue synchronized blocks, paints finished frames, and keeps at most one drain message in the main looper. |
+| `BUG-008` | `TerminalSession.java`, `PtySizeCoalescer.java` | `forceRefresh()` tells the size coalescer which size it sent, so that the remote pty ends at the size of the grid. |
+| `BUG-010` | `TerminalBuffer.java` | `blockCopy(...)` moves the wrap flags together with whole rows. |
+| `BUG-011`, `BUG-012`, `BUG-036`, `BUG-030` | `TerminalBuffer.java`, `TerminalEmulator.java` | Resizing keeps the cursor on its text: across blank rows, on the second cell of a wide character, with text at the bottom of a shrinking screen, and with a wrap pending. |
+| `BUG-019` | `TerminalBuffer.java` | A selection may start beyond the last column. |
+| `BUG-013`, `BUG-014`, `BUG-035` | `KeyHandler.java` | Keypad Enter sends CR, paging and application keypad keys carry their modifiers, and Print Screen is left to Android. |
+| `BUG-024`, `BUG-025` | `TerminalEmulator.java` | Overlong OSC/DCS strings are discarded whole (OSC 52 up to 1 MiB), and CAN, SUB and RIS end an APC. |
+| `BUG-026` | `TerminalEmulator.java` | A full reset leaves the alternate screen. |
+| `BUG-027` | `TerminalEmulator.java` | Autowrap below the scrolling region and reverse index above it only move the cursor. |
+| `BUG-028` | `TerminalEmulator.java` | Keeps characters that the platform's Unicode tables don't know. |
+| `BUG-029` | `TerminalEmulator.java` | Reads the colour behind the colour-space slot in `SGR 38:2::R:G:B`. |
+| `ARCH-002` | `TerminalBuffer.java`, `TerminalEmulator.java` | One reader of visible text, see above. |
+
 ## Re-Syncing with Future Upstream Releases
 
 1. Inspect `git diff v0.118.3 <new-tag> -- terminal-emulator/src/main/java/ terminal-view/src/main/java/` in `termux/termux-app`.
 2. Check for any signature changes between `terminal-view` and `TerminalSession`/`TerminalEmulator`/`TerminalSessionClient`.
-3. Re-apply upstream changes onto `:terminal-emulator` while preserving every patch listed above (never dropping `SEC-*`/`BUG-*`/`CONC-*` guards).
-4. Bump `termuxApp` in `gradle/libs.versions.toml`, update this file's tag and commit SHA, and verify with `:terminal-emulator:testDebugUnitTest :app:testDebugUnitTest :terminal-emulator:lintDebug :app:lintDebug :app:assembleRelease`.
+3. Re-apply upstream changes onto `:terminal-emulator` and `:terminal-view` while preserving every patch listed above and in [`terminal-view/UPSTREAM.md`](../terminal-view/UPSTREAM.md) (never dropping `SEC-*`/`BUG-*`/`CONC-*` guards). Only files listed as verbatim may be replaced as a whole.
+4. Update the tag and commit SHA in both files, move files between the lists where that changed, and verify with `:terminal-emulator:testDebugUnitTest :app:testDebugUnitTest :terminal-emulator:lintDebug :app:lintDebug :app:assembleRelease`.
