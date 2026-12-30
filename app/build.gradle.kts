@@ -115,6 +115,7 @@ android {
                 // BouncyCastle's tables for the Picnic signature and messages for X.509 reviews: 1.3 MB
                 // that nothing here loads.
                 "org/bouncycastle/pqc/crypto/picnic/**",
+                "org/bouncycastle/pqc/legacy/picnic/**",
                 "org/bouncycastle/x509/**",
                 // Baseline profiles are off for F-Droid reproducible builds.
                 "**.prof",
