@@ -179,6 +179,16 @@ class SessionRegistryInputTest {
     }
 
     @Test
+    fun composedText_reachesTheShellWithItsEnter() {
+        assertTrue(registry.sendComposedInput(tab.id, "ls -l"))
+        awaitTrue { shell.received == "ls -l<CR>" }
+        assertTrue(registry.sendComposedInput(tab.id, "rm x", pressEnter = false))
+        awaitTrue { shell.received.endsWith("rm x") }
+        Thread.sleep(200)
+        assertEquals("ls -l<CR>rm x", shell.received)
+    }
+
+    @Test
     fun twoSendsInARow_keepTheirOwnEnter() {
         assertTrue(registry.sendComposedInput(tab.id, "cmd1"))
         assertTrue(registry.sendComposedInput(tab.id, "cmd2"))

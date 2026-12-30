@@ -55,6 +55,25 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
     }
 
     @Test
+    fun send_deliversTheTextWithEnter() {
+        openConnected()
+        typeDraft("uptime")
+        compose.onNodeWithContentDescription("Send with Enter").performClick()
+        pumpUntil { shells.single().received == "uptime<CR>" }
+        field.assertTextContains("")
+    }
+
+    @Test
+    fun insert_deliversTheTextWithoutEnter() {
+        openConnected()
+        typeDraft("uptime")
+        compose.onNodeWithContentDescription("Send with Enter").performTouchInput { longClick() }
+        pumpUntil { shells.single().received.isNotEmpty() }
+        Thread.sleep(200) // Longer than the pause before Enter.
+        assertEquals("uptime", shells.single().received)
+    }
+
+    @Test
     fun autoReconnect_leavesTheFocusInTheComposeBar() {
         openConnected()
         typeDraft("explain ")
