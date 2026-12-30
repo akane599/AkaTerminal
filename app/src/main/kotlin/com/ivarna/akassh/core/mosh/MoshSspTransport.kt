@@ -40,7 +40,11 @@ enum class MoshPowerState {
      */
     BACKGROUND_ECO,
 
-    /** Like [BACKGROUND_ECO], but with one packet a minute to keep NAT mappings open. */
+    /**
+     * Like [BACKGROUND_ECO], but with one packet a minute, which also keeps NAT mappings open. mosh-server
+     * takes it as a sign of life and sends again for 40 seconds: output is shown for that part of every
+     * minute, at the cost of far more traffic than in [BACKGROUND_ECO].
+     */
     BACKGROUND_NAT_60S,
 
     /** Everything runs as in the foreground. */
