@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.math.BigInteger
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.Provider
 import java.security.Security
 import java.security.spec.InvalidKeySpecException
@@ -339,7 +340,7 @@ class SshKeyManagerTest {
         }
     }
 
-    private fun buildValidEncryptedPpkV3(passphrase: String): String {
+    private fun extractEd25519PubAndSeed(): Pair<ByteArray, ByteArray> {
         val kp = KeyPair.genKeyPair(JSch(), KeyPair.ED25519)
         try {
             val pubBlob = kp.publicKeyBlob
@@ -376,72 +377,192 @@ class SshKeyManagerTest {
             readPrivStr() // ssh-ed25519
             readPrivStr() // pub32
             val seed32 = readPrivStr().copyOfRange(0, 32)
+            return pubBlob to seed32
+        } finally {
+            kp.dispose()
+        }
+    }
 
-            val privPlain = ByteArrayOutputStream().apply {
-                DataOutputStream(this).apply {
-                    writeInt(seed32.size)
-                    write(seed32)
+    private fun buildValidPpkV2(
+        passphrase: String?,
+        comment: String = "test-ppk2",
+    ): String {
+        val (pubBlob, seed32) = extractEd25519PubAndSeed()
+        val encryption = if (passphrase == null) "none" else "aes256-cbc"
+        val privPlain = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(seed32.size)
+                write(seed32)
+                if (passphrase != null) {
                     // Pad to 16-byte AES block boundary (36 -> 48 bytes).
                     write(ByteArray(12))
                 }
-            }.toByteArray()
+            }
+        }.toByteArray()
 
-            val salt = ByteArray(16) { (it + 1).toByte() }
-            val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
-                .withVersion(Argon2Parameters.ARGON2_VERSION_13)
-                .withSalt(salt)
-                .withMemoryAsKB(8192)
-                .withIterations(2)
-                .withParallelism(1)
-                .build()
-            val derived = ByteArray(80)
-            Argon2BytesGenerator().apply { init(params) }.generateBytes(passphrase.encodeToByteArray(), derived)
-            val encKey = derived.copyOfRange(0, 32)
-            val iv = derived.copyOfRange(32, 48)
-            val macKey = derived.copyOfRange(48, 80)
-
-            val encryptedPriv = Cipher.getInstance("AES/CBC/NoPadding").run {
-                init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), IvParameterSpec(iv))
+        val privWire = if (passphrase == null) {
+            privPlain
+        } else {
+            val pw = passphrase.encodeToByteArray()
+            val h0 = MessageDigest.getInstance("SHA-1").run {
+                update(byteArrayOf(0, 0, 0, 0))
+                update(pw)
+                digest()
+            }
+            val h1 = MessageDigest.getInstance("SHA-1").run {
+                update(byteArrayOf(0, 0, 0, 1))
+                update(pw)
+                digest()
+            }
+            val encKey = (h0 + h1).copyOfRange(0, 32)
+            Cipher.getInstance("AES/CBC/NoPadding").run {
+                init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), IvParameterSpec(ByteArray(16)))
                 doFinal(privPlain)
             }
-            val macData = ByteArrayOutputStream().apply {
-                DataOutputStream(this).apply {
-                    fun writeSshBytes(b: ByteArray) {
-                        writeInt(b.size)
-                        write(b)
-                    }
-                    writeSshBytes("ssh-ed25519".encodeToByteArray())
-                    writeSshBytes("aes256-cbc".encodeToByteArray())
-                    writeSshBytes("test".encodeToByteArray())
-                    writeSshBytes(pubBlob)
-                    writeSshBytes(privPlain)
-                }
-            }.toByteArray()
-            val macHex = Mac.getInstance("HmacSHA256").run {
-                init(SecretKeySpec(macKey, "HmacSHA256"))
-                doFinal(macData)
-            }.joinToString("") { "%02x".format(it) }
+        }
 
-            val pubLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(pubBlob).lines()
-            val privLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(encryptedPriv).lines()
-            val saltHex = salt.joinToString("") { "%02x".format(it) }
-            return buildString {
-                appendLine("PuTTY-User-Key-File-3: ssh-ed25519")
-                appendLine("Encryption: aes256-cbc")
-                appendLine("Comment: test")
-                appendLine("Public-Lines: ${pubLines.size}")
-                pubLines.forEach(::appendLine)
-                appendLine("Key-Derivation: Argon2id")
-                appendLine("Argon2-Memory: 8192")
-                appendLine("Argon2-Passes: 2")
-                appendLine("Argon2-Parallelism: 1")
-                appendLine("Argon2-Salt: $saltHex")
-                appendLine("Private-Lines: ${privLines.size}")
-                privLines.forEach(::appendLine)
-                appendLine("Private-MAC: $macHex")
+        val macKey = MessageDigest.getInstance("SHA-1").run {
+            update("putty-private-key-file-mac-key".encodeToByteArray())
+            if (passphrase != null) update(passphrase.encodeToByteArray())
+            digest()
+        }
+        val macData = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                fun writeSshBytes(b: ByteArray) {
+                    writeInt(b.size)
+                    write(b)
+                }
+                writeSshBytes("ssh-ed25519".encodeToByteArray())
+                writeSshBytes(encryption.encodeToByteArray())
+                writeSshBytes(comment.encodeToByteArray())
+                writeSshBytes(pubBlob)
+                writeSshBytes(privPlain)
             }
-        } finally {
-            kp.dispose()
+        }.toByteArray()
+        val macHex = Mac.getInstance("HmacSHA1").run {
+            init(SecretKeySpec(macKey, "HmacSHA1"))
+            doFinal(macData)
+        }.joinToString("") { "%02x".format(it) }
+
+        val pubLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(pubBlob).lines()
+        val privLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(privWire).lines()
+        return buildString {
+            appendLine("PuTTY-User-Key-File-2: ssh-ed25519")
+            appendLine("Encryption: $encryption")
+            appendLine("Comment: $comment")
+            appendLine("Public-Lines: ${pubLines.size}")
+            pubLines.forEach(::appendLine)
+            appendLine("Private-Lines: ${privLines.size}")
+            privLines.forEach(::appendLine)
+            appendLine("Private-MAC: $macHex")
+        }
+    }
+
+    private fun buildValidPlainPpkV3(comment: String = "test-ppk3"): String {
+        val (pubBlob, seed32) = extractEd25519PubAndSeed()
+        val privPlain = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(seed32.size)
+                write(seed32)
+            }
+        }.toByteArray()
+        val macData = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                fun writeSshBytes(b: ByteArray) {
+                    writeInt(b.size)
+                    write(b)
+                }
+                writeSshBytes("ssh-ed25519".encodeToByteArray())
+                writeSshBytes("none".encodeToByteArray())
+                writeSshBytes(comment.encodeToByteArray())
+                writeSshBytes(pubBlob)
+                writeSshBytes(privPlain)
+            }
+        }.toByteArray()
+        // RFC 2104: HMAC-SHA256 with a 0-byte key zero-pads to the 64-byte block size.
+        val macHex = Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(ByteArray(64), "HmacSHA256"))
+            doFinal(macData)
+        }.joinToString("") { "%02x".format(it) }
+
+        val pubLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(pubBlob).lines()
+        val privLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(privPlain).lines()
+        return buildString {
+            appendLine("PuTTY-User-Key-File-3: ssh-ed25519")
+            appendLine("Encryption: none")
+            appendLine("Comment: $comment")
+            appendLine("Public-Lines: ${pubLines.size}")
+            pubLines.forEach(::appendLine)
+            appendLine("Private-Lines: ${privLines.size}")
+            privLines.forEach(::appendLine)
+            appendLine("Private-MAC: $macHex")
+        }
+    }
+
+    private fun buildValidEncryptedPpkV3(passphrase: String, comment: String = "test"): String {
+        val (pubBlob, seed32) = extractEd25519PubAndSeed()
+        val privPlain = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(seed32.size)
+                write(seed32)
+                // Pad to 16-byte AES block boundary (36 -> 48 bytes).
+                write(ByteArray(12))
+            }
+        }.toByteArray()
+
+        val salt = ByteArray(16) { (it + 1).toByte() }
+        val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+            .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+            .withSalt(salt)
+            .withMemoryAsKB(8192)
+            .withIterations(2)
+            .withParallelism(1)
+            .build()
+        val derived = ByteArray(80)
+        Argon2BytesGenerator().apply { init(params) }.generateBytes(passphrase.encodeToByteArray(), derived)
+        val encKey = derived.copyOfRange(0, 32)
+        val iv = derived.copyOfRange(32, 48)
+        val macKey = derived.copyOfRange(48, 80)
+
+        val encryptedPriv = Cipher.getInstance("AES/CBC/NoPadding").run {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), IvParameterSpec(iv))
+            doFinal(privPlain)
+        }
+        val macData = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                fun writeSshBytes(b: ByteArray) {
+                    writeInt(b.size)
+                    write(b)
+                }
+                writeSshBytes("ssh-ed25519".encodeToByteArray())
+                writeSshBytes("aes256-cbc".encodeToByteArray())
+                writeSshBytes(comment.encodeToByteArray())
+                writeSshBytes(pubBlob)
+                writeSshBytes(privPlain)
+            }
+        }.toByteArray()
+        val macHex = Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(macKey, "HmacSHA256"))
+            doFinal(macData)
+        }.joinToString("") { "%02x".format(it) }
+
+        val pubLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(pubBlob).lines()
+        val privLines = Base64.getMimeEncoder(64, "\n".encodeToByteArray()).encodeToString(encryptedPriv).lines()
+        val saltHex = salt.joinToString("") { "%02x".format(it) }
+        return buildString {
+            appendLine("PuTTY-User-Key-File-3: ssh-ed25519")
+            appendLine("Encryption: aes256-cbc")
+            appendLine("Comment: $comment")
+            appendLine("Public-Lines: ${pubLines.size}")
+            pubLines.forEach(::appendLine)
+            appendLine("Key-Derivation: Argon2id")
+            appendLine("Argon2-Memory: 8192")
+            appendLine("Argon2-Passes: 2")
+            appendLine("Argon2-Parallelism: 1")
+            appendLine("Argon2-Salt: $saltHex")
+            appendLine("Private-Lines: ${privLines.size}")
+            privLines.forEach(::appendLine)
+            appendLine("Private-MAC: $macHex")
         }
     }
 
@@ -471,9 +592,14 @@ class SshKeyManagerTest {
         return "${prefix}-----BEGIN ENCRYPTED PRIVATE KEY-----\n$body\n-----END ENCRYPTED PRIVATE KEY-----\n"
     }
 
-    private fun buildValidEncryptedPkcs8Pbkdf2(passphrase: String, iterations: Int = 2048): String {
-        val key = KeyPairGenerator.getInstance("RSA", BouncyCastleProvider())
-            .apply { initialize(2048) }
+    private fun buildValidEncryptedPkcs8Pbkdf2(
+        passphrase: String,
+        iterations: Int = 2048,
+        algorithm: String = "RSA",
+        bits: Int = 2048,
+    ): String {
+        val key = KeyPairGenerator.getInstance(algorithm, BouncyCastleProvider())
+            .apply { initialize(bits) }
             .generateKeyPair().private.encoded
         val salt = ByteArray(16) { (it + 3).toByte() }
         val iv = ByteArray(16) { (it + 7).toByte() }
@@ -692,6 +818,74 @@ class SshKeyManagerTest {
         val scryptRecord = imported(scryptPem, "scrypt-secret")
         assertEquals(KeyAlgorithm.RSA, scryptRecord.algorithm)
         assertUsable(scryptRecord)
+    }
+
+    @Test
+    fun import_puttyPpkV2_plainAndEncrypted_andPreservesCommentSpaces() {
+        val plainPpk2 = buildValidPpkV2(passphrase = null, comment = "  plain v2 comment  ")
+        val plainPasted = "\uFEFF" + plainPpk2.trimEnd('\n').replace("\n", "\r\n")
+        val plainRecord = imported(plainPasted)
+        assertEquals(KeyAlgorithm.ED25519, plainRecord.algorithm)
+        assertNull(plainRecord.passphrase)
+        assertTrue(plainRecord.privateKeyPem.contains("Comment:   plain v2 comment  \n"))
+        assertUsable(plainRecord)
+
+        val encryptedPpk2 = buildValidPpkV2(passphrase = "ppk2-secret", comment = "  encrypted v2 comment  ")
+        val encryptedPasted = "\uFEFF" + encryptedPpk2.trimEnd('\n').replace("\n", "\r\n")
+        assertEquals(KeyImportResult.PassphraseRequired, import(encryptedPasted, null))
+        assertEquals(KeyImportResult.PassphraseRequired, import(encryptedPasted, ""))
+        assertEquals(KeyImportResult.WrongPassphrase, import(encryptedPasted, "wrong-ppk2"))
+        val encryptedRecord = imported(encryptedPasted, "ppk2-secret")
+        assertEquals(KeyAlgorithm.ED25519, encryptedRecord.algorithm)
+        assertEquals("ppk2-secret", encryptedRecord.passphrase)
+        assertTrue(encryptedRecord.privateKeyPem.contains("Comment:   encrypted v2 comment  \n"))
+        assertUsable(encryptedRecord)
+
+        // Corrupted Private-Lines in plain PPKv2 is InvalidKey; corrupted ciphertext in encrypted PPKv2 fails decrypt.
+        val corruptPlain = plainPpk2.replace(
+            Regex("Private-Lines: 1\\n[^\\n]+"),
+            "Private-Lines: 1\n" + Base64.getEncoder().encodeToString(byteArrayOf(0, 0, 0, 32)),
+        )
+        val corruptPlainResult = import(corruptPlain)
+        assertTrue("Expected InvalidKey for truncated PPKv2 private key, got $corruptPlainResult", corruptPlainResult is KeyImportResult.InvalidKey)
+        val corruptEncrypted = encryptedPpk2.replace(
+            Regex("Private-Lines: 1\\n[^\\n]+"),
+            "Private-Lines: 1\n" + Base64.getEncoder().encodeToString(ByteArray(48) { 0x5A }),
+        )
+        assertEquals(KeyImportResult.WrongPassphrase, import(corruptEncrypted, "ppk2-secret"))
+    }
+
+    @Test
+    fun import_puttyPpkV3_plain_andCommentSpacesPreservedForMac() {
+        val plainPpk3 = buildValidPlainPpkV3(comment = "  plain v3 comment  ")
+        val plainPasted = "\uFEFF" + plainPpk3.trimEnd('\n').replace("\n", "\r\n")
+        val plainRecord = imported(plainPasted)
+        assertEquals(KeyAlgorithm.ED25519, plainRecord.algorithm)
+        assertNull(plainRecord.passphrase)
+        assertTrue(plainRecord.privateKeyPem.contains("Comment:   plain v3 comment  \n"))
+        assertUsable(plainRecord)
+
+        // Encrypted PPKv3 with leading/trailing spaces in Comment verifies normalize() does not trim PuTTY lines.
+        val spacedEncryptedPpk3 = buildValidEncryptedPpkV3("ppk3-spaced", comment = "  spaced v3 comment  ")
+        val pastedEncrypted = "\uFEFF" + spacedEncryptedPpk3.trimEnd('\n').replace("\n", "\r\n")
+        val spacedRecord = imported(pastedEncrypted, "ppk3-spaced")
+        assertEquals(KeyAlgorithm.ED25519, spacedRecord.algorithm)
+        assertEquals("ppk3-spaced", spacedRecord.passphrase)
+        assertTrue(spacedRecord.privateKeyPem.contains("Comment:   spaced v3 comment  \n"))
+        assertUsable(spacedRecord)
+    }
+
+    @Test
+    fun import_encryptedPkcs8_ecdsa_detectsAlgorithmAfterDecrypt() {
+        val ecPem = buildValidEncryptedPkcs8Pbkdf2("ec-secret", iterations = 2048, algorithm = "EC", bits = 256)
+        assertEquals(KeyImportResult.PassphraseRequired, import(ecPem, null))
+        assertEquals(KeyImportResult.PassphraseRequired, import(ecPem, ""))
+        assertEquals(KeyImportResult.WrongPassphrase, import(ecPem, "wrong-ec"))
+        val record = imported(ecPem, "ec-secret")
+        assertEquals(KeyAlgorithm.ECDSA, record.algorithm)
+        assertEquals("ec-secret", record.passphrase)
+        assertTrue(record.publicKeyOpenSsh.startsWith("ecdsa-sha2-nistp256 AAAA"))
+        assertUsable(record)
     }
 
     @Test

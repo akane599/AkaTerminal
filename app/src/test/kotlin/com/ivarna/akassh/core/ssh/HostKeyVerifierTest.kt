@@ -286,8 +286,49 @@ class HostKeyVerifierTest {
 
         // Fresh connections must still fail closed when the vault is locked.
         val freshRepository = TofuHostKeyRepository(vaultVerifier, "example.com", 22, vaultInteraction)
+        assertThrows(VaultLockedException::class.java) { freshRepository.getHostKey() }
         assertThrows(VaultLockedException::class.java) { freshRepository.getHostKey("example.com:22", null) }
         assertThrows(VaultLockedException::class.java) { freshRepository.check("example.com:22", firstKey) }
+        Unit
+    }
+
+    @Test
+    fun repository_lockedVault_proxyJumpNoArgGetHostKey_corruptStoredEntries_andNoOpMutators() = runBlocking {
+        val vault = VaultRepository(
+            File(folder.root, "rekey-proxyjump-vault.enc"),
+            SoftwareAesGcmVaultCipher(ByteArray(32) { 19 }),
+        ).also { it.unlock() }
+        val vaultVerifier = HostKeyVerifier(vault, now = { 1234L })
+        val vaultInteraction = FakeInteraction(trust = true)
+        val repository = TofuHostKeyRepository(vaultVerifier, "example.com", 22, vaultInteraction)
+
+        // ProxyJump connects over a loopback port, but TofuHostKeyRepository binds to example.com:22.
+        assertEquals(HostKeyRepository.OK, repository.check("[127.0.0.1]:54321", firstKey))
+        assertEquals("AkaSSH vault", repository.getKnownHostsRepositoryID())
+
+        vault.lock()
+
+        // No-arg getHostKey() and check() across a different loopback string still serve the cached verified key.
+        assertEquals(listOf("ssh-ed25519"), repository.getHostKey().map { it.type })
+        assertEquals(HostKeyRepository.OK, repository.check("[127.0.0.1]:54322", firstKey))
+        assertEquals(HostKeyRepository.CHANGED, repository.check("[127.0.0.1]:54322", secondKey))
+
+        // Corrupt stored known_hosts entries are skipped without breaking valid ones; add/remove are no-ops.
+        store.entries += KnownHostEntry("example.com:22", "ssh-ed25519", "SHA256:bad", "!!!not-base64!!!", 1L)
+        store.entries += KnownHostEntry("example.com:22", "ssh-ed25519", "SHA256:short", Base64.getEncoder().encodeToString(byteArrayOf(0, 1)), 2L)
+        store.entries += entry(firstKey)
+        val unverifiedRepo = TofuHostKeyRepository(verifier, "example.com", 22, interaction)
+        assertEquals(listOf("ssh-ed25519"), unverifiedRepo.getHostKey().map { it.type })
+
+        val snapshotBeforeMutators = store.entries.toList()
+        unverifiedRepo.add(null, null)
+        unverifiedRepo.remove("example.com:22", "ssh-ed25519")
+        unverifiedRepo.remove("example.com:22", "ssh-ed25519", firstKey)
+        assertEquals(snapshotBeforeMutators, store.entries)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            unverifiedRepo.check("example.com:22", byteArrayOf(0, 1))
+        }
         Unit
     }
 

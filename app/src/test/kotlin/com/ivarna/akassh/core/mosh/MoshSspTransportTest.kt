@@ -581,6 +581,52 @@ class MoshSspTransportTest {
         }
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun outOfOrderAndUnknownAck_andBoundaryWriteResizeCalls_areHandledSafely() {
+        val mosh = started()
+        val initialNewNum = server.received.first().instruction.newNum
+        server.send(0, 1, screen("init"), ack = initialNewNum)
+        await { listener.output.endsWith("init") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 1L }
+
+        // Zero-length write is a no-op; invalid offset/length bounds fail fast with IndexOutOfBoundsException.
+        val sample = "ignored".encodeToByteArray()
+        mosh.write(sample, 0, 0)
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, 0, -1) }
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, -1, 1) }
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, 5, 5) }
+        // Redundant resize to the current terminal size is ignored without queuing an action.
+        mosh.resize(100, 30)
+
+        // Queue real input and deliver packets carrying unknown/future and stale/older ackNums.
+        mosh.type("abc")
+        advance(SEND_INTERVAL_MS)
+        await { typed(server.received.last()) == "abc" }
+        val sentNewNum = server.received.last().instruction.newNum
+
+        // Future unknown ackNum (999) and stale ackNum (0) must not drop unacknowledged actions or throw.
+        server.send(1, 2, screen("x"), ack = 999L)
+        server.send(2, 3, screen("y"), ack = 0L)
+        await { listener.output.endsWith("initxy") }
+
+        val beforeRetry = server.received.size
+        advance(RETRY_ADVANCE_MS)
+        await { server.received.size > beforeRetry }
+        assertEquals("abc", typed(server.received.last()))
+
+        // Now acknowledge the real state and verify pending input drains cleanly.
+        server.send(3, 4, screen("z"), ack = sentNewNum)
+        await { listener.output.endsWith("initxyz") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().actions.isEmpty() }
+
+        // resize() after close() must be a safe no-op.
+        mosh.close()
+        listener.awaitClosed()
+        mosh.resize(120, 40)
+    }
+
     private fun collectStringsAndBytes(root: Any): List<String> {
         val found = mutableListOf<String>()
         val visited = java.util.IdentityHashMap<Any, Boolean>()

@@ -101,11 +101,64 @@ class MoshProtobufTest {
             bytes(0x7C), // end without a group
             bytes(0x7E), // no such wire type
             bytes(0x79, 1, 2), // short fixed64
+            bytes(0x7D, 1, 2), // short fixed32
         )
         for (message in bad) {
             assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(message) }
+            assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeUserMessage(message) }
             assertThrows(MoshProtocolException::class.java) { TransportInstruction.decode(message) }
         }
+    }
+
+    @Test
+    fun decodeUserMessage_andHostMessage_rejectMalformedNestedPayloads_andSkipUnknownFields() {
+        // Malformed inner payloads wrapped inside a valid outer INSTRUCTION (field 1, wire bytes).
+        val nestedUserBad = listOf(
+            // Truncated KEYSTROKE (field 2, wire bytes) inside instruction
+            ProtoWriter().bytes(1, bytes(0x12, 5, 0x22, 1)).toByteArray(),
+            // Malformed TEXT length inside KEYSTROKE
+            ProtoWriter().bytes(1, ProtoWriter().bytes(2, bytes(0x22, 10, 'a'.code)).toByteArray()).toByteArray(),
+            // Invalid wire type inside KEYSTROKE
+            ProtoWriter().bytes(1, ProtoWriter().bytes(2, bytes(0x7E)).toByteArray()).toByteArray(),
+            // Truncated varint inside RESIZE (field 3)
+            ProtoWriter().bytes(1, ProtoWriter().bytes(3, bytes(0x28, 0x80)).toByteArray()).toByteArray(),
+            // Field 0 inside RESIZE
+            ProtoWriter().bytes(1, ProtoWriter().bytes(3, bytes(0x00, 1)).toByteArray()).toByteArray(),
+        )
+        for (payload in nestedUserBad) {
+            assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeUserMessage(payload) }
+        }
+
+        // Malformed inner payloads inside HostMessage (HOST_BYTES=2, RESIZE=3, ECHO_ACK=7).
+        val nestedHostBad = listOf(
+            ProtoWriter().bytes(1, ProtoWriter().bytes(2, bytes(0x22, 8, 'x'.code)).toByteArray()).toByteArray(),
+            ProtoWriter().bytes(1, ProtoWriter().bytes(3, bytes(0x30, 0x80)).toByteArray()).toByteArray(),
+            ProtoWriter().bytes(1, ProtoWriter().bytes(7, bytes(0x40, 0x80)).toByteArray()).toByteArray(),
+        )
+        for (payload in nestedHostBad) {
+            assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(payload) }
+        }
+
+        // Unknown fields, non-bytes wire types on instruction/extension, and empty inner sub-messages in decodeUserMessage.
+        val unknown = bytes(0x78, 0x01) + bytes(0x7D, 1, 2, 3, 4)
+        val innerInstruction = unknown +
+            bytes(0x10, 42) + // field 2 (KEYSTROKE) with varint wire type -> skipped
+            ProtoWriter().bytes(99, bytes(1, 2, 3)).toByteArray() + // unknown extension -> skipped
+            ProtoWriter().bytes(2, ByteArray(0)).toByteArray() + // empty KEYSTROKE -> Keystroke(empty)
+            ProtoWriter().bytes(3, ByteArray(0)).toByteArray() + // empty RESIZE -> Resize(0, 0)
+            ProtoWriter().bytes(2, unknown + ProtoWriter().bytes(4, "ok".encodeToByteArray()).toByteArray()).toByteArray()
+        val userPayload = unknown +
+            bytes(0x08, 7) + // field 1 (INSTRUCTION) with varint wire type -> skipped
+            ProtoWriter().bytes(1, innerInstruction).toByteArray() +
+            unknown
+        assertEquals(
+            listOf(
+                UserAction.Keystroke(ByteArray(0)),
+                UserAction.Resize(0, 0),
+                UserAction.Keystroke("ok".encodeToByteArray()),
+            ),
+            MoshProtobuf.decodeUserMessage(userPayload),
+        )
     }
 
     @Test
@@ -126,6 +179,7 @@ class MoshProtobufTest {
         val depth101 = ByteArray(101) { 0x7B } + ByteArray(101) { 0x7C }
         assertThrows(MoshProtocolException::class.java) { TransportInstruction.decode(depth101) }
         assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(depth101) }
+        assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeUserMessage(depth101) }
 
         // 4 MiB of nested field-128 group-start tags (0x83, 0x08) compresses to ~4 KiB on the wire.
         val groupBomb = ByteArray(MoshCompressor.MAX_BYTES) { if (it % 2 == 0) 0x83.toByte() else 0x08 }

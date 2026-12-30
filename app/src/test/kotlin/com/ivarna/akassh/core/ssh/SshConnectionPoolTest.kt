@@ -672,6 +672,84 @@ class SshConnectionPoolTest {
         lease2.close()
     }
 
+    @Test
+    fun editedJumpHost_dialsNewRoute_andDeadTargetReusesLiveJumpHost() = runTest {
+        val jump = host("j")
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, jump)
+
+        val firstLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a"), dialer.dialed)
+        val firstJumpLink = dialer.links[0]
+        val firstTargetLink = dialer.links[1]
+
+        // Dead target with live jump host must reuse the live jump host and only redial target.
+        firstTargetLink.isConnected = false
+        val secondLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a", "a"), dialer.dialed)
+        assertTrue(firstJumpLink.isConnected)
+        assertTrue(secondLease.isConnected)
+
+        // Editing the jump host changes the route of target, superseding the pooled target without closing live leases.
+        val editedJump = jump.copy(hostname = "jump2.example.com")
+        lookup.hosts["j"] = editedJump
+        val thirdLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a", "a", "j", "a"), dialer.dialed)
+        assertTrue(secondLease.isConnected)
+        assertTrue(thirdLease.isConnected)
+
+        firstLease.close()
+        secondLease.close()
+        thirdLease.close()
+        assertTrue(dialer.links.none { it.isConnected })
+    }
+
+    @Test
+    fun lease_setKeepAliveSeconds_appliesWhileOpen_andIsIgnoredAfterClose() = runTest {
+        val lookup = FakeLookup(a)
+        val lease1 = acquire(a, lookup)
+        val lease2 = acquire(a, lookup)
+        val link = dialer.links.single()
+
+        lease1.setKeepAliveSeconds(0)
+        assertEquals(0, link.keepAlive)
+        assertEquals(0, link.probes)
+
+        lease1.setKeepAliveSeconds(30)
+        assertEquals(30, link.keepAlive)
+        assertEquals("transitioning from 0 to positive must trigger a probe", 1, link.probes)
+
+        lease1.close()
+        lease1.setKeepAliveSeconds(5)
+        assertEquals("closed lease must not alter shared connection keepalive", 30, link.keepAlive)
+        assertTrue(lease2.isConnected)
+
+        lease2.close()
+    }
+
+    @Test
+    fun resolveJumpChain_lockedVaultMessage_andCloseAllOnEmptyManager() = runTest {
+        val target = host("a", jump = "j")
+        val lockedLookup = object : HostLookup {
+            override val isUnlocked = false
+            override fun findHost(id: String): HostProfile? = null
+            override fun findKey(id: String) = null
+        }
+        val lockedError = runCatching { resolveJumpChain(target, lockedLookup) }.exceptionOrNull()
+        assertTrue(lockedError is IllegalArgumentException)
+        assertTrue(lockedError?.message.orEmpty().contains("Unlock the vault"))
+
+        val unlockedError = runCatching { resolveJumpChain(target, FakeLookup(target)) }.exceptionOrNull()
+        assertTrue(unlockedError is IllegalArgumentException)
+        assertTrue(unlockedError?.message.orEmpty().contains("no longer exists"))
+
+        // closeAll() on an empty manager is a safe no-op and does not break subsequent acquires.
+        manager.closeAll()
+        val lease = acquire(a, FakeLookup(a))
+        assertTrue(lease.isConnected)
+        lease.close()
+    }
+
     private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
         manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 
