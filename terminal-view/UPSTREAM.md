@@ -41,10 +41,10 @@ Patches* are not and must be merged by hand when syncing.
 
 | Area | Patch | Audit ID (2026-12-30, second audit) |
 | --- | --- | --- |
-| Viewport | Sticky scrollback while output streams; `scrollToBottom()`, `OnTopRowChangedListener`; every user input returns to the live screen through `beforeUserInput()` | `ARCH-001` |
+| Viewport | Sticky scrollback while output streams; `scrollToBottom()`, `OnTopRowChangedListener`; every user input returns to the live screen through `beforeUserInput()`, which also counts typing (`TerminalSession.noteTyping()`) | `ARCH-001` |
 | Paste | Public `pasteFromClipboard()` for every paste action; the middle mouse button pastes once per click; text with a control character that a keyboard commits as a block is pasted, not typed | `ARCH-001`, `SEC-002`, `SEC-006` |
 | Drawing | `onDraw` stays inside the rows that exist after a resize or buffer switch; no cursor-blink redraw during a DECSET 2026 block | `BUG-006` |
-| Scrolling | 3 rows per wheel tick with mouse tracking; `postOnAnimation` flings in pixels with a cloned `MotionEvent`, also in the alternate buffer; the touch that stops a fling is not a tap; a tap after a cancelled swipe is | `BUG-009`, `BUG-031`, `BUG-023` |
+| Scrolling | 3 rows per wheel tick with mouse tracking; `postOnAnimation` flings in pixels with a cloned `MotionEvent`, also in the alternate buffer; the touch that stops a fling is not a tap, also where a view on top gets it (`stopFling()`); a tap after a cancelled swipe is | `BUG-009`, `BUG-031`, `BUG-023` |
 | Selection | Ends on a change of the session or grid and when its text is gone | `BUG-019`, `BUG-022` |
 | Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |
 

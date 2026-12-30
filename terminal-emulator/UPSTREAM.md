@@ -51,7 +51,8 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
   - Replaced local `JNI`/PTY subprocess management with `TerminalTransport`, `InputQueue` (2 MiB soft cap), `PtySizeCoalescer`, and a package-private `MainThread` test seam.
   - Exposes upstream `v0.118.3` 4-argument `updateSize(cols, rows, cellWidthPixels, cellHeightPixels)` and `initializeEmulator(cols, rows, cellWidthPixels, cellHeightPixels)` (required by `terminal-view:v0.118.3`) while keeping 2-argument overloads for `:app` callers and unit tests.
   - `getPid()` returns `0` and `getCwd()` returns `null` (remote session).
-  - Output of a DEC 2026 synchronized block is shown when the block ends: `drainOutput(...)` yields after a finished frame, a block that stays open for too long is ended, and frames of a transport that sends whole screens arrive through `queueFrameOutput(...)` (`TerminalTransport.Listener.onFrameOutput`).
+  - `noteTyping()` / `getTypingCount()` tell a paste that had to wait whether the user has typed since.
+  - Output of a DEC 2026 synchronized block is shown when the block ends: `drainOutput(...)` yields after a finished frame so that it is painted (not within 16 ms of the last repaint, when the next frame replaces it), a block that stays open for too long is ended, and frames of a transport that sends whole screens arrive through `queueFrameOutput(...)` (`TerminalTransport.Listener.onFrameOutput`).
   - `forceRefresh()` asks the remote program to redraw, through `TerminalTransport.refreshSize(...)`.
 - **`TerminalEmulator.java`**:
   - Keeps backward-compatible 5-argument constructor and 2-argument `resize(cols, rows)` overloads delegating to the `v0.118.3` cell-pixel-size signatures.
@@ -61,6 +62,7 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
   - DEC private mode 1003 (any-event mouse tracking) counts as mouse tracking, and mode 2026 (synchronized output) is supported, also in `DECRQM` replies.
 - **`TerminalBuffer.java`**:
   - `getVisibleText(...)` and `getVisibleRows(...)` leave out hidden (SGR 8) cells and are what every copy, share, link and accessibility text uses. `getSelectedText(...)` keeps the upstream behaviour, for counting columns.
+  - `getWordAtLocation(int x, int y, int[] offsetInWord)` also tells where in the word the cell is.
   - `getWordAtLocation(int x, int y)` walks wrapped lines across the scrollback transcript (down to `-getActiveTranscriptRows()`) in linear time so tapping wrapped links in scrollback resolves the full URL without quadratic main-thread work.
 - **`TerminalColorScheme.java`**:
   - Sets default foreground (`0xffeef0f5`, Shironeri), background (`0xff000000`, pure black), and cursor (`0xffd2383f`, Akane-iro) to match AkaSSH's theme tokens (`TerminalDefaultColorsTest` enforces parity).
@@ -107,7 +109,7 @@ Its IDs start again from 001 and are unrelated to those above.
 | --- | --- | --- |
 | `BUG-007`, `PERF-004` | `TerminalEmulator.java`, `TerminalSession.java` | Ends overdue synchronized blocks, paints finished frames, and keeps at most one drain message in the main looper. |
 | `BUG-008` | `TerminalSession.java`, `PtySizeCoalescer.java` | `forceRefresh()` tells the size coalescer which size it sent, so that the remote pty ends at the size of the grid. |
-| `BUG-010` | `TerminalBuffer.java` | `blockCopy(...)` moves the wrap flags together with whole rows. |
+| `BUG-010` | `TerminalBuffer.java` | `blockCopy(...)` moves the wrap flags together with whole rows, and `scrollDownOneLine(...)` ends the lines it takes apart below fixed rows. |
 | `BUG-011`, `BUG-012`, `BUG-036`, `BUG-030` | `TerminalBuffer.java`, `TerminalEmulator.java` | Resizing keeps the cursor on its text: across blank rows, on the second cell of a wide character, with text at the bottom of a shrinking screen, and with a wrap pending. |
 | `BUG-019` | `TerminalBuffer.java` | A selection may start beyond the last column. |
 | `BUG-013`, `BUG-014`, `BUG-035` | `KeyHandler.java` | Keypad Enter sends CR, paging and application keypad keys carry their modifiers, and Print Screen is left to Android. |
