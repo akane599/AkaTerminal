@@ -40,6 +40,12 @@
     <string name="terminal_compose_send">Send with Enter</string>
     <string name="terminal_compose_insert">Insert without Enter</string>
 
+    <!-- Extra keys that stay on: spoken state, and what a long press does. -->
+    <string name="terminal_key_state_off">Off</string>
+    <string name="terminal_key_state_on">On</string>
+    <string name="terminal_key_state_locked">Locked</string>
+    <string name="terminal_key_lock">Lock</string>
+
     <!-- Links: tap a link in the output to open it; the menu lists every link. -->
     <string name="terminal_link_no_app">No app can open this link</string>
     <string name="terminal_links_title">Links in the output</string>

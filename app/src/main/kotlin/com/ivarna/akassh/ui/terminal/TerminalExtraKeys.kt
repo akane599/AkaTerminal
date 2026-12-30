@@ -58,6 +58,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -413,7 +414,10 @@ fun TerminalExtraKeys(
                 { modState.toggleShift() }, { modState.lockShift() }, cellModifier
             )
             TerminalExtraKeysLayout.FN ->
-                ToolbarKey(label, description, { fnVisible = !fnVisible }, cellModifier, active = fnVisible)
+                ToolbarKey(
+                    label, description, { fnVisible = !fnVisible }, cellModifier.keyState(keyStateText(fnVisible)),
+                    active = fnVisible,
+                )
             else -> ToolbarKey(label, description, onFire(key), cellModifier, onHoldEnd = onHoldEnd(key))
         }
     }
@@ -547,6 +551,18 @@ private fun keyContent(active: Boolean): Color =
     if (active) AkaTheme.inks.onPrimaryFill else AkaTheme.inks.onChrome
 
 @Composable
+private fun keyStateText(active: Boolean, locked: Boolean = false): String = stringResource(
+    when {
+        locked -> R.string.terminal_key_state_locked
+        active -> R.string.terminal_key_state_on
+        else -> R.string.terminal_key_state_off
+    },
+)
+
+/** Says what the fill of a key that stays on shows. */
+private fun Modifier.keyState(text: String): Modifier = semantics { stateDescription = text }
+
+@Composable
 private fun ModifierKey(
     label: String,
     description: String?,
@@ -566,9 +582,12 @@ private fun ModifierKey(
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
+                role = Role.Button,
+                onLongClickLabel = stringResource(R.string.terminal_key_lock),
                 onClick = onPress,
                 onLongClick = onLongPress
             )
+            .keyState(keyStateText(active, locked))
     ) {
         KeyLabel(
             label = label,
@@ -608,6 +627,7 @@ private fun keyClickModifier(
         return Modifier.combinedClickable(
             interactionSource = interactionSource,
             indication = LocalIndication.current,
+            role = Role.Button,
             onClick = onClick
         )
     }
@@ -767,7 +787,8 @@ private fun ComposeKey(
                 indication = LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
-            ),
+            )
+            .keyState(keyStateText(active)),
     ) {
         Icon(
             imageVector = Icons.Sharp.EditNote,
