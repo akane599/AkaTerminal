@@ -10,8 +10,12 @@ import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.Channel
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.ServerSocketFactory
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -131,7 +135,7 @@ class JschDialerSecurityTest {
                 dialer.dial(target, lookup, FakeInteraction(trust = false), SshConnectOptions(), via = bastionLease)
             }.exceptionOrNull()
             assertTrue("expected JSchException on rejected target host key, got $rejected", rejected is JSchException)
-            assertTrue("no leftover -L listener after failed dial", bastionLease.session.portForwardingL.isEmpty())
+            assertTrue("no leftover -L listener after failed dial", bastionLink.session.portForwardingL.isEmpty())
 
             // Accepted target must be recorded under the real target's canonicalHostKeyId, never an ephemeral port.
             val targetLink = dialer.dial(
@@ -146,7 +150,7 @@ class JschDialerSecurityTest {
             } finally {
                 targetLink.disconnect()
             }
-            assertTrue("no leftover -L listener after successful dial", bastionLease.session.portForwardingL.isEmpty())
+            assertTrue("no leftover -L listener after successful dial", bastionLink.session.portForwardingL.isEmpty())
             val expectedIds = setOf(
                 canonicalHostKeyId("127.0.0.1", bastionServer.port),
                 canonicalHostKeyId("127.0.0.1", targetServer.port),
@@ -218,7 +222,7 @@ class JschDialerSecurityTest {
             var forwardsDuringPrompt: List<String>? = null
             val targetInteraction = object : SshInteraction {
                 override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean {
-                    forwardsDuringPrompt = bastionLease.session.portForwardingL.toList()
+                    forwardsDuringPrompt = bastionLink.session.portForwardingL.toList()
                     return true
                 }
 
@@ -244,7 +248,7 @@ class JschDialerSecurityTest {
             )
             assertTrue(
                 "ProxyJump loopback forward must remain closed after connect",
-                bastionLease.session.portForwardingL.isEmpty(),
+                bastionLink.session.portForwardingL.isEmpty(),
             )
         } finally {
             bastionLease.close()
@@ -351,12 +355,49 @@ class JschDialerSecurityTest {
     }
 
     private fun leaseOf(profile: HostProfile, link: SshLink): SshSessionLease = object : SshSessionLease {
-        override val session = link.session
+        private val closed = AtomicBoolean()
         override val hostProfile = profile
         override val resolvedRemoteAddress = link.remoteAddress
-        override val isConnected get() = link.isConnected
+        override val isConnected get() = !closed.get() && link.isConnected
         override fun setKeepAliveSeconds(seconds: Int) = Unit
-        override fun close() = link.disconnect()
+        override fun openChannel(type: String): Channel {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            return link.session.openChannel(type)
+        }
+        override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            error("Unused in test")
+        }
+        override fun setPortForwardingL(
+            bindAddress: String,
+            lport: Int,
+            host: String,
+            rport: Int,
+            serverSocketFactory: ServerSocketFactory?,
+            connectTimeoutMs: Int,
+        ): Int {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            return if (serverSocketFactory != null || connectTimeoutMs > 0) {
+                link.session.setPortForwardingL(bindAddress, lport, host, rport, serverSocketFactory, connectTimeoutMs)
+            } else {
+                link.session.setPortForwardingL(bindAddress, lport, host, rport)
+            }
+        }
+        override fun delPortForwardingL(bindAddress: String, lport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.delPortForwardingL(bindAddress, lport)
+        }
+        override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.setPortForwardingR(bindAddress, rport, host, lport)
+        }
+        override fun delPortForwardingR(bindAddress: String?, rport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.delPortForwardingR(bindAddress, rport)
+        }
+        override fun close() {
+            if (closed.compareAndSet(false, true)) link.disconnect()
+        }
     }
 
     private fun awaitTrue(condition: () -> Boolean) {

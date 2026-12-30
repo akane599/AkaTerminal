@@ -618,6 +618,60 @@ class SshConnectionPoolTest {
         assertEquals("Idle connectLocks entries should be evicted", 0, lockMap.size)
     }
 
+    @Test
+    fun closedLease_cannotOpenChannelsOrForwardsOnSharedSession() = runTest {
+        assertTrue(
+            "SshSessionLease must not expose raw JSch Session getter",
+            SshSessionLease::class.java.methods.none { it.name == "getSession" },
+        )
+
+        val sharedSession = com.jcraft.jsch.JSch().getSession("akane", "127.0.0.1", 22)
+        Session::class.java.getDeclaredField("isConnected").apply {
+            isAccessible = true
+            setBoolean(sharedSession, true)
+        }
+        dialer.onLinkCreated = { it.customSession = sharedSession }
+
+        val lookup = FakeLookup(a)
+        val lease1 = acquire(a, lookup)
+        val lease2 = acquire(a, lookup)
+        assertTrue(lease1.isConnected && lease2.isConnected)
+
+        lease1.close()
+        assertFalse(lease1.isConnected)
+        assertTrue("closing lease1 must keep lease2 alive on shared session", lease2.isConnected)
+
+        val openChannelErr = runCatching { lease1.openChannel("sftp") }.exceptionOrNull()
+        assertTrue("closed lease openChannel must fail with IOException", openChannelErr is IOException)
+        assertEquals("SSH lease is closed", openChannelErr?.message)
+
+        val directTcpErr = runCatching { lease1.openDirectTcpIp("127.0.0.1", 80, 1_000) }.exceptionOrNull()
+        assertTrue("closed lease openDirectTcpIp must fail with IOException", directTcpErr is IOException)
+        assertEquals("SSH lease is closed", directTcpErr?.message)
+
+        val fwdLErr = runCatching { lease1.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", 80) }.exceptionOrNull()
+        assertTrue("closed lease setPortForwardingL must fail with IOException", fwdLErr is IOException)
+        assertEquals("SSH lease is closed", fwdLErr?.message)
+
+        val delLErr = runCatching { lease1.delPortForwardingL("127.0.0.1", 8080) }.exceptionOrNull()
+        assertTrue("closed lease delPortForwardingL must fail with IOException", delLErr is IOException)
+        assertEquals("SSH lease is closed", delLErr?.message)
+
+        val fwdRErr = runCatching { lease1.setPortForwardingR(null, 8080, "127.0.0.1", 80) }.exceptionOrNull()
+        assertTrue("closed lease setPortForwardingR must fail with IOException", fwdRErr is IOException)
+        assertEquals("SSH lease is closed", fwdRErr?.message)
+
+        val delRErr = runCatching { lease1.delPortForwardingR(null, 8080) }.exceptionOrNull()
+        assertTrue("closed lease delPortForwardingR must fail with IOException", delRErr is IOException)
+        assertEquals("SSH lease is closed", delRErr?.message)
+
+        // Meanwhile lease2 can still open channels on the live shared session.
+        val liveChannel = lease2.openChannel("sftp")
+        assertTrue(liveChannel is com.jcraft.jsch.ChannelSftp)
+        liveChannel.disconnect()
+        lease2.close()
+    }
+
     private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
         manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 
@@ -659,11 +713,12 @@ class SshConnectionPoolTest {
         var onBeforeSetKeepAlive: (Int) -> Unit = {}
         var onBeforeDisconnect: () -> Unit = {}
         var onAbort: () -> Unit = {}
+        var customSession: Session? = null
 
         override var lastReadAtNanos = System.nanoTime()
         override var isAwaitingData = true
 
-        override val session: Session get() = error("No real session")
+        override val session: Session get() = customSession ?: error("No real session")
         override val remoteAddress = "192.0.2.1"
         @Volatile override var isConnected = true
 

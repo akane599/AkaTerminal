@@ -113,7 +113,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         val stopListening = {
             if (listenerClosed.compareAndSet(false, true)) {
                 val port = tunnelPort.get()
-                if (port > 0) runCatching { via.session.delPortForwardingL(LOOPBACK, port) }
+                if (port > 0) runCatching { via.delPortForwardingL(LOOPBACK, port) }
             }
         }
         val serverSockets = ServerSocketFactory { port, _, bindAddr ->
@@ -124,7 +124,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
                 onAccepted = stopListening,
             )
         }
-        val boundPort = via.session.setPortForwardingL(
+        val boundPort = via.setPortForwardingL(
             LOOPBACK, 0, connectName(profile), profile.port, serverSockets, options.connectTimeoutMs,
         )
         tunnelPort.set(boundPort)

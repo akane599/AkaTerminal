@@ -72,11 +72,8 @@ internal class JschSftpChannel(
 
     private fun connected(): ChannelSftp {
         channel?.takeIf { it.isConnected }?.let { return it }
-        val opened = try {
-            lease.session.openChannel("sftp") as? ChannelSftp
-        } catch (e: JSchException) {
-            throw IOException(e.message, e)
-        } ?: throw IOException("Couldn't open an SFTP channel")
+        val opened = lease.openChannel("sftp") as? ChannelSftp
+            ?: throw IOException("Couldn't open an SFTP channel")
         try {
             opened.connect(connectTimeoutMs)
         } catch (e: JSchException) {

@@ -271,7 +271,7 @@ class SshShellTransport internal constructor(
 
 private class JschShellChannel(private val lease: SshSessionLease) : ShellChannel {
 
-    private val channel = lease.session.openChannel("shell") as? ChannelShell
+    private val channel = lease.openChannel("shell") as? ChannelShell
         ?: throw IOException("Couldn't open a shell")
     private val pipe = BytePipe(PIPE_BYTES)
 

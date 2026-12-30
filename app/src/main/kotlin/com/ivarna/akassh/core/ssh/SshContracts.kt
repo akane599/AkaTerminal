@@ -2,8 +2,11 @@ package com.ivarna.akassh.core.ssh
 
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
-import com.jcraft.jsch.Session
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ServerSocketFactory
 import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
 
 /** Prompts surfaced to UI during TOFU host key verification. */
 sealed interface HostKeyPrompt {
@@ -79,15 +82,23 @@ data class SshConnectOptions(
     }
 }
 
+/** Bidirectional stream opened over an SSH `direct-tcpip` channel. */
+interface SshDirectStream : Closeable {
+    val inputStream: InputStream
+    val outputStream: OutputStream
+}
+
 /**
- * Reference-counted lease on an established JSch [Session].
+ * Reference-counted lease on an established SSH connection.
  *
  * Multiple consumers (shells, SFTP) targeting the same [HostProfile] share one multiplexed TCP/SSH
  * connection, unless they ask for an [isolated][SshConnectOptions.isolated] one. Closing a lease decrements the refcount; when the last
  * lease closes, the underlying session (and any ProxyJump parent leases) disconnect cleanly.
+ *
+ * All channel and port-forwarding operations fail closed with [java.io.IOException] once [close] has
+ * been called, preventing use-after-release on shared pooled connections.
  */
 interface SshSessionLease : Closeable {
-    val session: Session
     val hostProfile: HostProfile
 
     /** Resolved peer IP address used by the underlying TCP socket (crucial for Mosh UDP). */
@@ -97,6 +108,34 @@ interface SshSessionLease : Closeable {
 
     /** Adjusts SSH keepalive interval dynamically when app moves between foreground/background. */
     fun setKeepAliveSeconds(seconds: Int)
+
+    /** Opens a new JSch channel (`"exec"`, `"shell"`, `"sftp"`, `"direct-tcpip"`) on this live lease. */
+    fun openChannel(type: String): Channel
+
+    /** Opens a `direct-tcpip` TCP stream from the SSH server to [host]:[port] on this live lease. */
+    fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream
+
+    /** Registers a local TCP port forward (`-L`) on this live lease and returns the bound port. */
+    fun setPortForwardingL(
+        bindAddress: String,
+        lport: Int,
+        host: String,
+        rport: Int,
+        serverSocketFactory: ServerSocketFactory? = null,
+        connectTimeoutMs: Int = 0,
+    ): Int
+
+    /** Removes a local TCP port forward (`-L`) on this live lease. */
+    fun delPortForwardingL(bindAddress: String, lport: Int)
+
+    /**
+     * Registers a remote TCP port forward (`-R`) on this live lease, clearing JSch's stray
+     * thread-interrupt flag before returning.
+     */
+    fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int)
+
+    /** Removes a remote TCP port forward (`-R`) on this live lease. */
+    fun delPortForwardingR(bindAddress: String?, rport: Int)
 
     override fun close()
 }

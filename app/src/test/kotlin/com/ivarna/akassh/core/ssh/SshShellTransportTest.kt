@@ -278,11 +278,23 @@ class SshShellTransportTest {
             setBoolean(jschSession, true)
         }
         val lease = object : SshSessionLease {
-            override val session = jschSession
             override val hostProfile = host("a")
             override val resolvedRemoteAddress = "127.0.0.1"
             override val isConnected = true
             override fun setKeepAliveSeconds(seconds: Int) = Unit
+            override fun openChannel(type: String): com.jcraft.jsch.Channel = jschSession.openChannel(type)
+            override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream = error("Unused")
+            override fun setPortForwardingL(
+                bindAddress: String,
+                lport: Int,
+                host: String,
+                rport: Int,
+                serverSocketFactory: com.jcraft.jsch.ServerSocketFactory?,
+                connectTimeoutMs: Int,
+            ): Int = error("Unused")
+            override fun delPortForwardingL(bindAddress: String, lport: Int) = error("Unused")
+            override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) = error("Unused")
+            override fun delPortForwardingR(bindAddress: String?, rport: Int) = error("Unused")
             override fun close() = Unit
         }
 
