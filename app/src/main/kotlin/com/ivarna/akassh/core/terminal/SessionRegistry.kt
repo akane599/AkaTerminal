@@ -70,13 +70,14 @@ internal data class SessionStatus(
     val note: String? = null,
     val needsAttention: Boolean = false,
     val rttMs: Int? = null,
+    val isRetryable: Boolean = true,
 )
 
 internal fun SshTransportState.toSessionStatus(): SessionStatus = when (this) {
     SshTransportState.Connecting -> SessionStatus(SessionConnectionState.CONNECTING, "Connecting…")
     SshTransportState.Connected -> SessionStatus(SessionConnectionState.CONNECTED)
     is SshTransportState.Disconnected ->
-        SessionStatus(SessionConnectionState.DISCONNECTED, reason, needsAttention = true)
+        SessionStatus(SessionConnectionState.DISCONNECTED, reason, needsAttention = true, isRetryable = isRetryable)
 }
 
 internal fun MoshStatus.toSessionStatus(): SessionStatus {
@@ -133,6 +134,8 @@ data class ManagedSession(
     internal val autoReconnects: Int = 0,
     /** The user is back and waiting, but the terminal has yet to process the end of the session. */
     internal val reconnectWhenFinished: Boolean = false,
+    /** False after a refused login, see [SshTransportState.Disconnected]. */
+    internal val isRetryable: Boolean = true,
     /** Pastes of one tab must not mix, nor wait for those of another. */
     internal val pasteDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
     /** Held for a whole paste: where one suspends, the dispatcher alone would let the next one in. */
@@ -145,6 +148,7 @@ data class ManagedSession(
         statusNote = status.note,
         needsAttention = status.needsAttention,
         rttMs = status.rttMs,
+        isRetryable = status.isRetryable,
         autoReconnects = if (status.state == SessionConnectionState.CONNECTED) 0 else autoReconnects,
         sshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else sshTransport,
         moshTransport = if (status.state == SessionConnectionState.DISCONNECTED) null else moshTransport,
@@ -413,6 +417,8 @@ class SessionRegistry internal constructor(
             // Only real drops (negative exit status) reconnect automatically: a shell that ended
             // with status 1 or 130 (e.g. Ctrl-C then exit) was closed by the user.
             managed.session.exitStatus < 0 &&
+            // Else a dismissed prompt or a refused host key would come back on every return to the app.
+            managed.isRetryable &&
             managed.autoReconnects < MAX_AUTO_RECONNECTS &&
             (!managed.isSavedHost || vault.findHost(managed.hostProfile.id) != null)
 

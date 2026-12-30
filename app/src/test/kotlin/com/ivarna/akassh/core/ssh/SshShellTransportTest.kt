@@ -2,6 +2,7 @@ package com.ivarna.akassh.core.ssh
 
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.jcraft.jsch.JSchException
 import com.termux.terminal.TerminalTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +100,28 @@ class SshShellTransportTest {
         assertEquals(SshTransportState.Disconnected("Connection refused"), states.last())
         assertTrue(transport.awaitFinished(TIMEOUT_MS / 2))
         assertTrue(runCatching { transport.write(byteArrayOf(1), 0, 1) }.exceptionOrNull() is IOException)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun refusedLogin_isNotRetryable() {
+        val failures = mapOf(
+            SshAuthCancelledException() to false,
+            JSchException("Auth fail for methods 'publickey,password'") to false,
+            JSchException("timeout: socket is not established") to true,
+            JSchException("Session.connect: java.net.SocketException: Connection reset") to true,
+            IOException("Connection refused") to true,
+        )
+        for ((failure, isRetryable) in failures) {
+            val connector = FakeConnector().apply { gate.completeExceptionally(failure) }
+            val ended = RecordingListener()
+            SshShellTransport(
+                connector, host("a"), FakeLookup(), FakeInteraction(), SshConnectOptions(), { states += it }, Dispatchers.IO,
+            ) { shell }.start(80, 24, ended)
+
+            ended.awaitClosed()
+            val end = states.last() as SshTransportState.Disconnected
+            assertEquals(failure.message, isRetryable, end.isRetryable)
+        }
     }
 
     @Test(timeout = TIMEOUT_MS)

@@ -6,6 +6,8 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.JSchHostKeyException
+import com.jcraft.jsch.JSchSessionDisconnectException
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.ServerSocketFactory
 import com.jcraft.jsch.Session
@@ -35,6 +37,19 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** The user dismissed a password, passphrase or keyboard-interactive prompt. */
 class SshAuthCancelledException : JSchException("Authentication was cancelled")
+
+/**
+ * True if the user or the server said no to a login, so that another attempt would only ask or be refused again.
+ * False for a lost connection or a locked vault, which can be better the next time.
+ */
+internal fun isLoginRefused(error: Throwable): Boolean = when (error) {
+    is SshAuthCancelledException, is JSchHostKeyException -> true
+    // OpenSSH hangs up like this after its MaxAuthTries, with the same reason code as for protocol errors.
+    is JSchSessionDisconnectException -> "authentication failures" in error.description.orEmpty()
+    // JSch has no public type for its own verdict, only this text.
+    is JSchException -> error.message.orEmpty().let { it.startsWith("Auth fail") || it.startsWith("Auth cancel") }
+    else -> false
+}
 
 /** Connects and authenticates with JSch. */
 internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {

@@ -24,7 +24,9 @@ import kotlin.concurrent.thread
 sealed interface SshTransportState {
     data object Connecting : SshTransportState
     data object Connected : SshTransportState
-    data class Disconnected(val reason: String) : SshTransportState
+
+    /** @property isRetryable false if the user or the server refused the login: trying again only repeats that */
+    data class Disconnected(val reason: String, val isRetryable: Boolean = true) : SshTransportState
 }
 
 internal data class TerminalSize(val columns: Int, val rows: Int)
@@ -182,6 +184,7 @@ class SshShellTransport internal constructor(
 
     /** The whole life of the session. */
     private fun run(listener: TerminalTransport.Listener) {
+        var isRetryable = true
         val exit = try {
             notifyState(SshTransportState.Connecting)
             val connected = connect()
@@ -199,6 +202,7 @@ class SshShellTransport internal constructor(
             isRemoteEnding.set(true)
             connected.awaitExit()
         } catch (e: Exception) {
+            isRetryable = !isLoginRefused(e)
             ShellExit(CONNECTION_ERROR, describe(e))
         }
         // Before a waiting write() wakes up: its failure would end the session ahead of the real reason.
@@ -210,7 +214,7 @@ class SshShellTransport internal constructor(
         val end = if (isClosed.get()) ShellExit(0, "Closed") else exit
         if (isEndReported.compareAndSet(false, true)) {
             try {
-                notifyState(SshTransportState.Disconnected(end.reason))
+                notifyState(SshTransportState.Disconnected(end.reason, isRetryable))
                 listener.onClosed(end.code, end.reason)
             } finally {
                 isFinished.set(true)

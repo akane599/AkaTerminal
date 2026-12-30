@@ -551,6 +551,23 @@ class SessionRegistryTest {
     }
 
     @Test
+    fun `a refused login is only tried again when the user asks`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Disconnected("Auth cancel", isRetryable = false))
+        // On the way back before the terminal has processed the end, and after it.
+        registry.onForegroundReturn(ctx)
+        finish(tab(id).session, -1)
+        repeat(3) { registry.onForegroundReturn(ctx) }
+        assertEquals(1, sshProfiles.size)
+
+        registry.reconnectSession(ctx, id)
+        assertEquals(2, sshProfiles.size)
+        disconnect(id, exitStatus = -1, reason = "timeout")
+        registry.onForegroundReturn(ctx)
+        assertEquals("a lost connection is", 3, sshProfiles.size)
+    }
+
+    @Test
     fun `Mosh sessions get the current power state and are not reconnected`() {
         registry.applyMoshPowerState(MoshPowerState.BACKGROUND_ECO)
         val id = open(web.copy(protocol = ConnectionProtocol.MOSH))

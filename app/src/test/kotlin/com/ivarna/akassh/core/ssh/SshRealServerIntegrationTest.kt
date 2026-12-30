@@ -8,9 +8,11 @@ import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.KeyAlgorithm
+import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.core.vault.SshKeyManager
 import com.ivarna.akassh.core.vault.SshKeyRecord
+import com.ivarna.akassh.core.vault.canonicalHostKeyId
 import com.termux.terminal.TerminalTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -223,6 +225,52 @@ class SshRealServerIntegrationTest {
     }
 
     /** A shell on the server that counts the SIGWINCHs it gets, one at a time. */
+    private class Answers(private val trust: Boolean, private val password: String?) : SshInteraction {
+        override suspend fun confirmHostKey(prompt: HostKeyPrompt) = trust
+        override suspend fun promptPassword(hostLabel: String, username: String) = password
+        override suspend fun promptPassphrase(keyName: String): String? = null
+        override suspend fun promptKeyboardInteractive(
+            name: String,
+            instruction: String,
+            fields: List<KeyboardInteractiveField>,
+        ): List<String>? = password?.let { answer -> fields.map { answer } }
+    }
+
+    @Test
+    fun refusedLogin_isToldFromALostConnection() {
+        val changed = KnownHostEntry(
+            hostKeyId = canonicalHostKeyId("127.0.0.1", network.port),
+            algorithm = "ssh-ed25519",
+            fingerprintSha256 = "SHA256:old",
+            keyBase64 = SshKeyManager.generateKey("other", KeyAlgorithm.ED25519).publicKeyOpenSsh.split(" ")[1],
+            trustedAt = 1,
+        )
+        fun failure(answers: Answers, known: FakeKnownHosts = FakeKnownHosts()): Throwable {
+            val connections = SshConnectionManager(JschDialer(HostKeyVerifier(known)), Dispatchers.IO)
+            val wrongPassword = profile.copy(authMethod = AuthMethod.PASSWORD, keyId = null, password = "wrong")
+            return try {
+                runBlocking { connections.acquire(wrongPassword, lookup, answers) }
+                throw AssertionError("Logged in with a wrong password")
+            } catch (e: Exception) {
+                e
+            } finally {
+                connections.closeAll()
+            }
+        }
+        val refusals = mapOf(
+            "wrong passwords" to failure(Answers(trust = true, password = "wrong too")),
+            "dismissed prompt" to failure(Answers(trust = true, password = null)),
+            "refused new host key" to failure(Answers(trust = false, password = null)),
+            "refused changed host key" to failure(Answers(trust = false, password = null), FakeKnownHosts(changed)),
+        )
+        server.destroy()
+        server.waitFor()
+        val lost = failure(Answers(trust = true, password = null))
+
+        for ((what, error) in refusals) assertTrue("$what: $error", isLoginRefused(error))
+        assertFalse(lost.toString(), isLoginRefused(lost))
+    }
+
     private inner class WinchCounter : Closeable {
         private val output = StringBuffer()
         private val transport = SshShellTransport(manager, profile, lookup, FakeInteraction())
