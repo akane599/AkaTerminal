@@ -402,6 +402,20 @@ class SshConnectionPoolTest {
         assertEquals(0, dialer.links.single().keepAlive)
     }
 
+    /** Automatic tunnels start one after another with the options of the first. */
+    @Test
+    fun connectionStartedWithOldOptions_getsTheCurrentPolicy() = runTest(UnconfinedTestDispatcher()) {
+        val old = SshConnectOptions(foregroundKeepAliveSeconds = 45, isInBackground = false, isolated = true)
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 0)
+
+        manager.acquire(a, FakeLookup(a), interaction, old)
+        assertEquals(0, dialer.links.last().keepAlive)
+
+        manager.updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 0)
+        manager.acquire(a, FakeLookup(a), interaction, old.copy(isInBackground = true))
+        assertEquals(45, dialer.links.last().keepAlive)
+    }
+
     @Test(timeout = 10_000)
     fun keepAlive_staleRegisterPolicyCannotOverwriteNewerUpdateKeepAliveForAll() = runTest {
         val ioManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.IO)

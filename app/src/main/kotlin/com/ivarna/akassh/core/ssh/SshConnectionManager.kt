@@ -150,19 +150,19 @@ class SshConnectionManager internal constructor(
                 route = chain.take(index + 1).map { "${it.username}@${canonicalHostKeyId(it.hostname, it.port)}" },
             )
         }
-        val started = synchronized(stateLock) { Snapshot(closeCount, keepAlivePolicyCount) }
+        val closesBefore = synchronized(stateLock) { closeCount }
 
         // The connected hop closest to the target saves everything before it. From there, one hop at
         // a time and holding only that hop's lock.
         var lease: SshSessionLease? = null
         var connected = hops.size
         while (connected > 0) {
-            lease = reuse(hops[connected - 1], started)
+            lease = reuse(hops[connected - 1], closesBefore)
             if (lease != null) break
             connected--
         }
         for (index in connected until hops.size) {
-            lease = connect(hops[index], chain[index], lease, started, lookup, interaction, options)
+            lease = connect(hops[index], chain[index], lease, closesBefore, lookup, interaction, options)
         }
         return checkNotNull(lease)
     }
@@ -265,7 +265,7 @@ class SshConnectionManager internal constructor(
         hop: Hop,
         dialProfile: HostProfile,
         via: SshSessionLease?,
-        started: Snapshot,
+        closesBefore: Int,
         lookup: HostLookup,
         interaction: SshInteraction,
         options: SshConnectOptions,
@@ -273,11 +273,11 @@ class SshConnectionManager internal constructor(
         var parent = via
         try {
             return withConnectLock(hop.poolKey) {
-                reuse(hop, started) ?: run {
+                reuse(hop, closesBefore) ?: run {
                     val link = dialer.dial(dialProfile, lookup, interaction, options, via)
                     // Nothing below suspends, so a cancellation can't lose the connection.
                     val connection = PooledConnection(hop, link, via)
-                    val lease = register(connection, started)
+                    val lease = register(connection, closesBefore)
                     if (lease == null) {
                         scope.launch { disconnectBounded(link) }
                         throw IOException("The connection was closed")
@@ -309,8 +309,8 @@ class SshConnectionManager internal constructor(
     }
 
     /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
-    private fun reuse(hop: Hop, started: Snapshot): SshSessionLease? = synchronized(stateLock) {
-        if (closeCount != started.closeCount) throw IOException("The connection was closed")
+    private fun reuse(hop: Hop, closesBefore: Int): SshSessionLease? = synchronized(stateLock) {
+        if (closeCount != closesBefore) throw IOException("The connection was closed")
         val connection = hop.poolKey?.let { pool[it] } ?: return null
         // The route differs once the host, or a jump host before it, was edited. Leases that are
         // out keep the old connection until they close.
@@ -322,19 +322,18 @@ class SshConnectionManager internal constructor(
         Lease(connection, hop.profile)
     }
 
-    /** Null if [closeAll] ran since the connection attempt [started]. */
-    private fun register(connection: PooledConnection, started: Snapshot): SshSessionLease? {
-        val changedPolicy = synchronized(stateLock) {
-            if (closeCount != started.closeCount) return null
+    /** Null if [closeAll] ran since the connection attempt started. */
+    private fun register(connection: PooledConnection, closesBefore: Int): SshSessionLease? {
+        // The options it was dialed with may be older than the policy, also if that didn't change since.
+        val currentPolicy = synchronized(stateLock) {
+            if (closeCount != closesBefore) return null
             connection.leases++
             live += connection
             connection.hop.poolKey?.let { pool[it] = connection }
-            keepAlivePolicy
-                ?.takeIf { keepAlivePolicyCount != started.keepAlivePolicyCount }
-                ?.let { keepAlivePolicyCount to it }
+            keepAlivePolicy?.let { keepAlivePolicyCount to it }
         }
-        if (changedPolicy != null) {
-            val (policyCount, policy) = changedPolicy
+        if (currentPolicy != null) {
+            val (policyCount, policy) = currentPolicy
             applyKeepAlivePolicy(
                 connection,
                 policyCount,
@@ -421,8 +420,6 @@ class SshConnectionManager internal constructor(
         val mutex = Mutex()
         var waiters = 0
     }
-
-    private class Snapshot(val closeCount: Int, val keepAlivePolicyCount: Int)
 
     /** @property poolKey null for a connection that isn't shared */
     private class Hop(val profile: HostProfile, val poolKey: String?, val route: List<String>)
