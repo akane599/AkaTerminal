@@ -47,6 +47,34 @@ class MoshFragmenterTest {
     }
 
     @Test
+    fun decompress_capsInitialBufferAllocationAtMaxBytes() {
+        val largeInvalid = ByteArray(3 * 1024 * 1024) { 1 }
+        // Warm up Inflater/exception classes before measuring.
+        assertThrows(MoshProtocolException::class.java) { MoshCompressor.decompress(byteArrayOf(1, 2, 3)) }
+        val factory = Class.forName("java.lang.management.ManagementFactory")
+        val bean = factory.getMethod("getThreadMXBean").invoke(null)
+        val iface = Class.forName("com.sun.management.ThreadMXBean")
+        val currentBytes = if (
+            iface.isInstance(bean) &&
+            (iface.getMethod("isThreadAllocatedMemorySupported").invoke(bean) as Boolean) &&
+            (iface.getMethod("isThreadAllocatedMemoryEnabled").invoke(bean) as Boolean)
+        ) {
+            iface.getMethod("getCurrentThreadAllocatedBytes")
+        } else {
+            null
+        }
+        val before = currentBytes?.invoke(bean) as? Long ?: -1L
+        assertThrows(MoshProtocolException::class.java) { MoshCompressor.decompress(largeInvalid) }
+        if (before >= 0L && currentBytes != null) {
+            val allocated = (currentBytes.invoke(bean) as Long) - before
+            assertTrue(
+                "expected initial output buffer capped at MAX_BYTES (<= 4.5 MiB), got $allocated bytes",
+                allocated <= MoshCompressor.MAX_BYTES + 512 * 1024,
+            )
+        }
+    }
+
+    @Test
     fun fragment_headerIsBigEndian() {
         val encoded = Fragment(0x0102030405060708, 5, isFinal = true, byteArrayOf(42)).encode()
         assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 0x80.toByte(), 5, 42), encoded)

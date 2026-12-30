@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MoshProtobufTest {
@@ -112,6 +113,62 @@ class MoshProtobufTest {
         assertThrows(MoshProtocolException::class.java) {
             MoshProtobuf.decodeHostMessage(ByteArray(1_000_000) { 0x7B })
         }
+    }
+
+    @Test
+    fun skipGroup_deeplyNestedGroups_rejectedWithoutHeapSpike() {
+        // Nesting at exactly MAX_GROUP_DEPTH (100) is accepted.
+        val validSuffix = TransportInstruction(oldNum = 1, newNum = 7, ackNum = 0, throwawayNum = 0).encode()
+        val depth100 = ByteArray(100) { 0x7B } + ByteArray(100) { 0x7C } + validSuffix
+        assertEquals(7L, TransportInstruction.decode(depth100).newNum)
+
+        // Nesting above MAX_GROUP_DEPTH (101) is rejected even when properly closed.
+        val depth101 = ByteArray(101) { 0x7B } + ByteArray(101) { 0x7C }
+        assertThrows(MoshProtocolException::class.java) { TransportInstruction.decode(depth101) }
+        assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(depth101) }
+
+        // 4 MiB of nested field-128 group-start tags (0x83, 0x08) compresses to ~4 KiB on the wire.
+        val groupBomb = ByteArray(MoshCompressor.MAX_BYTES) { if (it % 2 == 0) 0x83.toByte() else 0x08 }
+        val compressed = MoshCompressor.compress(groupBomb)
+        assertTrue("expected high compression ratio, got ${compressed.size} bytes", compressed.size < 8_192)
+        val decompressed = MoshCompressor.decompress(compressed)
+
+        // Warm up once, then verify decoding rejects quickly without a multi-MB heap spike.
+        val allocatedForBomb = measureThreadAllocatedBytes {
+            assertThrows(MoshProtocolException::class.java) { TransportInstruction.decode(decompressed) }
+        }
+        if (allocatedForBomb >= 0L) {
+            assertTrue(
+                "expected < 1 MiB heap allocation while rejecting nested group bomb, got $allocatedForBomb bytes",
+                allocatedForBomb < 1024 * 1024,
+            )
+        }
+
+        // Unknown WIRE_BYTES field must be skipped by advancing position without copying its payload.
+        val skippedPayload = ProtoWriter().bytes(15, ByteArray(2 * 1024 * 1024)).toByteArray() + validSuffix
+        val allocatedForSkip = measureThreadAllocatedBytes {
+            assertEquals(7L, TransportInstruction.decode(skippedPayload).newNum)
+        }
+        if (allocatedForSkip >= 0L) {
+            assertTrue(
+                "expected < 512 KiB allocation when skipping 2 MiB unknown bytes field, got $allocatedForSkip bytes",
+                allocatedForSkip < 512 * 1024,
+            )
+        }
+    }
+
+    private fun measureThreadAllocatedBytes(block: () -> Unit): Long {
+        val factory = Class.forName("java.lang.management.ManagementFactory")
+        val bean = factory.getMethod("getThreadMXBean").invoke(null)
+        val iface = Class.forName("com.sun.management.ThreadMXBean")
+        if (!iface.isInstance(bean)) return -1L
+        val supported = iface.getMethod("isThreadAllocatedMemorySupported").invoke(bean) as Boolean
+        val enabled = iface.getMethod("isThreadAllocatedMemoryEnabled").invoke(bean) as Boolean
+        if (!supported || !enabled) return -1L
+        val currentBytes = iface.getMethod("getCurrentThreadAllocatedBytes")
+        val before = currentBytes.invoke(bean) as Long
+        block()
+        return (currentBytes.invoke(bean) as Long) - before
     }
 
     private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }

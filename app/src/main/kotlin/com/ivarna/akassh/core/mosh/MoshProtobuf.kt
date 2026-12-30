@@ -253,10 +253,9 @@ internal class ProtoReader(private val data: ByteArray) {
     }
 
     fun bytes(): ByteArray {
-        val length = varint()
-        if (length < 0 || length > data.size - position) malformed()
+        val length = readLength()
         val start = position
-        position += length.toInt()
+        position += length
         return data.copyOfRange(start, position)
     }
 
@@ -264,11 +263,16 @@ internal class ProtoReader(private val data: ByteArray) {
         when (wireType) {
             WIRE_VARINT -> varint()
             WIRE_FIXED64 -> advance(8)
-            WIRE_BYTES -> bytes()
+            WIRE_BYTES -> skipBytes()
             WIRE_FIXED32 -> advance(4)
             WIRE_GROUP_START -> skipGroup()
             else -> malformed()
         }
+    }
+
+    private fun skipBytes() {
+        val length = readLength()
+        position += length
     }
 
     /** Groups nest. Counting the open ones, rather than recursing, can't overflow the stack. */
@@ -278,11 +282,20 @@ internal class ProtoReader(private val data: ByteArray) {
         while (open.isNotEmpty()) {
             if (!next()) malformed()
             when (wireType) {
-                WIRE_GROUP_START -> open.addLast(field)
+                WIRE_GROUP_START -> {
+                    if (open.size >= MAX_GROUP_DEPTH) malformed()
+                    open.addLast(field)
+                }
                 WIRE_GROUP_END -> if (open.removeLast() != field) malformed()
                 else -> skip()
             }
         }
+    }
+
+    private fun readLength(): Int {
+        val length = varint()
+        if (length < 0 || length > data.size - position) malformed()
+        return length.toInt()
     }
 
     private fun advance(count: Int) {
@@ -294,5 +307,6 @@ internal class ProtoReader(private val data: ByteArray) {
 
     private companion object {
         const val MAX_FIELD_NUMBER = (1L shl 29) - 1
+        const val MAX_GROUP_DEPTH = 100
     }
 }
