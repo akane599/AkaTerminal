@@ -365,7 +365,7 @@ class SessionRegistry internal constructor(
         _sessions.update { all -> all.map { if (it.id == old.id) fresh else it } }
         release(old)
         fresh.statusJob?.start()
-        if (activeSession?.id == old.id) showActiveSession()
+        if (activeSession?.id == old.id) attachedHost?.replace(fresh.session)
         // A tab that isn't shown connects as well, with the size it had.
         val emulator = old.session.emulator
         if (emulator != null && fresh.session.emulator == null) {
@@ -601,11 +601,25 @@ class SessionRegistry internal constructor(
 
 internal interface TerminalHost {
     fun show(session: TerminalSession)
+
+    /** Like [show], but for a new connection of the tab in view, which the user may not be waiting for. */
+    fun replace(session: TerminalSession) = show(session)
     fun onScreenUpdated()
 }
 
 private class AndroidTerminalHost(private val view: TerminalView) : TerminalHost {
     override fun show(session: TerminalSession) {
+        attach(session)
+        view.requestFocus()
+    }
+
+    override fun replace(session: TerminalSession) {
+        attach(session)
+        // Never from another field: what is being typed there would go to the new shell.
+        if (view.rootView.findFocus() == null) view.requestFocus()
+    }
+
+    private fun attach(session: TerminalSession) {
         try {
             view.attachSession(session)
             view.onScreenUpdated()
@@ -615,7 +629,6 @@ private class AndroidTerminalHost(private val view: TerminalView) : TerminalHost
         // Without the focus the view gets neither touches nor the keyboard.
         view.isFocusable = true
         view.isFocusableInTouchMode = true
-        view.requestFocus()
     }
 
     override fun onScreenUpdated() {
