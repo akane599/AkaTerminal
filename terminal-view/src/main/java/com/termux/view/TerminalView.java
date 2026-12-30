@@ -289,12 +289,7 @@ public final class TerminalView extends View {
                 mScrollRemainder = 0.0f;
                 // A cancelled swipe ends without onUp().
                 scrolledWithFinger = false;
-                if (!mScroller.isFinished() || mFlingRunnable != null) {
-                    abortFling();
-                    abortedFlingOnDown = true;
-                } else {
-                    abortedFlingOnDown = false;
-                }
+                abortedFlingOnDown = stopFling();
                 gestureStoppedFling = abortedFlingOnDown;
                 return false;
             }
@@ -609,6 +604,17 @@ public final class TerminalView extends View {
     private int scrollStepPixels(boolean mouseTracking) {
         int lineSpacing = (mRenderer != null && mRenderer.mFontLineSpacing > 0) ? mRenderer.mFontLineSpacing : 1;
         return mouseTracking ? lineSpacing * MOUSE_WHEEL_ROWS_PER_TICK : lineSpacing;
+    }
+
+    /**
+     * Stops a fling, as touching the view does. For views on top that get such a touch instead.
+     *
+     * @return whether there was one: then the touch is no tap
+     */
+    public boolean stopFling() {
+        boolean isFlinging = mFlingRunnable != null || !mScroller.isFinished();
+        abortFling();
+        return isFlinging;
     }
 
     private void abortFling() {

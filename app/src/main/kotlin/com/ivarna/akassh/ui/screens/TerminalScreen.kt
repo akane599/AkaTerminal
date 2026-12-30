@@ -461,6 +461,7 @@ fun TerminalScreen(
                         drawerState = drawerState,
                         rtl = rtl,
                         onOpen = { openDrawer() },
+                        onDown = { terminalViewRef?.stopFling() == true },
                         onTap = { terminalViewRef?.let { showTerminalIme(it) } },
                         modifier = Modifier.align(EDGE_ZONE_ALIGNMENT),
                     )
@@ -823,17 +824,19 @@ private fun BannerButton(text: String, primary: Boolean, onClick: () -> Unit) {
  * ([keepTerminalGestures]). This strip is hit before the terminal and consumes nothing, so its
  * touches reach that drag too, which follows the finger. If an inward swipe still leaves the
  * drawer unmoved, it opens the drawer itself; a plain tap is forwarded via [onTap] so the strip
- * doesn't leave a dead column.
+ * doesn't leave a dead column. [onDown] returns true if the touch stopped a fling: then it is no tap.
  */
 @Composable
 private fun DrawerEdgeZone(
     drawerState: DrawerState,
     rtl: Boolean,
     onOpen: () -> Unit,
+    onDown: () -> Boolean,
     onTap: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val currentOnOpen by rememberUpdatedState(onOpen)
+    val currentOnDown by rememberUpdatedState(onDown)
     val currentOnTap by rememberUpdatedState(onTap)
     Box(
         modifier = modifier
@@ -843,6 +846,7 @@ private fun DrawerEdgeZone(
             .pointerInput(drawerState, rtl) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val stoppedFling = currentOnDown()
                     val startOffset = drawerState.currentOffset
                     var last = down
                     var moved = false
@@ -856,7 +860,7 @@ private fun DrawerEdgeZone(
                     }
                     val drawerUntouched = startOffset.isNaN() || abs(drawerState.currentOffset - startOffset) < 1f
                     when {
-                        !moved && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis ->
+                        !moved && !stoppedFling && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis ->
                             currentOnTap()
                         moved && drawerUntouched && drawerState.isClosed &&
                             shouldOpenDrawerFromEdgeSwipe(
