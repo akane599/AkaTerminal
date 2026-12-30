@@ -104,6 +104,29 @@ class MoshSspPowerTest {
     }
 
     @Test(timeout = TIMEOUT_MS)
+    fun eco_doesNotAnswerAGapInTheRemoteStates() {
+        val transport = connected()
+        transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        assertNoPacketsSent(steps = 5, stepMs = 1_000L) { sendDiffsWithLostBases(transport) }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun nat_doesNotAnswerAGapInTheRemoteStatesBeforeItsKeepAlive() {
+        val transport = connected()
+        transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
+        assertNoPacketsSent(steps = 5, stepMs = 10_000L) { sendDiffsWithLostBases(transport) }
+
+        val before = server.received.size
+        advance(10_000L)
+        await { server.received.size == before + 1 }
+        assertEquals(2L, server.received.last().instruction.ackNum)
+    }
+
+    private fun sendDiffsWithLostBases(active: MoshSspTransport) = repeat(5) { i ->
+        sendAndAwaitProcessed(active) { server.send(10L + i, 11L + i, screen("lost")) }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
     fun eco_ignoresNetworkChangesAndSyncRequests() {
         val transport = connected()
         val port = server.received.last().from
