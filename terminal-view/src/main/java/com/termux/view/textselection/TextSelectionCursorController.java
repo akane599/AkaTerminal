@@ -16,6 +16,7 @@ import android.view.View;
 import androidx.annotation.Nullable;
 
 import com.termux.terminal.TerminalBuffer;
+import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.WcWidth;
 import com.termux.view.R;
 import com.termux.view.TerminalView;
@@ -26,6 +27,7 @@ public class TextSelectionCursorController implements CursorController {
     private final TextSelectionHandleView mStartHandle, mEndHandle;
     private String mStoredSelectedText;
     private boolean mIsSelectingText = false;
+    private boolean mIsInAlternateBuffer;
     private long mShowStartTime = SystemClock.uptimeMillis();
 
     private final int mHandleHeight;
@@ -53,6 +55,7 @@ public class TextSelectionCursorController implements CursorController {
 
         setActionModeCallBacks();
         mShowStartTime = SystemClock.uptimeMillis();
+        mIsInAlternateBuffer = terminalView.mEmulator.isAlternateBufferActive();
         mIsSelectingText = true;
     }
 
@@ -341,6 +344,17 @@ public class TextSelectionCursorController implements CursorController {
             }
         }
         return cx;
+    }
+
+    /**
+     * Whether the selected rows are no longer there: cleared, or in the buffer that isn't shown any more.
+     *
+     * @param rowShift how many rows of output came since the selection was last moved with its text
+     */
+    public boolean isTextGone(int rowShift) {
+        TerminalEmulator emulator = terminalView.mEmulator;
+        return emulator.isAlternateBufferActive() != mIsInAlternateBuffer
+            || Math.min(mSelY1, mSelY2) - rowShift < -emulator.getScreen().getActiveTranscriptRows();
     }
 
     public void decrementYTextSelectionCursors(int decrement) {

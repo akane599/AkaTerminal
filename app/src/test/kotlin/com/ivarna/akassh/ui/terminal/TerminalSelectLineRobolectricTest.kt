@@ -202,6 +202,35 @@ class TerminalSelectLineRobolectricTest {
     }
 
     @Test
+    fun selectionEndsWhenTheOtherBufferIsShown() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+        view.onScreenUpdated()
+        for ((switch, text) in listOf("\u001b[?1049h\u001b[Halternate" to "line-28", "\u001b[?1049l" to "alternate")) {
+            startSelectionAtRow(view, row = if (text == "alternate") 0 else 1, col = 1)
+            assertEquals(text, view.selectedText)
+
+            append(view, switch)
+
+            assertFalse("selected now: ${view.selectedText}", view.isSelectingText)
+            assertEquals("the live screen must stay in view", 0, view.topRow)
+        }
+    }
+
+    @Test
+    fun selectionEndsWhenItsHistoryIsCleared() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+        view.onScreenUpdated()
+        view.topRow = -15
+        startSelectionAtRow(view, row = 1, col = 1)
+        assertEquals("line-13", view.selectedText)
+        view.topRow = 0
+
+        append(view, "\u001b[3J")
+
+        assertFalse("selected now: ${view.selectedText}", view.isSelectingText)
+    }
+
+    @Test
     fun selectionEndsWhenTheViewIsDetached_rightAfterTheLongPress() {
         val view = createLaidOutView(columns = 20, rows = 5, output = "hello\r\n")
         startSelectionAtRow(view, row = 0, col = 1)

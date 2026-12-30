@@ -531,6 +531,8 @@ public final class TerminalView extends View {
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
         int rowShift = mEmulator.getScrollCounter();
 
+        if (isSelectingText() && mTextSelectionCursorController.isTextGone(rowShift)) stopTextSelectionMode(true);
+
         if (isSelectingText()) {
             // Do not scroll when selecting text.
             if (-mTopRow + rowShift > rowsInHistory) {
