@@ -129,4 +129,41 @@ public class TerminalBufferTest {
             assertCursor(e, c[1], c[2]);
         }
     }
+
+    @Test
+    public void shrinkRows_keepsTextAtTheBottom() {
+        TerminalEmulator e = emulator(20, 10);
+        feedHistory(e, 20);
+        String screen = "r0\nr1\nr2\nr3\nr4\n> input\n\n\nhint\nstatus";
+        feed(e, "\u001b[H\u001b[J" + screen.replace("\n", "\r\n") + "\u001b[6;8H");
+        e.resize(20, 6);
+        assertEquals("r4\n> input\n\n\nhint\nstatus", rows(e, 0, 5));
+        assertCursor(e, 1, 7);
+
+        e.resize(20, 10);
+        assertEquals(screen, rows(e, 0, 9));
+        assertCursor(e, 5, 7);
+    }
+
+    @Test
+    public void shrinkRows_keepsTheCursorLineOnTheScreen() {
+        String[] screens = {"> input\n\n\n\nline A\n\n\n\nstatus", "> input\n1\n2\n3\n4\n5\n6\n7\n8\n9"};
+        for (String screen : screens) {
+            TerminalEmulator e = emulator(20, 10);
+            feedHistory(e, 20);
+            feed(e, "\u001b[H\u001b[J" + screen.replace("\n", "\r\n") + "\u001b[1;8H");
+            e.resize(20, 6);
+            assertEquals("> input", rows(e, 0, 0));
+            assertCursor(e, 0, 7);
+        }
+    }
+
+    @Test
+    public void shrinkRows_dropsBlankRowsBelowTheCursorFirst() {
+        TerminalEmulator e = emulator(20, 10);
+        feed(e, "one\r\ntwo\r\n$ ");
+        e.resize(20, 6);
+        assertEquals("one\ntwo\n$", rows(e, 0, 2));
+        assertCursor(e, 2, 2);
+    }
 }

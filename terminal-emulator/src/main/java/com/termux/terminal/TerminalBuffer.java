@@ -230,8 +230,12 @@ public final class TerminalBuffer {
                     int r = externalToInternalRow(i);
                     if (mLines[r] == null || mLines[r].isBlank()) {
                         if (--shiftDownOfTopRow == 0) break;
+                    } else {
+                        break;
                     }
                 }
+                // Rather cut off rows at the bottom than scroll the cursor off the screen.
+                shiftDownOfTopRow = Math.min(shiftDownOfTopRow, cursor[1]);
             } else if (shiftDownOfTopRow < 0) {
                 // Negative shift down = expanding. Only move screen up if there is transcript to show:
                 int actualShift = Math.max(shiftDownOfTopRow, -mActiveTranscriptRows);
