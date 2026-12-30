@@ -80,7 +80,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -242,20 +241,12 @@ fun TerminalScreen(
     // Frozen output snapshot for the full-screen native Select Text dialog; null = dialog closed.
     var selectTextSnapshot by remember { mutableStateOf<SelectTextSnapshot?>(null) }
     // Toggleable local command / prompt editor above the extra keys, with per-session drafts.
-    var composeOpen by remember { mutableStateOf(false) }
-    val composeDrafts = remember { mutableStateMapOf<String, String>() }
-    val composeUndoDrafts = remember { mutableStateMapOf<String, String>() }
+    val composeOpen by sessionRegistry.isComposeBarOpen.collectAsState()
     // True when the user has scrolled up into local scrollback (topRow <= -3).
     var scrolledUp by remember { mutableStateOf(false) }
 
-    LaunchedEffect(sessions) {
-        val liveIds = sessions.mapTo(HashSet(sessions.size)) { it.id }
-        composeDrafts.keys.retainAll(liveIds)
-        composeUndoDrafts.keys.retainAll(liveIds)
-        if (sessions.isEmpty()) composeOpen = false
-    }
     LaunchedEffect(showExtraKeys) {
-        if (!showExtraKeys) composeOpen = false
+        if (!showExtraKeys) sessionRegistry.setComposeBarOpen(false)
     }
     LaunchedEffect(composeOpen) {
         terminalViewRef?.let { refreshTerminalSize(it) }
@@ -497,44 +488,32 @@ fun TerminalScreen(
                     }
                 }
                 if (composeOpen && active != null) {
-                    val sessionId = active.id
-                    val draft = composeDrafts[sessionId].orEmpty()
-                    val undoDraft = composeUndoDrafts[sessionId]
+                    // The text field needs its text at once, so it is mirrored in Compose state here.
+                    val stored = active.composeDraft
+                    var draft by remember(stored) { mutableStateOf(stored.text) }
+                    var undoDraft by remember(stored) { mutableStateOf(stored.undo) }
+                    fun setDraft(text: String, undo: String?) {
+                        stored.text = text
+                        stored.undo = undo
+                        draft = text
+                        undoDraft = undo
+                    }
+                    fun send(pressEnter: Boolean) {
+                        if (sessionRegistry.sendComposedInput(active.id, draft, pressEnter)) {
+                            terminalViewRef?.scrollToBottom()
+                            setDraft(text = "", undo = null)
+                        }
+                    }
                     TerminalComposeBar(
                         value = draft,
-                        onValueChange = { updated ->
-                            composeDrafts[sessionId] = updated
-                            if (updated.isNotEmpty()) composeUndoDrafts.remove(sessionId)
-                        },
+                        onValueChange = { setDraft(it, undo = if (it.isEmpty()) undoDraft else null) },
                         canUndoClear = undoDraft != null,
-                        onClear = {
-                            if (draft.isNotEmpty()) {
-                                composeUndoDrafts[sessionId] = draft
-                                composeDrafts[sessionId] = ""
-                            }
-                        },
-                        onUndoClear = {
-                            undoDraft?.let {
-                                composeDrafts[sessionId] = it
-                                composeUndoDrafts.remove(sessionId)
-                            }
-                        },
-                        onSend = {
-                            if (sessionRegistry.sendComposedInput(sessionId, draft, pressEnter = true)) {
-                                terminalViewRef?.scrollToBottom()
-                                composeDrafts[sessionId] = ""
-                                composeUndoDrafts.remove(sessionId)
-                            }
-                        },
-                        onInsert = {
-                            if (sessionRegistry.sendComposedInput(sessionId, draft, pressEnter = false)) {
-                                terminalViewRef?.scrollToBottom()
-                                composeDrafts[sessionId] = ""
-                                composeUndoDrafts.remove(sessionId)
-                            }
-                        },
+                        onClear = { if (draft.isNotEmpty()) setDraft(text = "", undo = draft) },
+                        onUndoClear = { undoDraft?.let { setDraft(it, undo = null) } },
+                        onSend = { send(pressEnter = true) },
+                        onInsert = { send(pressEnter = false) },
                         onClose = {
-                            composeOpen = false
+                            sessionRegistry.setComposeBarOpen(false)
                             terminalViewRef?.requestFocus()
                         },
                         enabled = !active.isDisconnected,
@@ -553,8 +532,9 @@ fun TerminalScreen(
                         onSelectTextLongPress = { TerminalClipboard.copyVisibleScreen(terminalViewRef, context) },
                         composeOpen = composeOpen,
                         onToggleCompose = {
-                            composeOpen = !composeOpen
-                            if (!composeOpen) terminalViewRef?.requestFocus()
+                            val open = !composeOpen
+                            sessionRegistry.setComposeBarOpen(open)
+                            if (!open) terminalViewRef?.requestFocus()
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )

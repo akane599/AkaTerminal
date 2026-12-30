@@ -82,12 +82,24 @@ internal fun MoshStatus.toSessionStatus(): SessionStatus {
 }
 
 /**
+ * The unsent text of one tab's compose bar, on the main thread only. It can hold a secret: it stays in
+ * memory and goes with its tab. Not a data class, so that toString() can't show it.
+ */
+class ComposeDraft {
+    var text: String = ""
+
+    /** What was last cleared, to be brought back; null when there is nothing to restore. */
+    var undo: String? = null
+}
+
+/**
  * A terminal tab.
  *
  * @property id stays the same when the tab reconnects, unlike [session]
  * @property statusNote a short text on the connection for the user, null when all is well
  * @property needsAttention the user should be told: the server is silent, or the session was cut off
  * @property cleanExit the remote shell ended with status 0, so there is nothing to reconnect
+ * @property composeDraft stays the same when the tab reconnects
  */
 data class ManagedSession(
     val id: String,
@@ -100,6 +112,7 @@ data class ManagedSession(
     val needsAttention: Boolean = false,
     val rttMs: Int? = null,
     val cleanExit: Boolean = false,
+    val composeDraft: ComposeDraft = ComposeDraft(),
     internal val sshTransport: SshShellTransport? = null,
     internal val moshTransport: MoshSspTransport? = null,
     internal val statusJob: Job? = null,
@@ -169,6 +182,11 @@ class SessionRegistry internal constructor(
 
     /** -1 without tabs. Changes separately from [sessions], so it may be out of range for a moment. */
     val activeIndex: StateFlow<Int> = _activeIndex.asStateFlow()
+
+    private val _isComposeBarOpen = MutableStateFlow(false)
+
+    /** Kept here, like the drafts, as the terminal screen goes away for other screens and the app lock. */
+    val isComposeBarOpen: StateFlow<Boolean> = _isComposeBarOpen.asStateFlow()
 
     val activeSession: ManagedSession? get() = sessions.value.getOrNull(activeIndex.value)
 
@@ -251,9 +269,14 @@ class SessionRegistry internal constructor(
         if (index in sessions.value.indices) activate(index)
     }
 
+    fun setComposeBarOpen(isOpen: Boolean) {
+        _isComposeBarOpen.value = isOpen
+    }
+
     fun closeSession(ctx: Context, index: Int) {
         val closed = sessions.value.getOrNull(index) ?: return
         _sessions.update { all -> all.filterNot { it.id == closed.id } }
+        if (sessionCount == 0) setComposeBarOpen(false)
         release(closed)
         activate(activeIndexAfterClose(activeIndex.value, index, sessionCount))
         onCountChanged(ctx)
@@ -269,6 +292,7 @@ class SessionRegistry internal constructor(
 
     fun closeAll(ctx: Context, notify: Boolean = true) {
         val closed = _sessions.getAndUpdate { emptyList() }
+        setComposeBarOpen(false)
         activate(NO_SESSION)
         closed.forEach(::release)
         if (notify) onCountChanged(ctx)
@@ -361,7 +385,8 @@ class SessionRegistry internal constructor(
         } else {
             old.hostProfile.withoutSecrets()
         }
-        val fresh = create(old.id, profile, old.startAutoTunnels, old.isSavedHost).copy(autoReconnects = autoReconnects)
+        val fresh = create(old.id, profile, old.startAutoTunnels, old.isSavedHost)
+            .copy(autoReconnects = autoReconnects, composeDraft = old.composeDraft)
         _sessions.update { all -> all.map { if (it.id == old.id) fresh else it } }
         release(old)
         fresh.statusJob?.start()

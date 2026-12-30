@@ -2,6 +2,7 @@ package com.ivarna.akassh.ui.screens
 
 import android.view.inputmethod.EditorInfo
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
@@ -11,9 +12,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.terminal.SessionConnectionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -26,6 +29,8 @@ import org.robolectric.annotation.GraphicsMode
 class TerminalComposeBarTest : TerminalScreenHarness() {
 
     private val field get() = compose.onNode(hasSetTextAction())
+    private val isBarOpen: Boolean
+        get() = compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
 
     private fun toggleBar() = compose.onNodeWithContentDescription("Command input bar").performClick()
 
@@ -38,6 +43,14 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
     /** What a keyboard app types into whatever has the focus. */
     private fun commitFromIme(text: String) = compose.runOnUiThread {
         checkNotNull(checkNotNull(focusedView).onCreateInputConnection(EditorInfo())).commitText(text, 1)
+    }
+
+    /** Leaves for another screen or the app lock, and comes back. */
+    private fun leaveAndReturn() {
+        shown = false
+        compose.waitForIdle()
+        shown = true
+        compose.waitForIdle()
     }
 
     @Test
@@ -78,5 +91,59 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
         compose.onNodeWithText("Reconnect").performClick()
         pumpUntil { shells.size == 2 && tab.connectionState == SessionConnectionState.CONNECTED }
         assertSame(terminal, focusedView)
+    }
+
+    @Test
+    fun draftSurvivesLeavingTheScreen() {
+        openConnected()
+        typeDraft("a long prompt")
+        leaveAndReturn()
+        assertTrue("the bar must still be open", isBarOpen)
+        field.assertIsFocused()
+        field.assertTextContains("a long prompt")
+
+        compose.onNodeWithContentDescription("Clear input").performClick()
+        leaveAndReturn()
+        compose.onNodeWithContentDescription("Restore", substring = true).performClick()
+        field.assertTextContains("a long prompt")
+    }
+
+    @Test
+    fun draftSurvivesAReconnect() {
+        openConnected()
+        typeDraft("a long prompt")
+        compose.runOnUiThread { registry.reconnectSession(app, tab.id) }
+        pumpUntil { shells.size == 2 && tab.connectionState == SessionConnectionState.CONNECTED }
+        field.assertTextContains("a long prompt")
+    }
+
+    @Test
+    fun draftIsDroppedWithItsSession() {
+        openConnected()
+        typeDraft("a secret")
+        // As the notification's Exit does, also while another screen is shown.
+        shown = false
+        compose.waitForIdle()
+        compose.runOnUiThread {
+            registry.closeAll(app)
+            registry.openSession(app, host("web"))
+        }
+        shown = true
+        compose.waitForIdle()
+        assertTrue("the bar must be closed again", !isBarOpen)
+        toggleBar()
+        field.assertTextContains("")
+    }
+
+    @Test
+    fun eachTabHasItsOwnDraft() {
+        openConnected()
+        typeDraft("for the first")
+        compose.runOnUiThread { registry.openSession(app, host("web")) }
+        compose.waitForIdle()
+        field.assertTextContains("")
+        compose.runOnUiThread { registry.switchSession(0) }
+        compose.waitForIdle()
+        field.assertTextContains("for the first")
     }
 }
