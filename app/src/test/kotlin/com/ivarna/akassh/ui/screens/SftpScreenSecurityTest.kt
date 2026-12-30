@@ -6,11 +6,13 @@ import com.ivarna.akassh.clearSftpQuickHostIfLocked
 import com.ivarna.akassh.decideExternalNavigation
 import com.ivarna.akassh.shouldRetainSftpHost
 import com.ivarna.akassh.R
+import com.ivarna.akassh.core.sftp.RemoteFileEntry
 import com.ivarna.akassh.core.sftp.SftpAttributes
 import com.ivarna.akassh.core.sftp.SftpChannelApi
 import com.ivarna.akassh.core.sftp.SftpItem
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.sftp.SftpSession
+import com.ivarna.akassh.core.sftp.SftpSort
 import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.sftp.SftpUploadSource
 import com.ivarna.akassh.core.ssh.FakeInteraction
@@ -408,6 +410,134 @@ class SftpScreenSecurityTest {
         assertEquals(1, toasts.size)
     }
 
+    // PERF-006
+
+    @Test
+    fun browserSortByAndDeleteChildCount_avoidNetworkRefreshAndPerSymlinkStat() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val channel = SymlinkTreeChannel(subdirSymlinkCount = 100)
+            val transferManager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            val browser = SftpBrowser(
+                context = FakePrefsContext(),
+                host = host("web"),
+                openSession = { openFakeSession(dispatcher, channel) },
+                scope = uiScope,
+                initialPath = "/remote",
+                transferManager = transferManager,
+            )
+
+            browser.connect()
+            advanceUntilIdle()
+            assertEquals(SftpPhase.Ready, browser.phase)
+            assertEquals(listOf("sub", "a-small", "b-large"), browser.entries.map { it.name })
+
+            // Reset counters after initial directory load.
+            channel.listCalls.set(0)
+            channel.statCalls.set(0)
+
+            // Switching sort order must re-sort in memory with 0 network round-trips.
+            browser.sortBy(SftpSort.SIZE)
+            advanceUntilIdle()
+            assertEquals(listOf("sub", "b-large", "a-small"), browser.entries.map { it.name })
+            assertEquals("sortBy(SIZE) must not re-list over SFTP", 0, channel.listCalls.get())
+            assertEquals("sortBy(SIZE) must not stat over SFTP", 0, channel.statCalls.get())
+
+            browser.sortBy(SftpSort.MODIFIED)
+            advanceUntilIdle()
+            assertEquals(listOf("sub", "a-small", "b-large"), browser.entries.map { it.name })
+            assertEquals("sortBy(MODIFIED) must not re-list over SFTP", 0, channel.listCalls.get())
+            assertEquals("sortBy(MODIFIED) must not stat over SFTP", 0, channel.statCalls.get())
+
+            // Checking non-empty folder child count before recursive delete must not stat symlinks inside it.
+            val subEntry = browser.entries.first { it.name == "sub" }
+            browser.delete(SftpDeleteRequest(subEntry))
+            advanceUntilIdle()
+
+            assertEquals(100, browser.pendingDelete?.childCount)
+            assertEquals("Delete child-count check must perform 0 per-symlink stat() calls", 0, channel.statCalls.get())
+        } finally {
+            uiScope.cancel()
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun browserLazySymlinkResolution_resolvesUnresolvedEntryOnTapAndNavigatesOrSelects() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val uiScope = CoroutineScope(dispatcher + SupervisorJob())
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val channel = SymlinkTreeChannel(subdirSymlinkCount = 0, rootSymlinkCount = 75)
+            val transferManager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            val browser = SftpBrowser(
+                context = FakePrefsContext(),
+                host = host("web"),
+                openSession = { openFakeSession(dispatcher, channel) },
+                scope = uiScope,
+                initialPath = "/remote",
+                transferManager = transferManager,
+            )
+
+            browser.connect()
+            advanceUntilIdle()
+            assertEquals(SftpPhase.Ready, browser.phase)
+            assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS, channel.statCalls.get())
+
+            val fileLink = browser.entries.first { it.name == "link-071" }
+            val brokenLink = browser.entries.first { it.name == "link-072" }
+            val dirLink = browser.entries.first { it.name == "link-070" }
+            assertTrue(browser.isUnresolvedSymlink(fileLink))
+            assertTrue(browser.isUnresolvedSymlink(brokenLink))
+            assertTrue(browser.isUnresolvedSymlink(dirLink))
+
+            // 1. Tapping an unresolved symlink to a file resolves its real target size via one stat() and selects it.
+            val selected = mutableListOf<RemoteFileEntry>()
+            browser.onEntryClick(fileLink) { selected += it }
+            advanceUntilIdle()
+
+            assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS + 1, channel.statCalls.get())
+            assertEquals(1, selected.size)
+            assertEquals(900L, selected.single().sizeBytes)
+            assertFalse(selected.single().isDirectory)
+            assertFalse(browser.isUnresolvedSymlink(selected.single()))
+
+            // Re-tapping the now-resolved symlink performs 0 additional stat() calls.
+            browser.onEntryMore(selected.single()) { selected += it }
+            advanceUntilIdle()
+            assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS + 1, channel.statCalls.get())
+            assertEquals(2, selected.size)
+
+            // 2. Tapping an unresolved broken symlink resolves cleanly and opens its action sheet.
+            browser.onEntryClick(brokenLink) { selected += it }
+            advanceUntilIdle()
+            assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS + 2, channel.statCalls.get())
+            assertEquals(3, selected.size)
+            assertFalse(selected.last().isDirectory)
+            assertFalse(browser.isUnresolvedSymlink(selected.last()))
+
+            // 3. Tapping an unresolved symlink to a directory resolves via one stat() and navigates into it.
+            browser.onEntryClick(dirLink) { selected += it }
+            advanceUntilIdle()
+            assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS + 3, channel.statCalls.get())
+            assertEquals("/remote/link-070", browser.path)
+            assertEquals(3, selected.size)
+        } finally {
+            uiScope.cancel()
+            runtimeScope.cancel()
+        }
+    }
+
     private suspend fun openFakeSession(
         dispatcher: CoroutineDispatcher,
         channel: SftpChannelApi,
@@ -493,6 +623,92 @@ class SftpScreenSecurityTest {
             existingNames.remove(path.removePrefix("/remote/"))
         }
 
+        override fun rmdir(path: String) = Unit
+        override fun close() = Unit
+    }
+
+    private class SymlinkTreeChannel(
+        private val subdirSymlinkCount: Int,
+        private val rootSymlinkCount: Int = 0,
+    ) : SftpChannelApi {
+        val listCalls = AtomicInteger(0)
+        val statCalls = AtomicInteger(0)
+
+        private val dirAttrs = SftpAttributes(
+            isDirectory = true,
+            isSymlink = false,
+            sizeBytes = 0,
+            modifiedEpochSec = 100,
+            permissionsString = "drwxr-xr-x",
+        )
+        private val smallFileAttrs = SftpAttributes(
+            isDirectory = false,
+            isSymlink = false,
+            sizeBytes = 10,
+            modifiedEpochSec = 500,
+            permissionsString = "-rw-r--r--",
+        )
+        private val largeFileAttrs = SftpAttributes(
+            isDirectory = false,
+            isSymlink = false,
+            sizeBytes = 900,
+            modifiedEpochSec = 200,
+            permissionsString = "-rw-r--r--",
+        )
+        private val symlinkAttrs = SftpAttributes(
+            isDirectory = false,
+            isSymlink = true,
+            sizeBytes = 8,
+            modifiedEpochSec = 50,
+            permissionsString = "lrwxrwxrwx",
+        )
+
+        override fun pwd(): String = "/remote"
+
+        override fun list(path: String): List<SftpItem> {
+            listCalls.incrementAndGet()
+            return when (path) {
+                "/remote" -> listOf(
+                    SftpItem(".", dirAttrs),
+                    SftpItem("..", dirAttrs),
+                    SftpItem("sub", dirAttrs),
+                    SftpItem("a-small", smallFileAttrs),
+                    SftpItem("b-large", largeFileAttrs),
+                ) + (1..rootSymlinkCount).map { SftpItem("link-%03d".format(it), symlinkAttrs) }
+                "/remote/sub" -> listOf(SftpItem(".", dirAttrs), SftpItem("..", dirAttrs)) +
+                    (1..subdirSymlinkCount).map { SftpItem("child-%03d".format(it), symlinkAttrs) }
+                else -> listOf(SftpItem(".", dirAttrs), SftpItem("..", dirAttrs))
+            }
+        }
+
+        override fun stat(path: String): SftpAttributes {
+            statCalls.incrementAndGet()
+            return when {
+                path == "/remote" || path == "/remote/sub" -> dirAttrs
+                path.endsWith("link-070") -> dirAttrs
+                path.endsWith("link-071") -> largeFileAttrs
+                path.endsWith("link-072") -> throw FileNotFoundException(path)
+                path.startsWith("/remote/link-") -> smallFileAttrs
+                path.startsWith("/remote/sub/child-") -> smallFileAttrs
+                path == "/remote/a-small" -> smallFileAttrs
+                path == "/remote/b-large" -> largeFileAttrs
+                else -> throw FileNotFoundException(path)
+            }
+        }
+
+        override fun lstat(path: String): SftpAttributes = when {
+            path.startsWith("/remote/link-") || path.startsWith("/remote/sub/child-") -> symlinkAttrs
+            else -> stat(path)
+        }
+
+        override fun realpath(path: String): String = path
+        override fun openRead(path: String): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun openWrite(path: String): OutputStream = ByteArrayOutputStream()
+        override fun mkdir(path: String) = Unit
+        override fun rename(oldPath: String, newPath: String) = Unit
+        override fun chmod(path: String, mode: Int) = Unit
+        override fun chown(path: String, uid: Int, gid: Int) = Unit
+        override fun rm(path: String) = Unit
         override fun rmdir(path: String) = Unit
         override fun close() = Unit
     }

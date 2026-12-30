@@ -241,7 +241,7 @@ class SftpTransferManager internal constructor(
         val reporter = ProgressReporter(transferId)
         withTransferSession(transferId, openSession) { session ->
             val files = withUniqueNames(resolveSources())
-            val existing = session.list(dir, showHidden = true).mapTo(HashSet()) { it.name }
+            val existing = session.existingNames(dir, files.map { it.name })
             val taken = files.filter { it.name in existing }
             val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, taken, files)) {
                 files

@@ -44,6 +44,11 @@ internal data class SftpAttributes(
 
 internal data class SftpItem(val name: String, val attributes: SftpAttributes)
 
+internal data class SftpListing(
+    val entries: List<RemoteFileEntry>,
+    val unresolvedSymlinkPaths: Set<String>,
+)
+
 /**
  * The SFTP operations [SftpSession] is built on. Paths are literal, without wildcards.
  *
@@ -152,15 +157,91 @@ class SftpSession internal constructor(
         path: String,
         showHidden: Boolean = false,
         sortBy: SftpSort = SftpSort.NAME,
-    ): List<RemoteFileEntry> = onChannel {
+    ): List<RemoteFileEntry> = listWithUnresolved(path, showHidden, sortBy).entries
+
+    /**
+     * Lists [path], eagerly resolving at most [maxEagerSymlinkStats] symlinks via `stat()` so
+     * symlink-heavy directories (e.g. `/usr/bin`) never stall on N+1 serial RTTs. Remaining symlinks
+     * keep their own `lstat`/readdir attributes and are returned in [SftpListing.unresolvedSymlinkPaths]
+     * for lazy resolution via [resolveEntry] on demand.
+     */
+    internal suspend fun listWithUnresolved(
+        path: String,
+        showHidden: Boolean = false,
+        sortBy: SftpSort = SftpSort.NAME,
+        maxEagerSymlinkStats: Int = MAX_EAGER_SYMLINK_STATS,
+    ): SftpListing = onChannel {
         val dir = resolve(path)
-        channel.list(dir)
+        val unresolved = HashSet<String>()
+        var resolvedSymlinks = 0
+        val entries = channel.list(dir)
             .filter { isChild(it.name) && (showHidden || !it.name.startsWith('.')) }
             .map { item ->
                 currentCoroutineContext().ensureActive()
-                toEntry(dir, item)
+                val shouldResolve = item.attributes.isSymlink && resolvedSymlinks < maxEagerSymlinkStats
+                if (shouldResolve) {
+                    resolvedSymlinks++
+                } else if (item.attributes.isSymlink) {
+                    unresolved += SftpPaths.join(dir, item.name)
+                }
+                toEntry(dir, item, resolveSymlink = shouldResolve)
             }
             .sortedWith(comparator(sortBy))
+        SftpListing(entries, unresolved)
+    }
+
+    /** Resolves a symlink entry's target attributes lazily via a single `stat()`. */
+    suspend fun resolveEntry(entry: RemoteFileEntry): RemoteFileEntry = onChannel {
+        if (!entry.isSymlink) return@onChannel entry
+        val target = try {
+            channel.stat(entry.path)
+        } catch (e: IOException) {
+            if (!lease.isConnected) throw e
+            return@onChannel entry // Broken, or not ours to see.
+        }
+        entry.copy(
+            isDirectory = target.isDirectory,
+            sizeBytes = target.sizeBytes,
+            modifiedEpochSec = target.modifiedEpochSec,
+        )
+    }
+
+    /**
+     * Returns the subset of [candidates] that already exist directly inside [path] (hidden files
+     * and broken symlinks included), without issuing per-symlink `stat()` calls.
+     *
+     * Uses `lstat()` per candidate for small batches (up to [EXISTING_NAMES_LSTAT_LIMIT]) and a
+     * single raw `list()` for larger batches.
+     */
+    suspend fun existingNames(path: String, candidates: Collection<String>): Set<String> = onChannel {
+        val unique = candidates.filterTo(LinkedHashSet()) { isChild(it) }
+        if (unique.isEmpty()) return@onChannel emptySet()
+        val dir = resolve(path)
+        if (unique.size <= EXISTING_NAMES_LSTAT_LIMIT) {
+            val found = HashSet<String>(unique.size)
+            for (name in unique) {
+                currentCoroutineContext().ensureActive()
+                val exists = try {
+                    channel.lstat(SftpPaths.join(dir, name))
+                    true
+                } catch (_: FileNotFoundException) {
+                    false
+                }
+                if (exists) found += name
+            }
+            found
+        } else {
+            channel.list(dir)
+                .asSequence()
+                .map { it.name }
+                .filterTo(HashSet()) { isChild(it) && it in unique }
+        }
+    }
+
+    /** Counts direct children of [path], hidden entries included, without resolving symlinks. */
+    suspend fun childCount(path: String): Int = onChannel {
+        val dir = resolve(path)
+        channel.list(dir).count { isChild(it.name) }
     }
 
     /** [onProgress] is called on a background thread. [output] is flushed but not closed. */
@@ -398,10 +479,10 @@ class SftpSession internal constructor(
         }
     }
 
-    private fun toEntry(dir: String, item: SftpItem): RemoteFileEntry {
+    private fun toEntry(dir: String, item: SftpItem, resolveSymlink: Boolean): RemoteFileEntry {
         val path = SftpPaths.join(dir, item.name)
         val own = item.attributes
-        val target = if (own.isSymlink) {
+        val target = if (own.isSymlink && resolveSymlink) {
             try {
                 channel.stat(path)
             } catch (e: IOException) {
@@ -494,32 +575,35 @@ class SftpSession internal constructor(
         }
     }
 
-    private companion object {
-        const val BUFFER_BYTES = 64 * 1024
-        const val CLEANUP_TIMEOUT_MS = 3_000L
-        const val MAX_DELETE_DEPTH = 256
+    internal companion object {
+        const val MAX_EAGER_SYMLINK_STATS = 64
+        const val EXISTING_NAMES_LSTAT_LIMIT = 32
+
+        private const val BUFFER_BYTES = 64 * 1024
+        private const val CLEANUP_TIMEOUT_MS = 3_000L
+        private const val MAX_DELETE_DEPTH = 256
 
         /** 0600 */
-        const val OWNER_ONLY = 0x180
+        private const val OWNER_ONLY = 0x180
 
         /** 0700 */
-        const val OWNER_DIR_ONLY = 0x1c0
+        private const val OWNER_DIR_ONLY = 0x1c0
 
         /** 0077 (group and other rwx bits) */
-        const val GROUP_OR_OTHER = 0x3f
+        private const val GROUP_OR_OTHER = 0x3f
 
-        fun isOwnerOnly(mode: Int?): Boolean = mode != null && (mode and GROUP_OR_OTHER) == 0
+        private fun isOwnerOnly(mode: Int?): Boolean = mode != null && (mode and GROUP_OR_OTHER) == 0
 
-        fun siblingOf(path: String, extension: String): String = SftpPaths.join(
+        private fun siblingOf(path: String, extension: String): String = SftpPaths.join(
             SftpPaths.parent(path),
             ".akassh-upload-${UUID.randomUUID().toString().take(8)}.$extension",
         )
 
-        fun isProtected(candidate: String, home: String): Boolean =
+        private fun isProtected(candidate: String, home: String): Boolean =
             candidate == "/" || "$home/".startsWith("$candidate/")
 
         /** Names with a slash are not valid, and could lead out of the directory (here or on this device). */
-        fun isChild(name: String): Boolean = name.isNotEmpty() && name != "." && name != ".." && '/' !in name
+        private fun isChild(name: String): Boolean = name.isNotEmpty() && name != "." && name != ".." && '/' !in name
 
         fun comparator(sortBy: SftpSort): Comparator<RemoteFileEntry> {
             val byName = compareBy<RemoteFileEntry, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
@@ -533,7 +617,7 @@ class SftpSession internal constructor(
         }
 
         /** The length without a character that was cut off at the end of [bytes]. */
-        fun completeUtf8Length(bytes: ByteArray): Int {
+        private fun completeUtf8Length(bytes: ByteArray): Int {
             for (length in 1..minOf(3, bytes.size)) {
                 val byte = bytes[bytes.size - length].toInt() and 0xff
                 if (byte and 0xc0 == 0x80) continue // Not the first byte of its character.

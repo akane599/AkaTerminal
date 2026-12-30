@@ -277,8 +277,10 @@ internal class SftpBrowser(
 
     private val history = ArrayDeque<String>()
     private val listStates = HashMap<String, LazyListState>()
+    private var unresolvedSymlinks by mutableStateOf<Set<String>>(emptySet())
     private var session: SftpSession? = null
     private var loadJob: Job? = null
+    private var resolveJob: Job? = null
 
     /** Going back to a folder finds it scrolled as it was. */
     fun listState(path: String): LazyListState = listStates.getOrPut(path) { LazyListState() }
@@ -316,6 +318,7 @@ internal class SftpBrowser(
     fun open(target: String, remember: Boolean = true) {
         val current = session ?: return
         loadJob?.cancel()
+        resolveJob?.cancel()
         isLoading = true
         loadJob = scope.launch {
             try {
@@ -343,8 +346,30 @@ internal class SftpBrowser(
     }
 
     fun sortBy(order: SftpSort) {
+        if (sort == order) return
         sort = order
-        refresh()
+        entries = entries.sortedWith(SftpSession.comparator(order))
+    }
+
+    fun isUnresolvedSymlink(entry: RemoteFileEntry): Boolean =
+        entry.isSymlink && entry.path in unresolvedSymlinks
+
+    fun onEntryClick(entry: RemoteFileEntry, onSelect: (RemoteFileEntry) -> Unit) {
+        when {
+            entry.isDirectory -> open(entry.path)
+            isUnresolvedSymlink(entry) -> resolveSymlink(entry) { resolved ->
+                if (resolved.isDirectory) open(resolved.path) else onSelect(resolved)
+            }
+            else -> onSelect(entry)
+        }
+    }
+
+    fun onEntryMore(entry: RemoteFileEntry, onSelect: (RemoteFileEntry) -> Unit) {
+        if (isUnresolvedSymlink(entry)) {
+            resolveSymlink(entry, onSelect)
+        } else {
+            onSelect(entry)
+        }
     }
 
     fun toggleHidden() {
@@ -367,7 +392,7 @@ internal class SftpBrowser(
         val entry = request.entry
         perform("Deleting ${entry.name}…") { session ->
             if (entry.isDirectory && !entry.isSymlink && request.childCount == null) {
-                val count = session.list(entry.path, showHidden = true).size
+                val count = session.childCount(entry.path)
                 if (count > 0) {
                     pendingDelete = request.copy(childCount = count)
                     return@perform
@@ -436,14 +461,50 @@ internal class SftpBrowser(
     /** Cleans up only the browsing session and directory-listing job; in-flight transfers survive. */
     fun close() {
         loadJob?.cancel()
+        resolveJob?.cancel()
         session?.close()
         session = null
     }
 
     private suspend fun show(session: SftpSession, target: String) {
-        val listed = session.list(target, showHidden, sort)
-        entries = listed
+        val requestedSort = sort
+        val listing = session.listWithUnresolved(target, showHidden, requestedSort)
+        entries = if (sort == requestedSort) {
+            listing.entries
+        } else {
+            listing.entries.sortedWith(SftpSession.comparator(sort))
+        }
+        unresolvedSymlinks = listing.unresolvedSymlinkPaths
         path = SftpPaths.normalize(target)
+    }
+
+    private fun resolveSymlink(entry: RemoteFileEntry, onResolved: (RemoteFileEntry) -> Unit) {
+        val current = session ?: return
+        if (busy != null) return
+        val originPath = path
+        busy = "Inspecting ${entry.name}…"
+        resolveJob = scope.launch {
+            val resolved: RemoteFileEntry
+            try {
+                resolved = current.resolveEntry(entry)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onFailure(current, e)
+                return@launch
+            } finally {
+                if (resolveJob === currentCoroutineContext()[Job]) {
+                    busy = null
+                    resolveJob = null
+                }
+            }
+            if (session !== current || path != originPath || phase != SftpPhase.Ready) return@launch
+            unresolvedSymlinks = unresolvedSymlinks - entry.path
+            entries = entries
+                .map { if (it.path == entry.path) resolved else it }
+                .sortedWith(SftpSession.comparator(sort))
+            onResolved(resolved)
+        }
     }
 
     private fun perform(label: String, refreshAfter: Boolean = true, work: suspend (SftpSession) -> Unit) {
@@ -1057,8 +1118,8 @@ private fun SftpFileList(browser: SftpBrowser, onSelect: (RemoteFileEntry) -> Un
                     isFolder = entry.isDirectory,
                     name = entry.name,
                     details = remember(entry) { sftpDetails(entry) },
-                    onClick = { if (entry.isDirectory) browser.open(entry.path) else onSelect(entry) },
-                    onMore = { onSelect(entry) },
+                    onClick = { browser.onEntryClick(entry, onSelect) },
+                    onMore = { browser.onEntryMore(entry, onSelect) },
                 )
             }
         }

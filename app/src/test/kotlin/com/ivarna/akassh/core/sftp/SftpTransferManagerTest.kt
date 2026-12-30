@@ -1030,6 +1030,81 @@ class SftpTransferManagerTest {
         }
     }
 
+    @Test
+    fun uploadSingleFileIntoSymlinkHeavyDir_usesLstatWithoutListingOrStattingSymlinks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val symlinks = (1..500).map { "link-%03d".format(it) }.toSet()
+            val channel = FakeSftpChannel(symlinks = symlinks)
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+
+            assertTrue(
+                manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                    resolveSources = { listOf(SftpUploadSource(null, "single.txt", 4L)) },
+                    openInput = { ByteArrayInputStream("data".toByteArray()) },
+                ),
+            )
+            advanceUntilIdle()
+
+            assertEquals("data", channel.files["single.txt"]?.decodeToString())
+            assertEquals("Single-file upload must not list the directory", 0, channel.listCalls.get())
+            assertEquals("Single-file upload must check candidate existence via lstat once", 1, channel.lstatCalls.get())
+            assertTrue(
+                "Single-file upload must not stat unrelated symlinks (statCalls=${channel.statCalls.get()})",
+                channel.statCalls.get() <= 1,
+            )
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
+    @Test
+    fun uploadLargeBatchIntoSymlinkHeavyDir_usesSingleRawListWithoutStattingSymlinks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val symlinks = (1..500).map { "link-%03d".format(it) }.toSet()
+            val channel = FakeSftpChannel(symlinks = symlinks)
+            val manager = SftpTransferManager(
+                scope = runtimeScope,
+                ioDispatcher = dispatcher,
+                elapsedRealtimeMs = { 0L },
+            )
+            val batch = (1..35).map { SftpUploadSource(null, "file-%02d.txt".format(it), 2L) }
+
+            assertTrue(
+                manager.uploadSources(
+                    hostId = "web",
+                    hostTitle = "web",
+                    dir = "/remote",
+                    openSession = { openFakeSession(dispatcher, runtimeScope, channel) },
+                    resolveSources = { batch },
+                    openInput = { ByteArrayInputStream("ok".toByteArray()) },
+                ),
+            )
+            advanceUntilIdle()
+
+            assertEquals(35, channel.files.size)
+            assertEquals("Batch > 32 should issue one raw channel.list()", 1, channel.listCalls.get())
+            assertEquals("Batch > 32 should not issue per-file lstat() collision checks", 0, channel.lstatCalls.get())
+            assertTrue(
+                "Batch upload must not stat unrelated symlinks (statCalls=${channel.statCalls.get()})",
+                channel.statCalls.get() <= 35,
+            )
+        } finally {
+            runtimeScope.cancel()
+        }
+    }
+
     private suspend fun openFakeSession(
         dispatcher: CoroutineDispatcher,
         cleanupScope: CoroutineScope,
@@ -1058,11 +1133,15 @@ class SftpTransferManagerTest {
 
     private class FakeSftpChannel(
         val files: MutableMap<String, ByteArray> = mutableMapOf(),
+        val symlinks: Set<String> = emptySet(),
         private val onRead: (String) -> Unit = {},
         private val onWrite: (String) -> Unit = {},
         private val customReadStream: (() -> InputStream)? = null,
     ) : SftpChannelApi {
         val closed = AtomicBoolean(false)
+        val listCalls = AtomicInteger(0)
+        val statCalls = AtomicInteger(0)
+        val lstatCalls = AtomicInteger(0)
 
         private val dirAttrs = SftpAttributes(
             isDirectory = true,
@@ -1071,6 +1150,17 @@ class SftpTransferManagerTest {
             modifiedEpochSec = 1000,
             permissionsString = "drwxr-xr-x",
             mode = 0x1ed,
+            uid = 1000,
+            gid = 1000,
+        )
+
+        private val symlinkAttrs = SftpAttributes(
+            isDirectory = false,
+            isSymlink = true,
+            sizeBytes = 10,
+            modifiedEpochSec = 1000,
+            permissionsString = "lrwxrwxrwx",
+            mode = 0x1ff,
             uid = 1000,
             gid = 1000,
         )
@@ -1088,18 +1178,30 @@ class SftpTransferManagerTest {
 
         override fun pwd(): String = "/remote"
 
-        override fun list(path: String): List<SftpItem> =
-            listOf(SftpItem(".", dirAttrs), SftpItem("..", dirAttrs)) +
-                files.map { (name, bytes) -> SftpItem(name, fileAttrs(bytes.size.toLong())) }
+        override fun list(path: String): List<SftpItem> {
+            listCalls.incrementAndGet()
+            return listOf(SftpItem(".", dirAttrs), SftpItem("..", dirAttrs)) +
+                files.map { (name, bytes) -> SftpItem(name, fileAttrs(bytes.size.toLong())) } +
+                symlinks.map { name -> SftpItem(name, symlinkAttrs) }
+        }
 
         override fun stat(path: String): SftpAttributes {
+            statCalls.incrementAndGet()
             if (path == "/remote") return dirAttrs
             val name = path.removePrefix("/remote/")
+            if (name in symlinks) return fileAttrs(10L)
             val content = files[name] ?: throw FileNotFoundException(path)
             return fileAttrs(content.size.toLong())
         }
 
-        override fun lstat(path: String): SftpAttributes = stat(path)
+        override fun lstat(path: String): SftpAttributes {
+            lstatCalls.incrementAndGet()
+            if (path == "/remote") return dirAttrs
+            val name = path.removePrefix("/remote/")
+            if (name in symlinks) return symlinkAttrs
+            val content = files[name] ?: throw FileNotFoundException(path)
+            return fileAttrs(content.size.toLong())
+        }
 
         override fun realpath(path: String): String = path
 
