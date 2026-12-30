@@ -1098,7 +1098,9 @@ public final class TerminalView extends View {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+            // Synchronized output delays onScreenUpdated(), so the history may already be shorter than mTopRow says.
+            int topRow = Math.max(mTopRow, -mEmulator.getScreen().getActiveTranscriptRows());
+            mRenderer.render(mEmulator, canvas, topRow, sel[0], sel[1], sel[2], sel[3]);
 
             // render the text selection handles
             renderTextSelection();

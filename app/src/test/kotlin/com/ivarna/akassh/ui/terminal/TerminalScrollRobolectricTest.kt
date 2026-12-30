@@ -1,8 +1,17 @@
 package com.ivarna.akassh.ui.terminal
 
+import android.app.Activity
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Canvas
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.ivarna.akassh.AppRuntimeResetRule
 import com.termux.terminal.TerminalSession
@@ -10,16 +19,23 @@ import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.TerminalTransport
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import com.termux.view.textselection.TextSelectionCursorController
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowLooper
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -32,6 +48,12 @@ class TerminalScrollRobolectricTest {
         get() = ApplicationProvider.getApplicationContext()
 
     private val createdSessions = mutableListOf<TerminalSession>()
+
+    private val sent = CopyOnWriteArrayList<String>()
+    private lateinit var remote: TerminalTransport.Listener
+    private var shownView: TerminalView? = null
+    private var singleTaps = 0
+    private var touchDownTime = 0L
 
     @After
     fun tearDown() {
@@ -158,14 +180,119 @@ class TerminalScrollRobolectricTest {
         assertFalse("Stopping a fling must not emit a mouse left-click, got: $payload", payload.contains("\u001b[<0;"))
     }
 
+    @Test
+    fun openSyncBlockThatClearsHistory_doesNotBreakTheNextFrame() {
+        for (clearsHistory in listOf("\u001b[2J\u001b[3J\u001b[H", "\u001b[?1049h")) {
+            val view = createViewInWindow(lines(60))
+            view.topRow = -6
+
+            // The block stays open, so the view hears nothing about it before it is drawn again.
+            receive("\u001b[?2026h${clearsHistory}new")
+            assertEquals(0, view.mEmulator.screen.activeTranscriptRows)
+            assertEquals(-6, view.topRow)
+            view.draw(Canvas())
+
+            receive("\u001b[?2026l")
+            idle(32) // drawing may have scheduled a frame, which holds back later messages
+            assertEquals(0, view.topRow)
+        }
+    }
+
+    private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
+
+    /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */
+    private fun createViewInWindow(output: String): TerminalView {
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = createView(columns = 40, rows = 24, output = output, written = sent, context = activity)
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        val container = FrameLayout(activity)
+        container.addView(view, FrameLayout.LayoutParams(40 * 12, 24 * 24))
+        activity.setContentView(container)
+        shownView = view
+        idle(48)
+        view.onScreenUpdated()
+        return view
+    }
+
+    private fun idle(millis: Long) {
+        for (i in 0 until millis step 16) ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS)
+    }
+
+    private fun receive(text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        remote.onOutput(bytes, 0, bytes.size)
+        ShadowLooper.idleMainLooper()
+    }
+
+    /** How often [text] was sent to the remote end by now; the marker shows that the writer thread caught up. */
+    private fun sentCount(view: TerminalView, text: String): Int {
+        val marker = "<end-${SystemClock.uptimeMillis()}-${sent.size}>"
+        view.mTermSession.write(marker)
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (!sent.joinToString("").contains(marker) && System.currentTimeMillis() < deadline) Thread.sleep(5)
+        val all = sent.joinToString("")
+        assertTrue("the writer thread must deliver the marker", all.contains(marker))
+        return all.split(text).size - 1
+    }
+
+    private fun setClipboard(text: String) =
+        app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("test", text))
+
+    private fun isFlinging(view: TerminalView): Boolean =
+        TerminalView::class.java.getDeclaredField("mFlingRunnable").apply { isAccessible = true }.get(view) != null
+
+    private fun flick(view: TerminalView) {
+        touch(view, MotionEvent.ACTION_DOWN, 100f)
+        for (i in 1..6) {
+            ShadowLooper.idleMainLooper(10, TimeUnit.MILLISECONDS)
+            touch(view, MotionEvent.ACTION_MOVE, 100f + i * 40f)
+        }
+        ShadowLooper.idleMainLooper(5, TimeUnit.MILLISECONDS)
+        touch(view, MotionEvent.ACTION_UP, 340f)
+    }
+
+    private fun tap(view: TerminalView) {
+        touch(view, MotionEvent.ACTION_DOWN, 100f)
+        idle(32)
+        touch(view, MotionEvent.ACTION_UP, 100f)
+    }
+
+    private fun middleButton(view: TerminalView, action: Int, y: Float) =
+        touch(view, action, y, InputDevice.SOURCE_MOUSE, if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_TERTIARY)
+
+    private fun touch(
+        view: TerminalView,
+        action: Int,
+        y: Float,
+        source: Int = InputDevice.SOURCE_TOUCHSCREEN,
+        buttons: Int = 0,
+    ) {
+        val now = SystemClock.uptimeMillis()
+        if (action == MotionEvent.ACTION_DOWN) touchDownTime = now
+        val pointer = MotionEvent.PointerProperties().apply { id = 0 }
+        val position = MotionEvent.PointerCoords().apply { x = 100f; this.y = y; pressure = 1f; size = 1f }
+        val event = MotionEvent.obtain(
+            touchDownTime, now, action, 1, arrayOf(pointer), arrayOf(position), 0, buttons, 1f, 1f, 1, 0, source, 0,
+        )
+        try {
+            view.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
     private fun createView(
         columns: Int,
         rows: Int,
         output: String,
         written: CopyOnWriteArrayList<String>,
+        context: Context = app,
     ): TerminalView {
         val transport = object : TerminalTransport {
-            override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {}
+            override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) { remote = listener }
             override fun write(data: ByteArray, offset: Int, length: Int) {
                 written += String(data, offset, length, Charsets.UTF_8)
             }
@@ -173,11 +300,14 @@ class TerminalScrollRobolectricTest {
             override fun close() {}
         }
         val sessionClient = object : TerminalSessionClient {
-            override fun onTextChanged(changedSession: TerminalSession) {}
+            override fun onTextChanged(changedSession: TerminalSession) { shownView?.onScreenUpdated() }
             override fun onTitleChanged(changedSession: TerminalSession) {}
             override fun onSessionFinished(finishedSession: TerminalSession) {}
             override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}
-            override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+            override fun onPasteTextFromClipboard(session: TerminalSession?) {
+                val clip = app.getSystemService(ClipboardManager::class.java).primaryClip ?: return
+                session?.emulator?.paste(clip.getItemAt(0).text.toString())
+            }
             override fun onBell(session: TerminalSession) {}
             override fun onColorsChanged(session: TerminalSession) {}
             override fun onTerminalCursorStateChange(state: Boolean) {}
@@ -192,7 +322,7 @@ class TerminalScrollRobolectricTest {
         }
         val viewClient = object : TerminalViewClient {
             override fun onScale(scale: Float): Float = scale
-            override fun onSingleTapUp(e: MotionEvent?) {}
+            override fun onSingleTapUp(e: MotionEvent?) { singleTaps++ }
             override fun shouldBackButtonBeMappedToEscape(): Boolean = false
             override fun shouldEnforceCharBasedInput(): Boolean = false
             override fun shouldUseCtrlSpaceWorkaround(): Boolean = false
@@ -221,7 +351,7 @@ class TerminalScrollRobolectricTest {
         val bytes = output.toByteArray(Charsets.UTF_8)
         session.emulator.append(bytes, bytes.size)
 
-        return TerminalView(app, null).apply {
+        return TerminalView(context, null).apply {
             setTerminalViewClient(viewClient)
             setTextSize(24)
             val renderer = mRenderer
