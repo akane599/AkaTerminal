@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.vault
 
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 /** One host to import, already linked: tunnels to it by id, and it to its jump host. */
@@ -71,6 +72,13 @@ object SshConfigParser {
     /** Parses `[ssh://][user@]host[:port]`; IPv6 needs `[brackets]` when a port follows. Null if malformed. */
     fun parseQuickConnect(input: String): QuickConnectTarget? =
         parseTarget(input)?.let { QuickConnectTarget(it.username, it.hostname, it.port ?: DEFAULT_PORT) }
+
+    /**
+     * True when [username] is non-blank and free of control characters and non-space whitespace
+     * (newlines, tabs, etc.). Spaces and Unicode letters (e.g. `"ACİL DR"`) are allowed.
+     */
+    fun isValidUsername(username: String): Boolean =
+        username.isNotBlank() && username.none { it.isISOControl() || (it.isWhitespace() && it != ' ') }
 }
 
 private const val DEFAULT_PORT = 22
@@ -219,6 +227,14 @@ private class ConfigResolver(
             }
         }
 
+    /** Like [first], but joins multi-token arguments (e.g. unquoted `User ACİL DR`). */
+    private fun <T : Any> List<Option>.firstJoined(keyword: String, parse: (String) -> T?): T? =
+        filter { it.keyword == keyword }.firstNotNullOfOrNull { option ->
+            parse(option.args.joinToString(" ")).also {
+                if (it == null) warn(option, SshConfigWarning.Reason.INVALID_VALUE)
+            }
+        }
+
     private fun identityFiles(options: List<Option>): List<String> = options
         .filter { it.keyword == "identityfile" }
         .map { it.args.first() }
@@ -234,7 +250,9 @@ private class ConfigResolver(
         return Endpoint(
             hostname = options.first("hostname") { expandHostName(it, alias).ifBlank { null } } ?: alias,
             port = port ?: options.first("port", ::parsePort) ?: DEFAULT_PORT,
-            username = username ?: options.first("user") { it.ifBlank { null } } ?: defaultUsername,
+            username = username ?: options.firstJoined("user") {
+                it.trim().takeIf(SshConfigParser::isValidUsername)
+            } ?: defaultUsername,
         )
     }
 
@@ -283,7 +301,7 @@ private class ConfigResolver(
             warn(option, SshConfigWarning.Reason.UNSUPPORTED)
             return null
         }
-        val hops = option.args.joinToString("").split(',')
+        val hops = option.args.joinToString(" ").split(',').map { it.trim() }
         if (hops.size > MAX_JUMP_HOPS) {
             warn(option, SshConfigWarning.Reason.INVALID_VALUE)
             return null
@@ -465,14 +483,28 @@ private fun parseTarget(input: String): Target? {
     var text = input.trim()
     val isUri = text.startsWith(URI_SCHEME, ignoreCase = true)
     if (isUri) text = text.drop(URI_SCHEME.length).removeSuffix("/")
-    if (text.isEmpty() || text.any { it.isWhitespace() || it == '/' }) return null
+    if (text.isEmpty()) return null
 
     val at = text.lastIndexOf('@')
-    val username = if (at < 0) null else text.substring(0, at)
-    // In a URI, user:password would put the password into the username.
-    if (username != null && (username.isEmpty() || (isUri && ':' in username))) return null
+    val rawUsername = if (at < 0) null else text.substring(0, at)
+    val username = if (rawUsername == null) {
+        null
+    } else {
+        // In a URI, user:password would put the password into the username.
+        if (isUri && ':' in rawUsername) return null
+        val decoded = if (isUri && '%' in rawUsername) {
+            decodePercentUtf8(rawUsername) ?: return null
+        } else {
+            rawUsername
+        }
+        if (decoded.any { it.isISOControl() || (it.isWhitespace() && it != ' ') }) return null
+        val trimmed = decoded.trim()
+        if (trimmed.isEmpty() || '/' in trimmed || (isUri && ':' in trimmed)) return null
+        trimmed
+    }
 
     val address = text.substring(at + 1)
+    if (address.isEmpty() || address.any { it.isWhitespace() || it == '/' }) return null
     val isBareIpv6 = !address.startsWith("[") && address.count { it == ':' } > 1
     val hasPort = !isBareIpv6 && ':' in address.substringAfterLast(']')
     val hostname: String
@@ -491,4 +523,30 @@ private fun parseTarget(input: String): Target? {
         else -> hostname.none { it in "[]:" }
     }
     return if (valid) Target(username, hostname, port) else null
+}
+
+/** Decodes UTF-8 `%HH` sequences without altering `+`; returns null on malformed escapes or invalid UTF-8. */
+private fun decodePercentUtf8(text: String): String? {
+    val bytes = ByteArrayOutputStream(text.length)
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
+        if (c == '%') {
+            if (i + 2 >= text.length) return null
+            val hi = text[i + 1].digitToIntOrNull(16) ?: return null
+            val lo = text[i + 2].digitToIntOrNull(16) ?: return null
+            bytes.write((hi shl 4) or lo)
+            i += 3
+        } else {
+            val codePoint = Character.codePointAt(text, i)
+            val charCount = Character.charCount(codePoint)
+            bytes.write(text.substring(i, i + charCount).encodeToByteArray())
+            i += charCount
+        }
+    }
+    return try {
+        bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        null
+    }
 }

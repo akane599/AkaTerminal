@@ -10,7 +10,7 @@ package com.ivarna.akassh.ui.terminal
  */
 object TerminalLinks {
 
-    private val CANDIDATE = Regex("""(?i)(?:https?://|www\.)[^\s<>"'`]+""")
+    private val CANDIDATE = Regex("""(?i)(?:https?://|www\.)[^\s<>"'`|\u2500-\u257F]+""")
     private val TRAILING_PUNCTUATION = ".,;:!?"
     private val CLOSERS = mapOf(')' to '(', ']' to '[', '}' to '{')
 

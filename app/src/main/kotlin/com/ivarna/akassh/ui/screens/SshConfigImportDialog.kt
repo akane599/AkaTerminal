@@ -208,7 +208,7 @@ private fun ConfigPreview(
                     importButtonLabel(hosts.size, tunnelsToImport.size),
                     onClick = { onImport(hosts, tunnelsToImport) },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = hosts.isNotEmpty() && hosts.none { it.username.isBlank() },
+                    enabled = hosts.isNotEmpty() && hosts.all { SshConfigParser.isValidUsername(it.username) },
                 )
             }
         },

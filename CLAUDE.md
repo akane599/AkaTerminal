@@ -54,3 +54,53 @@ bash .claude/scripts/gradle-check.sh :app:testDebugUnitTest :terminal-emulator:t
 - Give parallel agents explicit, disjoint file ownership; never run concurrent Gradle builds inside the same working directory.
 - Commit explicit file paths (never `git commit -a`).
 - Run the full unit test, lint, and build suite before finalizing changes.
+
+<!-- BATON:RULES:START -->
+## Handoff protocol (baton)
+
+This workspace keeps durable handoff state so that any agent (Codex, Claude Code, opencode, Antigravity) can take over
+mid-task. Text between these markers is managed by `baton`; put your own rules outside them.
+
+**Which task is it?**
+
+- The user's request is the task. A new request stays the task also when these notes describe an older one:
+  keep the old objective out of it, and replace the snapshot when the new work starts.
+- "Continue" or "devam et" inside a conversation means that conversation's own task. Go on with it; no takeover
+  is needed.
+
+**Taking over earlier work** (a new session asked to continue, resume or pick up what another one left)
+
+1. Run `baton resume` (if `baton` is not on PATH: `python3 ~/.baton/bin/baton resume`). It reports how the
+   previous session ended, its last commands and errors, the git state, whether the notes are stale, and any
+   task that has a record of its own.
+2. Read `AGENT_HANDOFF.md`, then `.agent-handoff/snapshot.md`, `risks.md` and `backlog.md`. Open the other files in `.agent-handoff/` only when the task needs them.
+3. When the notes and the code disagree, trust the code and the resume brief, then correct the notes.
+4. Before changing code, state what the previous agent was doing and the next concrete step. Resume from the
+   brief and the notes instead of asking the user to repeat the task.
+
+**While working**
+
+- After every meaningful step (a patch applied, a build or test that passed or failed, a decision), update `.agent-handoff/snapshot.md` in place: objective, status, next actions, active files, blockers.
+  Do not wait for the end of the task: a session can be cut off at any moment.
+- Record build and test results in `validation.md`, durable decisions in `decisions.md`, follow-ups in `backlog.md`, risks and unknowns in `risks.md`.
+- After updating the notes, run `baton checkpoint -m "<what just happened>"`.
+- Keep the snapshot short and current; replace stale lines instead of appending history.
+- Never put secrets, long logs or transcript dumps in handoff files. Mark unverified facts `UNKNOWN`.
+
+**When a skill keeps its own record of the task**
+
+- Some skills keep the state of their task in files of their own: an audit run by `repo-audit` keeps it under
+  `.audit/`. While such a skill runs, that record is the handoff state. Follow the skill's rules about what
+  may be written in this workspace, also where they allow less than the lines above, and never edit its
+  files by hand.
+- `baton resume` reports such a record and names the skill that continues it. Take the task over through
+  that skill, not from the notes.
+- When that task ends, bring `.agent-handoff/snapshot.md` up to date (what was done, where the result is) and run
+  `baton checkpoint`.
+
+**Before the final response of a non-trivial task**
+
+- Refresh `.agent-handoff/snapshot.md`, then run `baton checkpoint -m "closeout"`.
+
+Files under `.agent-handoff/baton/` are machine-written. Do not edit them.
+<!-- BATON:RULES:END -->

@@ -33,6 +33,8 @@ class TerminalLinksTest {
         assertEquals("https://a.example/x", TerminalLinks.urlIn("\"https://a.example/x\""))
         assertEquals("https://a.example/x", TerminalLinks.urlIn("<https://a.example/x>"))
         assertEquals("https://a.example/x", TerminalLinks.urlIn("url='https://a.example/x'"))
+        assertEquals("https://a.example/x", TerminalLinks.urlIn("│https://a.example/x│"))
+        assertEquals("http://localhost:5173/", TerminalLinks.urlIn("|http://localhost:5173/|"))
     }
 
     @Test

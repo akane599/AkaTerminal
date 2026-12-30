@@ -296,6 +296,47 @@ class JschDialerTest {
     }
 
     @Test
+    fun `spaced Turkish Unicode usernames are preserved in JSch session and auth prompts`() {
+        val username = "ACİL DR"
+        val jschSession = com.jcraft.jsch.JSch().getSession(username, "127.0.0.1", 22)
+        assertEquals(username, jschSession.userName)
+
+        var promptedPasswordUser = ""
+        var promptedKbiUser = ""
+        val interaction = object : SshInteraction {
+            override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean = false
+            override suspend fun promptPassword(hostLabel: String, username: String): String? {
+                promptedPasswordUser = username
+                return "pw"
+            }
+
+            override suspend fun promptPassphrase(keyName: String): String? = null
+            override suspend fun promptKeyboardInteractive(
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? = listOf("ok")
+
+            override suspend fun promptKeyboardInteractive(
+                hostLabel: String,
+                username: String,
+                name: String,
+                instruction: String,
+                fields: List<KeyboardInteractiveField>,
+            ): List<String>? {
+                promptedKbiUser = username
+                return listOf("ok")
+            }
+        }
+        val profile = host("acil", name = "Acil PC").copy(username = username)
+        val prompts = AuthPrompts(profile, interaction)
+        assertTrue(prompts.promptPassword("Password:"))
+        assertEquals(listOf("ok"), prompts.promptKeyboardInteractive(null, "", "", arrayOf("Code:"), booleanArrayOf(true))?.toList())
+        assertEquals(username, promptedPasswordUser)
+        assertEquals(username, promptedKbiUser)
+    }
+
+    @Test
     fun `auth prompts clears password on read, handles empty KBI, and suppresses prompts after cancel`() {
         var passwordCalls = 0
         var kbiCalls = 0

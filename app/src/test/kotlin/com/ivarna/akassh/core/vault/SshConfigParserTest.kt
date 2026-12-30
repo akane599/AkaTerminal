@@ -417,10 +417,60 @@ class SshConfigParserTest {
     @Test
     fun quickConnect_rejectsMalformedInput() {
         val malformed = listOf(
-            "", "   ", "@host", "me@", "host:", "host:0", "host:65536", "host:+22", "host:abc", ":22",
-            "me@:22", "a b", "me@host/path", "[::1", "[::1]22", "[::1]:", "[]:22", "[example.com]:22",
-            "::1]", "1:2:zz", "-oProxyCommand=x", "me@-host", "ssh://", "ssh://me:secret@host", "http://host",
+            "", "   ", "@host", "   @host", "me@", "host:", "host:0", "host:65536", "host:+22", "host:abc", ":22",
+            "me@:22", "a b", "ACİL DR@a b", "me@host/path", "http://ACİL DR@host", "ACİL\tDR@host", "ACİL\nDR@host",
+            "[::1", "[::1]22", "[::1]:", "[]:22", "[example.com]:22",
+            "::1]", "1:2:zz", "-oProxyCommand=x", "me@-host", "ssh://", "ssh://me:secret@host",
+            "ssh://me%3Asecret@host", "ssh://me%2Fbad@host", "ssh://me%0A@host", "ssh://me%ZZ@host", "http://host",
         )
         for (input in malformed) assertNull(input, SshConfigParser.parseQuickConnect(input))
+    }
+
+    @Test
+    fun quickConnect_acceptsSpacedAndUnicodeUsernames() {
+        val expected = mapOf(
+            "ACİL DR@192.168.1.10" to QuickConnectTarget("ACİL DR", "192.168.1.10", 22),
+            "ACİL DR@192.168.1.10:2222" to QuickConnectTarget("ACİL DR", "192.168.1.10", 2222),
+            "  ACİL DR @192.168.1.10  " to QuickConnectTarget("ACİL DR", "192.168.1.10", 22),
+            "ACİL DR@[2001:db8::1]:2222" to QuickConnectTarget("ACİL DR", "2001:db8::1", 2222),
+            "HOSPITAL\\ACİL DR@192.168.1.10" to QuickConnectTarget("HOSPITAL\\ACİL DR", "192.168.1.10", 22),
+            "ACİL DR@corp.local@192.168.1.10" to QuickConnectTarget("ACİL DR@corp.local", "192.168.1.10", 22),
+            "ssh://ACİL DR@192.168.1.10:2222/" to QuickConnectTarget("ACİL DR", "192.168.1.10", 2222),
+            "ssh://AC%C4%B0L%20DR@192.168.1.10:2222" to QuickConnectTarget("ACİL DR", "192.168.1.10", 2222),
+            "ssh://me+1%20two@host" to QuickConnectTarget("me+1 two", "host", 22),
+        )
+        for ((input, target) in expected) {
+            assertEquals(input, target, SshConfigParser.parseQuickConnect(input))
+        }
+    }
+
+    @Test
+    fun configImport_supportsQuotedAndUnquotedSpacedUnicodeUsersAndProxyJump() {
+        val import = parse(
+            """
+            Host klinik-quoted
+                HostName 10.0.0.10
+                User "ACİL DR"
+            Host klinik-unquoted
+                HostName 10.0.0.11
+                User ACİL DR
+            Host klinik-escaped
+                HostName 10.0.0.12
+                User ACİL\ DR
+            Host klinik-domain
+                HostName 10.0.0.13
+                User "HOSPITAL\\ACİL DR"
+            Host behind-jump
+                HostName 10.0.0.20
+                User "ACİL DR"
+                ProxyJump ACİL DR@bastion.example.com:2222
+            """,
+        )
+        assertEquals("ACİL DR", import.host("klinik-quoted").username)
+        assertEquals("ACİL DR", import.host("klinik-unquoted").username)
+        assertEquals("ACİL DR", import.host("klinik-escaped").username)
+        assertEquals("HOSPITAL\\ACİL DR", import.host("klinik-domain").username)
+        assertEquals("ACİL DR@bastion.example.com:2222", import.jumpOf("behind-jump")?.host?.endpointLabel)
+        assertTrue(import.warnings.isEmpty())
     }
 }

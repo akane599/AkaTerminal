@@ -472,7 +472,7 @@ private fun AkaSshRoot(
                                 vault = vault,
                                 interaction = interactionBridge,
                                 connectOptions = AppRuntime::connectOptions,
-                                onBack = ::closeSftp,
+                                onBack = { closeSftp() },
                                 transferManager = sftpTransfers,
                                 isCovered = isCovered,
                             )
@@ -493,7 +493,7 @@ private fun AkaSshRoot(
                         },
                         onClearAll = {
                             scope.launch {
-                                clearAllKnownHosts(vault, ::toast)
+                                clearAllKnownHosts(vault) { toast(it) }
                             }
                         },
                         onBack = { currentScreen = AppScreen.SETTINGS },

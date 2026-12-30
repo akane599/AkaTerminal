@@ -100,7 +100,7 @@ private fun PasswordDialog(prompt: PendingSshPrompt.Password) {
     AkaDialog(
         title = "Password",
         onDismiss = { prompt.respond(null) },
-        confirmButton = { AkaButton("Connect", onClick = ::submit, enabled = password.isNotEmpty()) },
+        confirmButton = { AkaButton("Connect", onClick = { submit() }, enabled = password.isNotEmpty()) },
         dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
@@ -112,7 +112,7 @@ private fun PasswordDialog(prompt: PendingSshPrompt.Password) {
             secret = true,
             autoFocus = true,
             imeAction = ImeAction.Go,
-            onImeAction = ::submit,
+            onImeAction = { submit() },
         )
     }
 }
@@ -126,7 +126,7 @@ private fun PassphraseDialog(prompt: PendingSshPrompt.Passphrase) {
     AkaDialog(
         title = "Unlock key",
         onDismiss = { prompt.respond(null) },
-        confirmButton = { AkaButton("Unlock", onClick = ::submit, enabled = passphrase.isNotEmpty()) },
+        confirmButton = { AkaButton("Unlock", onClick = { submit() }, enabled = passphrase.isNotEmpty()) },
         dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
@@ -137,7 +137,7 @@ private fun PassphraseDialog(prompt: PendingSshPrompt.Passphrase) {
             secret = true,
             autoFocus = true,
             imeAction = ImeAction.Go,
-            onImeAction = ::submit,
+            onImeAction = { submit() },
         )
     }
 }
@@ -166,7 +166,7 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
     AkaDialog(
         title = "The server is asking",
         onDismiss = { prompt.respond(null) },
-        confirmButton = { AkaButton("Continue", onClick = ::submit) },
+        confirmButton = { AkaButton("Continue", onClick = { submit() }) },
         dismissButton = { AkaButton("Cancel", onClick = { prompt.respond(null) }, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
@@ -195,7 +195,7 @@ private fun KeyboardInteractiveDialog(prompt: PendingSshPrompt.KeyboardInteracti
                 secret = !field.echo,
                 autoFocus = index == 0,
                 imeAction = if (isLast) ImeAction.Go else ImeAction.Next,
-                onImeAction = if (isLast) ::submit else null,
+                onImeAction = if (isLast) ({ submit() }) else null,
             )
         }
     }

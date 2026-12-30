@@ -93,6 +93,59 @@ class UiHelpersTest {
     }
 
     @Test
+    fun `spaced and Turkish Unicode usernames are accepted and searchable`() {
+        val acil = host("acil", name = "Acil PC").copy(username = "ACİL DR")
+        val domain = host("ad", name = "AD PC").copy(username = "HOSPITAL\\ACİL DR")
+        assertEquals(emptyMap<HostField, String>(), hostProblems(acil, emptyList()))
+        assertEquals(emptyMap<HostField, String>(), hostProblems(domain, emptyList()))
+
+        for (bad in listOf("ACİL\nDR", "ACİL\tDR", "ACİL\u0000DR")) {
+            assertEquals(
+                setOf(HostField.USERNAME),
+                hostProblems(acil.copy(username = bad), emptyList()).keys,
+            )
+        }
+
+        val hosts = listOf(acil, host("other"))
+        assertEquals(listOf("acil"), hosts.matching("ACİL DR").map { it.id })
+        assertEquals(listOf("acil"), hosts.matching("acil").map { it.id })
+        assertEquals(listOf("acil"), hosts.matching("dr").map { it.id })
+    }
+
+    @Test
+    fun `compose UI does not pass local function references that ignore captured state`() {
+        // Kotlin's FunctionReferenceImpl.equals() ignores captured local variables (KT-53212),
+        // causing Compose and Modifier.clickable to keep stale callbacks across recompositions.
+        val uiFiles = buildList {
+            add(File("src/main/kotlin/com/ivarna/akassh/MainActivity.kt"))
+            File("src/main/kotlin/com/ivarna/akassh/ui").walkTopDown()
+                .filter { it.isFile && it.extension == "kt" }
+                .forEach { add(it) }
+        }
+        val localFunDecl = Regex("""^\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+        val unboundRef = Regex("""(?<![A-Za-z0-9_.])::([A-Za-z_][A-Za-z0-9_]*)""")
+        val offenders = mutableListOf<String>()
+        for (file in uiFiles) {
+            val lines = file.readLines()
+            val localNames = lines.mapNotNull { localFunDecl.find(it)?.groupValues?.get(1) }.toSet()
+            if (localNames.isEmpty()) continue
+            lines.forEachIndexed { idx, line ->
+                unboundRef.findAll(line).forEach { match ->
+                    val name = match.groupValues[1]
+                    if (name in localNames) {
+                        offenders += "${file.path}:${idx + 1}: ::$name"
+                    }
+                }
+            }
+        }
+        assertEquals(
+            "Local function references in Compose UI capture stale state; use lambdas `{ fn() }` instead",
+            emptyList<String>(),
+            offenders,
+        )
+    }
+
+    @Test
     fun `secret-bearing host editor fields are not persisted in rememberSaveable`() {
         val src = File("src/main/kotlin/com/ivarna/akassh/ui/screens/HostEditorSheet.kt").readText()
         assertFalse(

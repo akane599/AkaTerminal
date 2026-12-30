@@ -641,7 +641,7 @@ private fun QuickConnectDialog(
     PromptDialog(
         title = "Quick connect",
         onDismiss = onDismiss,
-        confirm = { AkaButton(if (save) "Save & connect" else "Connect", onClick = ::connect) },
+        confirm = { AkaButton(if (save) "Save & connect" else "Connect", onClick = { connect() }) },
         dismiss = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
         dismissOnClickOutside = false,
     ) {
@@ -656,9 +656,9 @@ private fun QuickConnectDialog(
             error = error,
             mono = true,
             autoFocus = true,
-            keyboardType = KeyboardType.Uri,
+            keyboardType = KeyboardType.Text,
             imeAction = ImeAction.Go,
-            onImeAction = ::connect,
+            onImeAction = { connect() },
         )
         ChoiceTiles(
             label = "Protocol",
@@ -683,7 +683,7 @@ private fun QuickConnectDialog(
                 hint = "Leave empty to be asked.",
                 secret = true,
                 imeAction = ImeAction.Go,
-                onImeAction = ::connect,
+                onImeAction = { connect() },
             )
         }
         Row(

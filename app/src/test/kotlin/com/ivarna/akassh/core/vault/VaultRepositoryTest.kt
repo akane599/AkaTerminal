@@ -545,6 +545,25 @@ class VaultRepositoryTest {
     }
 
     @Test
+    fun spacedUnicodeUsernames_roundTripThroughEncryptedVault() = runTest {
+        val repository = unlocked()
+        val profile = HostProfile(
+            id = "acil-1",
+            name = "Acil Servis",
+            hostname = "192.168.1.50",
+            port = 22,
+            username = "ACİL DR",
+            authMethod = AuthMethod.ASK_EVERY_TIME,
+        )
+        repository.upsertHost(profile)
+
+        val reloaded = unlocked().data().hosts.single()
+        assertEquals(profile, reloaded)
+        assertEquals("ACİL DR", reloaded.username)
+        assertEquals("ACİL DR@192.168.1.50", reloaded.endpointLabel)
+    }
+
+    @Test
     fun parallelChanges_areAllKept() = runTest {
         val repository = unlocked()
         List(50) { async { repository.upsertHost(host("h$it")) } }.awaitAll()

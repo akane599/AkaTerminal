@@ -373,7 +373,7 @@ fun TerminalScreen(
                     DrawerEdgeZone(
                         drawerState = drawerState,
                         rtl = rtl,
-                        onOpen = ::openDrawer,
+                        onOpen = { openDrawer() },
                         onTap = { terminalViewRef?.let { showTerminalIme(it) } },
                         modifier = Modifier.align(EDGE_ZONE_ALIGNMENT),
                     )
@@ -398,7 +398,7 @@ fun TerminalScreen(
                         modState = modState,
                         terminalView = { terminalViewRef },
                         accelerateRepeat = accelerateKeys,
-                        onOpenDrawer = ::openDrawer,
+                        onOpenDrawer = { openDrawer() },
                         onPaste = { TerminalClipboard.pasteWithFeedback(terminalViewRef, context) },
                         onPasteLongPress = { terminalViewRef?.showContextMenu() },
                         modifier = Modifier.fillMaxWidth(),

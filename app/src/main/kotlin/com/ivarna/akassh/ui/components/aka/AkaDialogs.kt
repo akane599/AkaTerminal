@@ -1,6 +1,9 @@
 package com.ivarna.akassh.ui.components.aka
 
+import android.os.Build
+import android.view.ViewGroup
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -154,11 +157,23 @@ fun AkaFormDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        // Otherwise Android may also pan the window, on top of the padding for the keyboard.
+        // Fit the full screen so WindowInsets.safeDrawing (status bar, nav bar and IME) reaches
+        // Scaffold instead of Android 15+ shrinking the Dialog frame behind Compose 1.6's back.
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         SideEffect {
-            @Suppress("DEPRECATION")
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                @Suppress("DEPRECATION")
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val attrs = window.attributes
+                    if (attrs.fitInsetsTypes != 0) {
+                        attrs.fitInsetsTypes = 0
+                        window.attributes = attrs
+                    }
+                }
+            }
         }
         val background = MaterialTheme.colorScheme.background
         Scaffold(

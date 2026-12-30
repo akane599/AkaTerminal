@@ -143,7 +143,7 @@ fun HostEditorDialog(
         actions = {
             AkaButton(
                 "Save",
-                onClick = ::save,
+                onClick = { save() },
                 contentPadding = PaddingValues(horizontal = AkaSpacing.lg, vertical = AkaSpacing.sm),
             )
         },
@@ -342,7 +342,11 @@ internal fun hostProblems(host: HostProfile, otherHosts: List<HostProfile>): Map
         put(HostField.HOSTNAME, "Only the hostname or IP address")
     }
     if (host.port !in 1..65535) put(HostField.PORT, "1 to 65535")
-    if (host.username.isBlank()) put(HostField.USERNAME, "Enter a username")
+    when {
+        host.username.isBlank() -> put(HostField.USERNAME, "Enter a username")
+        !SshConfigParser.isValidUsername(host.username) ->
+            put(HostField.USERNAME, "Username can't contain line breaks or control characters")
+    }
     if (jumpRoute(host, otherHosts) == null) {
         put(HostField.JUMP_HOST, "These jump hosts lead back to each other. Choose another one.")
     }
