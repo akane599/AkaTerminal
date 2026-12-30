@@ -224,4 +224,24 @@ class TerminalKeyCodesTest {
         TerminalKeyInjector.injectKey(view, "ab", ctrl = false, alt = true, shift = false)
         assertEquals(listOf('a'.code to false, 'b'.code to false), client.codePoints)
     }
+
+    @Test
+    fun injectKey_dispatchesClearLineAndDeleteWordMacrosThroughInputCodePoint() {
+        val client = RecordingTerminalViewClient()
+        val view = newTerminalView(client)
+
+        TerminalKeyInjector.injectKey(null, TerminalExtraKeysLayout.CLEAR_LINE, ctrl = false, alt = false, shift = false)
+        TerminalKeyInjector.injectKey(null, TerminalExtraKeysLayout.WORD_DEL, ctrl = false, alt = false, shift = false)
+
+        TerminalKeyInjector.injectKey(view, TerminalExtraKeysLayout.CLEAR_LINE, ctrl = false, alt = true, shift = false)
+        assertEquals(listOf('e'.code to true, 'u'.code to true), client.codePoints)
+        assertTrue(client.keyDownEvents.isEmpty())
+        assertTrue(client.keyUpEvents.isEmpty())
+
+        client.codePoints.clear()
+        TerminalKeyInjector.injectKey(view, TerminalExtraKeysLayout.WORD_DEL, ctrl = false, alt = false, shift = false)
+        assertEquals(listOf('w'.code to true), client.codePoints)
+        assertTrue(client.keyDownEvents.isEmpty())
+        assertTrue(client.keyUpEvents.isEmpty())
+    }
 }

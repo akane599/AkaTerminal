@@ -83,10 +83,10 @@ class KeyRepeatTest {
 
     @Test
     fun navigationAndDeleteKeysRepeatButOneShotKeysDoNot() {
-        listOf("UP", "DOWN", "LEFT", "RIGHT", "PGUP", "PGDN", "BKSP", "DEL").forEach {
+        listOf("UP", "DOWN", "LEFT", "RIGHT", "PGUP", "PGDN", "BKSP", "DEL", "WORD_DEL").forEach {
             assertTrue(it, KeyRepeat.isRepeatable(it))
         }
-        listOf("ESC", "TAB", "ENTER", "INS", "F1", "/").forEach {
+        listOf("ESC", "TAB", "ENTER", "INS", "F1", "/", "CLEAR_LINE").forEach {
             assertFalse(it, KeyRepeat.isRepeatable(it))
         }
     }

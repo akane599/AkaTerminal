@@ -19,6 +19,15 @@ public interface TerminalTransport {
         void onOutput(byte[] data, int offset, int length);
 
         /**
+         * Delivers a complete atomic screen frame (e.g. a Mosh diff) so the session can bracket
+         * it with synchronized output (DECSET 2026) and avoid mid-frame tearing or clear flashes.
+         * Defaults to {@link #onOutput} for listeners that inspect raw transport bytes.
+         */
+        default void onFrameOutput(byte[] data, int offset, int length) {
+            onOutput(data, offset, length);
+        }
+
+        /**
          * Called once when the remote session terminates (0 = clean, >0 = exit code, <0 = error/drop).
          * Call it after the last {@link #onOutput} has returned: output after it is dropped.
          */
@@ -37,6 +46,12 @@ public interface TerminalTransport {
 
     /** Notify remote endpoint of a settled terminal size change. */
     void resize(int columns, int rows);
+
+    /**
+     * Request a remote full-screen redraw at the current size (e.g. a zero-reflow SIGWINCH nudge
+     * on SSH). Transports without an explicit redraw mechanism may ignore this.
+     */
+    default void refreshSize(int columns, int rows) {}
 
     /** Disconnect and release resources (must be idempotent). */
     void close();

@@ -24,7 +24,7 @@ object KeyRepeat {
     const val MIN_INTERVAL_MS = 30L
 
     /** Toolbar key names (see [TerminalKeyCodes]) that repeat while held. */
-    val REPEATABLE_KEYS: Set<String> = setOf("UP", "DOWN", "LEFT", "RIGHT", "PGUP", "PGDN", "BKSP", "DEL")
+    val REPEATABLE_KEYS: Set<String> = setOf("UP", "DOWN", "LEFT", "RIGHT", "PGUP", "PGDN", "BKSP", "DEL", "WORD_DEL")
 
     fun isRepeatable(key: String): Boolean = key in REPEATABLE_KEYS
 

@@ -301,6 +301,22 @@ class MoshSspTransport private constructor(
         wake.trySend(Unit)
     }
 
+    override fun refreshSize(columns: Int, rows: Int) {
+        synchronized(lock) {
+            if (!isStarted || isClosing || end != null) return
+            val target = UserAction.Resize(columns, rows)
+            size = target
+            if (!isRepaintRequested) {
+                isRepaintRequested = true
+                // Narrowing by 1 column guarantees mosh-server clears/repaints the screen and sends
+                // SIGWINCH to tmux/TUIs; onRepainted() immediately restores the real width.
+                actions.addLast(target.copy(width = if (target.width > 1) target.width - 1 else 2))
+            }
+            isSyncRequested = true
+        }
+        wake.trySend(Unit)
+    }
+
     override fun close() {
         val pending = synchronized(lock) {
             if (isClosing) return
@@ -602,12 +618,23 @@ class MoshSspTransport private constructor(
     }
 
     /**
+     * Tells the server our current [remoteNum] right away (rate-limited by [sendInterval]) when an
+     * out-of-sequence diff reveals packet loss, instead of waiting up to [MoshTimings.heartbeatMs]
+     * while a fast AI CLI / tmux stream overflows the server's 32-state history.
+     */
+    private fun scheduleGapAck(now: Long) {
+        if (power.isQuiet) return
+        val at = maxOf(now, lastSentAt + sendInterval())
+        ackAt = minOf(ackAt ?: at, at)
+    }
+
+    /**
      * [remoteNum] is newer than the state the server's diff starts from. Normally our next
      * acknowledgement fixes that. But if the server has already forgotten the state that is shown, it
      * can't: then only a repaint helps, which a change of size brings about. [onRepainted] undoes it.
      */
     private fun onStaleBase(now: Long) {
-        scheduleAck(now)
+        scheduleGapAck(now)
         if (power.isQuiet || isRepaintRequested) return
         val since = staleBaseSince ?: now.also { staleBaseSince = it }
         if (now - since < maxOf(timings.staleBaseMs, 2 * retryTimeout())) return
@@ -946,16 +973,39 @@ class MoshSspTransport private constructor(
             }
             isApplicable(instruction, screen).also {
                 if (!it && !isFinal) {
-                    // A base newer than ours means that a packet was lost. The server notices by itself.
-                    if (java.lang.Long.compareUnsigned(instruction.oldNum, remoteNum) < 0) onStaleBase(now)
+                    if (java.lang.Long.compareUnsigned(instruction.oldNum, remoteNum) < 0) {
+                        onStaleBase(now)
+                    } else {
+                        // A packet was lost on the way (oldNum > remoteNum): tell the server our
+                        // current remoteNum quickly so it resends a diff from remoteNum.
+                        scheduleGapAck(now)
+                    }
                     return
                 }
             }
         }
 
         if (isApplicable) {
-            if (instruction.oldNum == 0L && diff.isNotEmpty()) output(BLANK_SCREEN, listener)
-            for (action in screen) if (action is HostAction.HostBytes) output(action.bytes, listener)
+            val includeBlank = instruction.oldNum == 0L && diff.isNotEmpty()
+            var totalBytes = if (includeBlank) BLANK_SCREEN.size else 0
+            for (action in screen) {
+                if (action is HostAction.HostBytes) totalBytes += action.bytes.size
+            }
+            if (totalBytes > 0) {
+                val frame = ByteArray(totalBytes)
+                var pos = 0
+                if (includeBlank) {
+                    BLANK_SCREEN.copyInto(frame, pos)
+                    pos += BLANK_SCREEN.size
+                }
+                for (action in screen) {
+                    if (action is HostAction.HostBytes) {
+                        action.bytes.copyInto(frame, pos)
+                        pos += action.bytes.size
+                    }
+                }
+                outputFrame(frame, listener)
+            }
         }
 
         synchronized(lock) {
@@ -985,6 +1035,11 @@ class MoshSspTransport private constructor(
     /** Blocks while the terminal is behind, and with it the receiving: what gets lost is sent again. */
     private fun output(bytes: ByteArray, listener: TerminalTransport.Listener) = synchronized(receiveLock) {
         if (!isEndReported && bytes.isNotEmpty()) listener.onOutput(bytes, 0, bytes.size)
+    }
+
+    /** Delivers a whole Mosh screen diff atomically so the session can bracket it with DECSET 2026. */
+    private fun outputFrame(bytes: ByteArray, listener: TerminalTransport.Listener) = synchronized(receiveLock) {
+        if (!isEndReported && bytes.isNotEmpty()) listener.onFrameOutput(bytes, 0, bytes.size)
     }
 
     private fun reportEnd(ended: End, listener: TerminalTransport.Listener) {

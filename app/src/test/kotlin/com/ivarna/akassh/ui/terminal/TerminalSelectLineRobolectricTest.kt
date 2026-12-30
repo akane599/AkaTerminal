@@ -1,0 +1,197 @@
+package com.ivarna.akassh.ui.terminal
+
+import android.app.Activity
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.widget.FrameLayout
+import com.ivarna.akassh.AppRuntimeResetRule
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.TerminalTransport
+import com.termux.view.TerminalView
+import com.termux.view.TerminalViewClient
+import com.termux.view.textselection.TextSelectionCursorController
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class TerminalSelectLineRobolectricTest {
+
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
+
+    private val createdSessions = mutableListOf<TerminalSession>()
+
+    @After
+    fun tearDown() {
+        createdSessions.forEach { runCatching { it.finishIfRunning() } }
+        createdSessions.clear()
+    }
+
+    @Test
+    fun selectLine_expandsWordSelectionAcrossSoftWrappedLogicalLine() {
+        val view = createLaidOutView(
+            columns = 12,
+            rows = 6,
+            output = "first\r\n" +
+                "abcdefghijklMNOPQR\r\n" +
+                "last\r\n",
+        )
+        // Row 1 holds "abcdefghijkl" (soft-wrapped), row 2 holds "MNOPQR".
+        val controller = startSelectionAtRow(view, row = 2, col = 1)
+        assertEquals("MNOPQR", controller.selectedText)
+
+        controller.selectLine()
+
+        assertTrue("selectLine must keep selection mode active for immediate Copy", controller.isActive)
+        assertEquals("abcdefghijklMNOPQR", controller.selectedText)
+        val sel = IntArray(4)
+        controller.getSelectors(sel)
+        assertEquals(1, sel[0]) // y1
+        assertEquals(2, sel[1]) // y2
+        assertEquals(0, sel[2]) // x1
+        assertEquals(5, sel[3]) // x2 (inclusive last non-space col of "MNOPQR")
+    }
+
+    @Test
+    fun selectLine_selectsSingleLineTrimmingTrailingBlankColumns() {
+        val view = createLaidOutView(
+            columns = 20,
+            rows = 5,
+            output = "echo hello world\r\nsecond\r\n",
+        )
+        val controller = startSelectionAtRow(view, row = 0, col = 6)
+        assertEquals("hello", controller.selectedText)
+
+        controller.selectLine()
+
+        assertEquals("echo hello world", controller.selectedText)
+        val sel = IntArray(4)
+        controller.getSelectors(sel)
+        assertEquals(0, sel[0])
+        assertEquals(0, sel[1])
+        assertEquals(0, sel[2])
+        assertEquals("echo hello world".length - 1, sel[3])
+    }
+
+    @Test
+    fun selectLine_includesWideCjkCharactersWithoutSplittingCells() {
+        val view = createLaidOutView(
+            columns = 20,
+            rows = 4,
+            output = "hi 你好\r\n",
+        )
+        val controller = startSelectionAtRow(view, row = 0, col = 0)
+        assertEquals("hi", controller.selectedText)
+
+        controller.selectLine()
+
+        assertEquals("hi 你好", controller.selectedText)
+    }
+
+    private fun startSelectionAtRow(view: TerminalView, row: Int, col: Int): TextSelectionCursorController {
+        val fontWidth = view.mRenderer.fontWidth
+        val lineSpacing = view.mRenderer.fontLineSpacing.toFloat()
+        val x = (col + 0.5f) * fontWidth
+        val y = (row + 0.5f) * lineSpacing
+        val now = SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+        try {
+            view.startTextSelectionMode(event)
+        } finally {
+            event.recycle()
+        }
+        val getter = TerminalView::class.java
+            .getDeclaredMethod("getTextSelectionCursorController")
+            .apply { isAccessible = true }
+        return getter.invoke(view) as TextSelectionCursorController
+    }
+
+    private fun createLaidOutView(columns: Int, rows: Int, output: String): TerminalView {
+        val noOpTransport = object : TerminalTransport {
+            override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) {}
+            override fun write(data: ByteArray, offset: Int, count: Int) {}
+            override fun resize(columns: Int, rows: Int) {}
+            override fun close() {}
+        }
+        val sessionClient = object : TerminalSessionClient {
+            override fun onTextChanged(changedSession: TerminalSession) {}
+            override fun onTitleChanged(changedSession: TerminalSession) {}
+            override fun onSessionFinished(finishedSession: TerminalSession) {}
+            override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}
+            override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+            override fun onBell(session: TerminalSession) {}
+            override fun onColorsChanged(session: TerminalSession) {}
+            override fun onTerminalCursorStateChange(state: Boolean) {}
+            override fun getTerminalCursorStyle(): Int? = null
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
+        }
+        val viewClient = object : TerminalViewClient {
+            override fun onScale(scale: Float): Float = scale
+            override fun onSingleTapUp(e: MotionEvent?) {}
+            override fun shouldBackButtonBeMappedToEscape(): Boolean = false
+            override fun shouldEnforceCharBasedInput(): Boolean = false
+            override fun shouldUseCtrlSpaceWorkaround(): Boolean = false
+            override fun isTerminalViewSelected(): Boolean = true
+            override fun copyModeChanged(copyMode: Boolean) {}
+            override fun onKeyDown(keyCode: Int, e: android.view.KeyEvent?, session: TerminalSession?): Boolean = false
+            override fun onKeyUp(keyCode: Int, e: android.view.KeyEvent?): Boolean = false
+            override fun onLongPress(event: MotionEvent?): Boolean = false
+            override fun readControlKey(): Boolean = false
+            override fun readAltKey(): Boolean = false
+            override fun readShiftKey(): Boolean = false
+            override fun readFnKey(): Boolean = false
+            override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?): Boolean = false
+            override fun onEmulatorSet() {}
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
+        }
+        val session = TerminalSession(noOpTransport, 100, sessionClient)
+        createdSessions += session
+        session.updateSize(columns, rows, 0, 0)
+        val bytes = output.toByteArray(Charsets.UTF_8)
+        session.emulator.append(bytes, bytes.size)
+
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = TerminalView(activity, null).apply {
+            setTerminalViewClient(viewClient)
+            setTextSize(24)
+            // Robolectric's Paint returns 0 for measureText/getFontSpacing; inject realistic
+            // cell metrics so getColumnAndRow() and selection handles run deterministically.
+            val renderer = mRenderer
+            renderer.javaClass.getDeclaredField("mFontWidth").apply { isAccessible = true }.setFloat(renderer, 12f)
+            renderer.javaClass.getDeclaredField("mFontLineSpacing").apply { isAccessible = true }.setInt(renderer, 24)
+            renderer.javaClass.getDeclaredField("mFontLineSpacingAndAscent").apply { isAccessible = true }.setInt(renderer, 0)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            attachSession(session)
+            mEmulator = session.emulator
+        }
+        val container = FrameLayout(activity)
+        container.addView(view, FrameLayout.LayoutParams(columns * 12, rows * 24))
+        activity.setContentView(container)
+        // Re-ensure exact test grid dimensions & content after initial activity layout.
+        session.updateSize(columns, rows, 0, 0)
+        view.mEmulator = session.emulator
+        return view
+    }
+}

@@ -34,6 +34,7 @@ public class TextSelectionCursorController implements CursorController {
     public final int ACTION_COPY = 1;
     public final int ACTION_PASTE = 2;
     public final int ACTION_MORE = 3;
+    public final int ACTION_SELECT_LINE = 4;
 
     public TextSelectionCursorController(TerminalView terminalView) {
         this.terminalView = terminalView;
@@ -116,6 +117,7 @@ public class TextSelectionCursorController implements CursorController {
 
                 ClipboardManager clipboard = (ClipboardManager) terminalView.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
                 menu.add(Menu.NONE, ACTION_COPY, Menu.NONE, R.string.copy_text).setShowAsAction(show);
+                menu.add(Menu.NONE, ACTION_SELECT_LINE, Menu.NONE, R.string.select_line_text).setShowAsAction(show);
                 menu.add(Menu.NONE, ACTION_PASTE, Menu.NONE, R.string.paste_text).setEnabled(clipboard != null && clipboard.hasPrimaryClip()).setShowAsAction(show);
                 menu.add(Menu.NONE, ACTION_MORE, Menu.NONE, R.string.text_selection_more);
                 return true;
@@ -138,6 +140,9 @@ public class TextSelectionCursorController implements CursorController {
                         String selectedText = getSelectedText();
                         terminalView.mTermSession.onCopyTextToClipboard(selectedText);
                         terminalView.stopTextSelectionMode();
+                        break;
+                    case ACTION_SELECT_LINE:
+                        selectLine();
                         break;
                     case ACTION_PASTE:
                         terminalView.stopTextSelectionMode();
@@ -363,6 +368,61 @@ public class TextSelectionCursorController implements CursorController {
         sel[1] = mSelY2;
         sel[2] = mSelX1;
         sel[3] = mSelX2;
+    }
+
+    /**
+     * Expands the current selection across the entire logical line (including soft-wrapped rows
+     * above and below), keeping selection mode active so the user can copy or fine-tune handles.
+     */
+    public void selectLine() {
+        if (!isActive() || terminalView.mEmulator == null) return;
+        TerminalBuffer screen = terminalView.mEmulator.getScreen();
+        int columns = terminalView.mEmulator.mColumns;
+        if (columns <= 0) return;
+
+        int minRow = -screen.getActiveTranscriptRows();
+        int maxRow = terminalView.mEmulator.mRows - 1;
+        if (minRow > maxRow) return;
+
+        int y1 = Math.max(minRow, Math.min(mSelY1, maxRow));
+        int y2 = Math.max(minRow, Math.min(mSelY2, maxRow));
+        if (y1 > y2) {
+            int tmp = y1;
+            y1 = y2;
+            y2 = tmp;
+        }
+        while (y1 > minRow && screen.getLineWrap(y1 - 1)) {
+            y1--;
+        }
+        while (y2 < maxRow && screen.getLineWrap(y2)) {
+            y2++;
+        }
+
+        mSelX1 = 0;
+        mSelY1 = y1;
+        mSelX2 = lastNonSpaceColumn(screen, y2, columns);
+        mSelY2 = y2;
+        render();
+        terminalView.invalidate();
+    }
+
+    private int lastNonSpaceColumn(TerminalBuffer screen, int row, int columns) {
+        String rowText = screen.getSelectedText(0, row, columns, row, false, false);
+        if (rowText.isEmpty()) return 0;
+        int col = 0;
+        int lastNonSpaceEndCol = 0;
+        for (int i = 0; i < rowText.length(); ) {
+            int cp = Character.codePointAt(rowText, i);
+            int width = WcWidth.width(cp);
+            if (width > 0) {
+                if (!Character.isWhitespace(cp)) {
+                    lastNonSpaceEndCol = col + width - 1;
+                }
+                col += width;
+            }
+            i += Character.charCount(cp);
+        }
+        return Math.max(0, Math.min(lastNonSpaceEndCol, columns - 1));
     }
 
     /** Get the currently selected text. */

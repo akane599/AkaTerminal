@@ -5,13 +5,39 @@
     <string name="terminal_paste_more">More clipboard actions</string>
     <string name="terminal_clipboard_empty">Nothing to paste</string>
     <string name="terminal_copied">Copied</string>
+    <string name="terminal_screen_copied">Screen copied</string>
     <string name="terminal_output_copied">Output copied</string>
+    <string name="terminal_nothing_to_copy">Nothing on screen to copy</string>
     <string name="terminal_copy_failed">Couldn\'t copy to the clipboard</string>
+    <string name="terminal_menu_select_text">Select text…</string>
+    <string name="terminal_menu_copy_screen">Copy screen</string>
     <string name="terminal_menu_paste">Paste</string>
     <string name="terminal_menu_links">Open a link…</string>
     <string name="terminal_menu_copy_all">Copy all output</string>
     <string name="terminal_menu_share">Share output</string>
+    <string name="terminal_menu_refresh">Refresh screen</string>
+    <string name="terminal_jump_to_bottom">Jump to bottom</string>
     <string name="terminal_share_title">Share terminal output</string>
+
+    <!-- Select text sheet -->
+    <string name="terminal_select_text">Select text</string>
+    <string name="terminal_select_text_more">Copy screen</string>
+    <string name="terminal_select_scope_screen">Screen</string>
+    <string name="terminal_select_scope_output">Recent output</string>
+    <string name="terminal_select_hint">Double-tap or drag to select. Wrapped lines are joined.</string>
+    <string name="terminal_select_copy_selection">Copy selection</string>
+    <string name="terminal_select_copy_screen">Copy screen</string>
+    <string name="terminal_select_copy_all">Copy all</string>
+    <string name="terminal_select_share">Share</string>
+    <string name="terminal_select_empty">No terminal output yet</string>
+
+    <!-- Compose bar (local command / prompt input) -->
+    <string name="terminal_compose_toggle">Command input bar</string>
+    <string name="terminal_compose_placeholder">Type a command or prompt…</string>
+    <string name="terminal_compose_clear">Clear input</string>
+    <string name="terminal_compose_undo">Restore cleared input</string>
+    <string name="terminal_compose_send">Send with Enter</string>
+    <string name="terminal_compose_insert">Insert without Enter</string>
 
     <!-- Links: tap a link in the output to open it; the menu lists every link. -->
     <string name="terminal_link_no_app">No app can open this link</string>

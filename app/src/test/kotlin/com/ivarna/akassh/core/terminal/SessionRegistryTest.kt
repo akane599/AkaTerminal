@@ -752,6 +752,90 @@ class SessionRegistryTest {
         assertEquals(5, coveredSshProfiles.size)
     }
 
+    @Test
+    fun `sendComposedInput rejects empty, unknown, and disconnected tabs and delivers bracketed paste`() {
+        val id = open()
+        sshStates.last()(SshTransportState.Connected)
+
+        assertFalse(registry.sendComposedInput(id, "", pressEnter = true, enterDelayMs = 0L))
+        assertFalse(registry.sendComposedInput("missing-id", "ls", pressEnter = true, enterDelayMs = 0L))
+        assertTrue(registry.sendComposedInput(id, "ls", pressEnter = true, enterDelayMs = 0L))
+
+        disconnect(id, exitStatus = 0)
+        assertFalse(registry.sendComposedInput(id, "ls", pressEnter = true, enterDelayMs = 0L))
+
+        val written = mutableListOf<String>()
+        val lock = Any()
+        val transport = object : com.termux.terminal.TerminalTransport {
+            override fun start(columns: Int, rows: Int, listener: com.termux.terminal.TerminalTransport.Listener) {}
+            override fun write(data: ByteArray, offset: Int, length: Int) {
+                synchronized(lock) { written += String(data, offset, length, Charsets.UTF_8) }
+            }
+            override fun resize(columns: Int, rows: Int) {}
+            override fun close() {}
+        }
+        val client = object : TerminalSessionClient {
+            override fun onTextChanged(changedSession: TerminalSession) {}
+            override fun onTitleChanged(changedSession: TerminalSession) {}
+            override fun onSessionFinished(finishedSession: TerminalSession) {}
+            override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}
+            override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+            override fun onBell(session: TerminalSession) {}
+            override fun onColorsChanged(session: TerminalSession) {}
+            override fun onTerminalCursorStateChange(state: Boolean) {}
+            override fun getTerminalCursorStyle(): Int? = null
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
+        }
+        val session = TerminalSession(transport, 100, client)
+        try {
+            session.updateSize(80, 24)
+            // Enable bracketed paste mode on the emulator.
+            val enableBp = "\u001b[?2004h".toByteArray(Charsets.UTF_8)
+            session.emulator.append(enableBp, enableBp.size)
+
+            fun awaitOutput(expected: String) {
+                val deadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val joined = synchronized(lock) { written.joinToString("") }
+                    if (joined == expected) return
+                    Thread.sleep(10)
+                }
+                assertEquals(expected, synchronized(lock) { written.joinToString("") })
+            }
+
+            // Insert without Enter: bracketed, newline → CR, ESC stripped, no trailing CR.
+            runBlocking {
+                SessionRegistry.deliverComposedInput(
+                    session = session,
+                    text = "line1\n\u001bline2",
+                    pressEnter = false,
+                    enterDelayMs = 0L,
+                )
+            }
+            awaitOutput("\u001b[200~line1\rline2\u001b[201~")
+
+            synchronized(lock) { written.clear() }
+            // Send with Enter: bracketed paste followed by separate CR.
+            runBlocking {
+                SessionRegistry.deliverComposedInput(
+                    session = session,
+                    text = "echo hi",
+                    pressEnter = true,
+                    enterDelayMs = 0L,
+                )
+            }
+            awaitOutput("\u001b[200~echo hi\u001b[201~\r")
+        } finally {
+            session.finishIfRunning()
+        }
+    }
+
     private fun collectHostProfiles(root: Any?): List<HostProfile> {
         if (root == null) return emptyList()
         val found = mutableListOf<HostProfile>()

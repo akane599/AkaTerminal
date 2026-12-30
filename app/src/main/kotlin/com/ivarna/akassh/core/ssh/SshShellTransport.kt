@@ -47,6 +47,9 @@ internal interface ShellChannel {
 
     fun resize(size: TerminalSize)
 
+    /** Forces a remote redraw at [size] (e.g. SIGWINCH even when cols/rows haven't changed). */
+    fun refresh(size: TerminalSize) = resize(size)
+
     /** Call after [input] has ended. */
     fun awaitExit(): ShellExit
 
@@ -162,6 +165,11 @@ class SshShellTransport internal constructor(
         if (shell != null) scope.launch { applySize() }
     }
 
+    override fun refreshSize(columns: Int, rows: Int) {
+        wantedSize = TerminalSize(columns, rows)
+        if (shell != null) scope.launch { forceRefreshSize() }
+    }
+
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
         connectProfile = null
@@ -253,6 +261,16 @@ class SshShellTransport internal constructor(
         }
     }
 
+    /** Sends a remote SIGWINCH refresh even when [wantedSize] matches [appliedSize]. Network I/O. */
+    private fun forceRefreshSize() {
+        val current = shell ?: return
+        synchronized(resizeLock) {
+            val size = wantedSize
+            current.refresh(size)
+            appliedSize = size
+        }
+    }
+
     private fun release() {
         channel?.close()
         lease?.close()
@@ -298,7 +316,16 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
         channel.connect(timeoutMs)
     }
 
+    private var refreshPixelParity = false
+
     override fun resize(size: TerminalSize) = channel.setPtySize(size.columns, size.rows, 0, 0)
+
+    override fun refresh(size: TerminalSize) {
+        // Toggling ws_xpixel (0 <-> 1) leaves ws_col/ws_row unchanged (zero reflow) while ensuring
+        // Linux tty_do_resize sees a different winsize struct and sends a fresh SIGWINCH to tmux/TUIs.
+        refreshPixelParity = !refreshPixelParity
+        channel.setPtySize(size.columns, size.rows, if (refreshPixelParity) 1 else 0, 0)
+    }
 
     override fun awaitExit(): ShellExit {
         // The exit status and the close follow the end of the output.

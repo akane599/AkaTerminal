@@ -38,8 +38,19 @@ object TerminalClipboard {
      */
     internal const val SHARE_LIMIT_CHARS = 100_000
 
+    /** Cap for the in-app selectable text sheet so native TextView layout stays instant. */
+    internal const val SELECT_TEXT_LIMIT_CHARS = 50_000
+
     internal fun tailForShare(text: String, limit: Int = SHARE_LIMIT_CHARS): String =
         if (text.length <= limit) text else text.takeLast(limit)
+
+    /** Keeps up to [limit] trailing characters, starting on a whole line boundary when trimmed. */
+    internal fun tailForSelect(text: String, limit: Int = SELECT_TEXT_LIMIT_CHARS): String {
+        if (text.length <= limit) return text
+        val tail = text.takeLast(limit)
+        val newline = tail.indexOf('\n')
+        return if (newline in 0 until tail.length - 1) tail.substring(newline + 1) else tail
+    }
 
     /** True for Ctrl+Shift+V and a keyboard's dedicated Paste key. */
     internal fun isPasteShortcut(keyCode: Int, ctrl: Boolean, shift: Boolean): Boolean =
@@ -58,6 +69,7 @@ object TerminalClipboard {
     fun paste(view: TerminalView?): PasteResult {
         val session = view?.currentSession ?: return PasteResult.NO_SESSION
         if (!hasText(view.context)) return PasteResult.EMPTY
+        view.scrollToBottom()
         session.onPasteTextFromClipboard()
         return PasteResult.PASTED
     }
@@ -119,6 +131,40 @@ object TerminalClipboard {
         val screen = view?.currentSession?.emulator?.screen ?: return null
         visibleTranscriptWithFullLinesJoined(screen)
     }.getOrNull()
+
+    /**
+     * Snapshots only the rows currently visible in [view]'s viewport, with soft-wrapped lines
+     * joined and SGR 8 invisible cells replaced by `' '`. Must run on the main thread.
+     */
+    fun visibleScreen(view: TerminalView?): String? = runCatching {
+        val emulator = view?.currentSession?.emulator ?: return null
+        visibleScreenText(emulator.screen, view.topRow, emulator.mRows)
+            .takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /**
+     * Snapshots the recent transcript for the native Select Text sheet (soft-wrapped lines joined,
+     * SGR 8 invisible replaced by `' '`, capped to [limit] trailing chars). Must run on the main thread.
+     */
+    fun selectableOutput(view: TerminalView?, limit: Int = SELECT_TEXT_LIMIT_CHARS): String? = runCatching {
+        val screen = view?.currentSession?.emulator?.screen ?: return null
+        val text = visibleRowsWithFullLinesJoined(
+            screen = screen,
+            startRow = -screen.activeTranscriptRows,
+            endRow = screen.activeRows - screen.activeTranscriptRows - 1,
+        )
+        tailForSelect(trimBlankLines(text), limit).takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /** Copies the currently visible terminal viewport, or tells the user when it is blank. */
+    fun copyVisibleScreen(view: TerminalView?, ctx: Context) {
+        val text = visibleScreen(view)
+        if (text == null) {
+            Toast.makeText(ctx, R.string.terminal_nothing_to_copy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        copy(ctx, tailForShare(text), R.string.terminal_screen_copied)
+    }
 
     /** Extracts up to [limit] most recent distinct links from [text], newest first. Safe off main thread. */
     internal fun linksFromTranscript(text: String, limit: Int = MAX_LINKS): List<String> =
@@ -209,8 +255,19 @@ object TerminalClipboard {
     internal fun visibleTranscriptWithFullLinesJoined(screen: TerminalBuffer): String {
         val activeTranscript = screen.activeTranscriptRows
         val screenRows = screen.activeRows - activeTranscript
-        val startRow = -activeTranscript
-        val endRow = screenRows - 1
+        return visibleRowsWithFullLinesJoined(screen, -activeTranscript, screenRows - 1).trim()
+    }
+
+    internal fun visibleScreenText(screen: TerminalBuffer, topRow: Int, viewportRows: Int): String {
+        val activeTranscript = screen.activeTranscriptRows
+        val screenRows = screen.activeRows - activeTranscript
+        if (screenRows <= 0 || viewportRows <= 0) return ""
+        val startRow = topRow.coerceIn(-activeTranscript, screenRows - 1)
+        val endRow = (startRow + viewportRows - 1).coerceAtMost(screenRows - 1)
+        return trimBlankLines(visibleRowsWithFullLinesJoined(screen, startRow, endRow))
+    }
+
+    private fun visibleRowsWithFullLinesJoined(screen: TerminalBuffer, startRow: Int, endRow: Int): String {
         if (startRow > endRow) return ""
 
         val builder = StringBuilder()
@@ -230,7 +287,27 @@ object TerminalClipboard {
                 builder.append('\n')
             }
         }
-        return builder.toString().trim()
+        return builder.toString()
+    }
+
+    /** Drops leading and trailing blank lines while keeping indentation on the first non-blank line. */
+    internal fun trimBlankLines(text: String): String {
+        val trimmedEnd = text.trimEnd()
+        if (trimmedEnd.isEmpty()) return ""
+        var lineStart = 0
+        while (lineStart < trimmedEnd.length) {
+            val lineEnd = trimmedEnd.indexOf('\n', lineStart).let { if (it == -1) trimmedEnd.length else it }
+            var hasVisible = false
+            for (i in lineStart until lineEnd) {
+                if (!trimmedEnd[i].isWhitespace()) {
+                    hasVisible = true
+                    break
+                }
+            }
+            if (hasVisible) return trimmedEnd.substring(lineStart)
+            lineStart = lineEnd + 1
+        }
+        return ""
     }
 
     internal fun visibleWordAtLocation(screen: TerminalBuffer, column: Int, row: Int): String {
@@ -351,19 +428,45 @@ object TerminalClipboard {
      * The menu behind the selection toolbar's "More…" (TerminalView calls showContextMenu()
      * after ending the selection). Without a listener that button did nothing.
      */
-    fun installContextMenu(view: TerminalView, onShowLinks: () -> Unit) {
+    fun installContextMenu(
+        view: TerminalView,
+        onShowLinks: () -> Unit,
+        onSelectText: () -> Unit = {},
+        onRefresh: () -> Unit = {},
+    ) {
         view.setOnCreateContextMenuListener { menu, v, _ ->
             val tv = v as TerminalView
             val ctx = tv.context
+            val hasOutput = hasTranscript(tv)
+            menu.add(R.string.terminal_menu_select_text).apply {
+                isEnabled = hasOutput
+                setOnMenuItemClickListener {
+                    onSelectText()
+                    true
+                }
+            }
+            menu.add(R.string.terminal_menu_copy_screen).apply {
+                isEnabled = hasOutput
+                setOnMenuItemClickListener {
+                    copyVisibleScreen(tv, ctx)
+                    true
+                }
+            }
             menu.add(R.string.terminal_menu_paste).apply {
                 isEnabled = hasText(ctx)
                 setOnMenuItemClickListener { pasteWithFeedback(tv, ctx); true }
+            }
+            menu.add(R.string.terminal_menu_refresh).apply {
+                isEnabled = tv.currentSession?.isRunning == true
+                setOnMenuItemClickListener {
+                    onRefresh()
+                    true
+                }
             }
             menu.add(R.string.terminal_menu_links).setOnMenuItemClickListener {
                 onShowLinks()
                 true
             }
-            val hasOutput = hasTranscript(tv)
             menu.add(R.string.terminal_menu_copy_all).apply {
                 isEnabled = hasOutput
                 setOnMenuItemClickListener {

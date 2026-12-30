@@ -309,6 +309,24 @@ class SshShellTransportTest {
         )
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshSize_invokesChannelRefreshEvenWhenSizeIsUnchanged() {
+        val transport = transport(host("a"))
+        connector.connect()
+        transport.start(80, 24, listener)
+        shell.connected.await()
+
+        // Duplicate resize is ignored, but refreshSize forces a remote redraw.
+        transport.resize(80, 24)
+        transport.refreshSize(80, 24)
+        val deadline = System.currentTimeMillis() + TIMEOUT_MS
+        while (shell.refreshes.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(5)
+
+        assertEquals(listOf(TerminalSize(80, 24)), shell.refreshes)
+        transport.close()
+        listener.awaitClosed()
+    }
+
     @Test
     fun awaitExit_sanitizesAndCapsRemoteExitSignal() {
         val jschSession = com.jcraft.jsch.JSch().getSession("u", "127.0.0.1", 22)
@@ -432,6 +450,7 @@ class SshShellTransportTest {
     private class FakeShell : ShellChannel {
         val pipe = BytePipe(1024)
         val sizes = CopyOnWriteArrayList<TerminalSize>()
+        val refreshes = CopyOnWriteArrayList<TerminalSize>()
         val connected = CountDownLatch(1)
         var onConnect: () -> Unit = {}
         var onAwaitExit: () -> Unit = {}
@@ -484,6 +503,10 @@ class SshShellTransportTest {
 
         override fun resize(size: TerminalSize) {
             sizes += size
+        }
+
+        override fun refresh(size: TerminalSize) {
+            refreshes += size
         }
 
         override fun awaitExit(): ShellExit {

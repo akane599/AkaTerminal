@@ -32,6 +32,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -283,6 +284,34 @@ class SessionRegistry internal constructor(
 
     fun detachView() {
         attachedHost = null
+    }
+
+    /**
+     * Sends locally composed text to [sessionId] through the tab's serialized paste dispatcher
+     * (bracketed paste when enabled by the remote program; ESC and C1 controls stripped).
+     * When [pressEnter] is true, follows with a carriage return after [enterDelayMs] so remote
+     * bracketed-paste consumers finish the paste before handling Enter.
+     */
+    fun sendComposedInput(
+        sessionId: String,
+        text: String,
+        pressEnter: Boolean = true,
+        enterDelayMs: Long = COMPOSE_ENTER_DELAY_MS,
+    ): Boolean {
+        if (text.isEmpty()) return false
+        val managed = sessions.value.firstOrNull { it.id == sessionId } ?: return false
+        if (managed.isDisconnected) return false
+        val session = managed.session
+        scope.launch(managed.pasteDispatcher) {
+            try {
+                deliverComposedInput(session, text, pressEnter, enterDelayMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Couldn't send composed input", e)
+            }
+        }
+        return true
     }
 
     /** Applies to open and future Mosh sessions. */
@@ -541,6 +570,21 @@ class SessionRegistry internal constructor(
         const val MAX_TABS = 12
         const val TRANSCRIPT_ROWS = 4000
         internal const val MAX_AUTO_RECONNECTS = 3
+        internal const val COMPOSE_ENTER_DELAY_MS = 35L
+
+        internal suspend fun deliverComposedInput(
+            session: TerminalSession,
+            text: String,
+            pressEnter: Boolean,
+            enterDelayMs: Long = COMPOSE_ENTER_DELAY_MS,
+        ) {
+            val emulator = session.emulator ?: return
+            emulator.paste(text)
+            if (pressEnter) {
+                if (enterDelayMs > 0L) delay(enterDelayMs)
+                session.write("\r")
+            }
+        }
         private const val NO_SESSION = -1
         /**
          * The active tab after tab [closed] was removed, leaving [sizeAfter]: the active tab stays active,

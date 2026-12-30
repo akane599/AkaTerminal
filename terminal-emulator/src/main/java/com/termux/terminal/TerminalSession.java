@@ -35,6 +35,10 @@ public final class TerminalSession extends TerminalOutput {
     static final int DRAIN_SLICE_BYTES = 1024;
     /** Per-message main-thread time budget before yielding to the looper (8 ms). */
     static final long DEFAULT_DRAIN_BUDGET_NS = 8_000_000L;
+    /** Safety deadline for DECSET 2026 synchronized output so an unclosed block never freezes UI. */
+    static final long SYNC_OUTPUT_TIMEOUT_MS = 100L;
+    private static final byte[] SYNC_OUTPUT_START = "\u001b[?2026h".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SYNC_OUTPUT_END = "\u001b[?2026l".getBytes(StandardCharsets.US_ASCII);
     /** With this much input waiting the connection is stalled, and more typing is dropped. */
     private static final int INPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -90,6 +94,11 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Applies settled window sizes to the transport; null until it starts. */
     private PtySizeCoalescer mPtySize;
+
+    /** Main thread only. Tracks deferred repaints while DECSET 2026 synchronized output is active. */
+    private boolean mPendingSyncUpdate;
+    private boolean mSyncFlushScheduled;
+    private final Runnable mSyncFlush = this::flushSynchronizedUpdate;
 
     public TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client) {
         this(transport, transcriptRows, client, null, System::nanoTime, DEFAULT_DRAIN_BUDGET_NS);
@@ -187,6 +196,11 @@ public final class TerminalSession extends TerminalOutput {
             }
 
             @Override
+            public void onFrameOutput(byte[] data, int offset, int length) {
+                queueFrameOutput(data, offset, length);
+            }
+
+            @Override
             public void onClosed(int exitCode, String reason) {
                 end(exitCode, reason);
             }
@@ -200,14 +214,33 @@ public final class TerminalSession extends TerminalOutput {
     private void queueOutput(byte[] data, int offset, int length) {
         // One producer at a time: ByteQueue wakes a single waiter, and output must not interleave.
         synchronized (mOutputLock) {
-            while (length > 0 && !mEnded.get()) {
-                int chunk = Math.min(length, CHUNK_SIZE);
-                if (!mProcessToTerminalIOQueue.write(data, offset, chunk)) return;
-                mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
-                offset += chunk;
-                length -= chunk;
-            }
+            queueChunksLocked(data, offset, length);
         }
+    }
+
+    /**
+     * Brackets a complete remote screen frame (e.g. a Mosh diff) with DECSET 2026 synchronized
+     * output inside {@link #mOutputLock} so multi-chunk repaints never flash blank or tear.
+     */
+    private void queueFrameOutput(byte[] data, int offset, int length) {
+        if (length <= 0) return;
+        synchronized (mOutputLock) {
+            if (mEnded.get()) return;
+            if (!queueChunksLocked(SYNC_OUTPUT_START, 0, SYNC_OUTPUT_START.length)) return;
+            if (!queueChunksLocked(data, offset, length)) return;
+            queueChunksLocked(SYNC_OUTPUT_END, 0, SYNC_OUTPUT_END.length);
+        }
+    }
+
+    private boolean queueChunksLocked(byte[] data, int offset, int length) {
+        while (length > 0 && !mEnded.get()) {
+            int chunk = Math.min(length, CHUNK_SIZE);
+            if (!mProcessToTerminalIOQueue.write(data, offset, chunk)) return false;
+            mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
+            offset += chunk;
+            length -= chunk;
+        }
+        return !mEnded.get();
     }
 
     /** The writer thread: forwards user input until the session ends or the connection is lost. */
@@ -293,7 +326,36 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Reset state for terminal emulator state. */
     public void reset() {
+        cancelPendingSyncFlush();
         mEmulator.reset();
+        notifyScreenUpdate();
+    }
+
+    /**
+     * Flushes any deferred synchronized-output repaint, repaints locally, and asks the transport
+     * to trigger a remote redraw at the current grid dimensions (useful after tmux/TUI desync).
+     */
+    public void forceRefresh() {
+        cancelPendingSyncFlush();
+        if (mEmulator == null) return;
+        if (isRunning()) {
+            mTransport.refreshSize(mEmulator.mColumns, mEmulator.mRows);
+        }
+        notifyScreenUpdate();
+    }
+
+    private void cancelPendingSyncFlush() {
+        mPendingSyncUpdate = false;
+        if (mSyncFlushScheduled) {
+            mSyncFlushScheduled = false;
+            mMainThreadHandler.cancel(mSyncFlush);
+        }
+    }
+
+    private void flushSynchronizedUpdate() {
+        mSyncFlushScheduled = false;
+        if (!mRunning || !mPendingSyncUpdate) return;
+        mPendingSyncUpdate = false;
         notifyScreenUpdate();
     }
 
@@ -326,6 +388,7 @@ public final class TerminalSession extends TerminalOutput {
         mReceiveLength = 0;
 
         if (mPtySize != null) mPtySize.cancel();
+        cancelPendingSyncFlush();
 
         // Stops the writer thread and releases an I/O thread blocked on output.
         closeQueues();
@@ -443,7 +506,18 @@ public final class TerminalSession extends TerminalOutput {
             }
         } while (drainUntilQueueEmpty && !budgetExceeded);
 
-        if (appendedAny) notifyScreenUpdate();
+        if (appendedAny) {
+            if (!drainUntilQueueEmpty && mEmulator != null && mEmulator.isSynchronizedOutputActive()) {
+                mPendingSyncUpdate = true;
+                if (!mSyncFlushScheduled) {
+                    mSyncFlushScheduled = true;
+                    mMainThreadHandler.postDelayed(mSyncFlush, SYNC_OUTPUT_TIMEOUT_MS);
+                }
+            } else {
+                cancelPendingSyncFlush();
+                notifyScreenUpdate();
+            }
+        }
         if (mReceiveOffset < mReceiveLength) return true;
         return drainUntilQueueEmpty && budgetExceeded;
     }

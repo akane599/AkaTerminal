@@ -463,6 +463,100 @@ public class TerminalSessionTransportTest {
         return s;
     }
 
+    @Test
+    public void dec2026SynchronizedOutput_defersMidFrameRepaintsAndFlushesOnEndOrTimeout() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        // DECRQM query for DEC 2026 while reset -> reports mode 2 (reset), not 0 (unrecognized).
+        transport.receive("\u001b[?2026$p");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[?2026;2$y", transport.awaitInput(11));
+        assertTrue(client.errors.isEmpty());
+        client.textChanges = 0;
+
+        // Begin synchronized output and stream two chunks before closing it.
+        transport.receive("\u001b[?2026hframe-part-1 ");
+        mainThread.runMessages(session);
+        assertTrue(session.getEmulator().isSynchronizedOutputActive());
+        assertEquals("Mid-frame repaint must be deferred while 2026h is active", 0, client.textChanges);
+
+        transport.receive("frame-part-2");
+        mainThread.runMessages(session);
+        assertEquals("Still inside 2026h: no intermediate repaint", 0, client.textChanges);
+
+        // Close synchronized output: immediately paints ONE atomic frame.
+        transport.receive("\u001b[?2026l");
+        mainThread.runMessages(session);
+        assertFalse(session.getEmulator().isSynchronizedOutputActive());
+        assertEquals(1, client.textChanges);
+        assertEquals("frame-part-1 frame-part-2", screenText());
+
+        // Unclosed 2026h flushes on the safety timeout so UI never freezes.
+        client.textChanges = 0;
+        transport.receive("\u001b[?2026h\r\nhung-frame");
+        mainThread.runMessages(session);
+        assertEquals(0, client.textChanges);
+        mainThread.runDelayed();
+        assertEquals(1, client.textChanges);
+        assertTrue(screenText().contains("hung-frame"));
+    }
+
+    @Test
+    public void onFrameOutput_bracketsLargeMoshFrameSoMultiChunkRepaintPaintsOnce() {
+        session.updateSize(COLUMNS, ROWS);
+        client.textChanges = 0;
+
+        // Larger than CHUNK_SIZE (4096) so queueFrameOutput splits across multiple queue writes.
+        StringBuilder bigFrame = new StringBuilder("\u001b[2J\u001b[H");
+        for (int i = 0; i < 600; i++) bigFrame.append("0123456789");
+        bigFrame.append("\r\nEND");
+        byte[] frameBytes = bytes(bigFrame.toString());
+        transport.listener.onFrameOutput(frameBytes, 0, frameBytes.length);
+
+        mainThread.runMessages(session);
+
+        assertFalse(session.getEmulator().isSynchronizedOutputActive());
+        assertEquals("Large multi-chunk frame must notify the view once after 2026l", 1, client.textChanges);
+        assertTrue(screenText().endsWith("END"));
+    }
+
+    @Test
+    public void forceRefresh_notifiesTransportAndFlushesPendingSyncFrame() {
+        session.updateSize(COLUMNS, ROWS);
+        client.textChanges = 0;
+        transport.receive("\u001b[?2026hpending");
+        mainThread.runMessages(session);
+        assertEquals(0, client.textChanges);
+
+        session.forceRefresh();
+
+        assertEquals(List.of("40x4"), transport.refreshes);
+        assertEquals(1, client.textChanges);
+    }
+
+    @Test
+    public void dec1003AnyEventMouseTracking_activatesAndIsMutuallyExclusiveWith1000And1002() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        assertFalse(session.getEmulator().isMouseTrackingActive());
+
+        transport.receive("\u001b[?1003h\u001b[?1006h");
+        mainThread.runMessages(session);
+        assertTrue(session.getEmulator().isMouseTrackingActive());
+
+        transport.receive("\u001b[?1003$p");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[?1003;1$y", transport.awaitInput(11));
+
+        // Resetting 1003 disables mouse tracking when no other mode is set.
+        transport.receive("\u001b[?1003l");
+        mainThread.runMessages(session);
+        assertFalse(session.getEmulator().isMouseTrackingActive());
+
+        // Switching 1002 -> 1003 -> 1003l must not leave 1002 active.
+        transport.receive("\u001b[?1002h\u001b[?1003h\u001b[?1003l");
+        mainThread.runMessages(session);
+        assertFalse(session.getEmulator().isMouseTrackingActive());
+    }
+
     private String screenText() {
         return session.getEmulator().getScreen().getTranscriptText().trim();
     }
@@ -474,6 +568,7 @@ public class TerminalSessionTransportTest {
     private static final class FakeTransport implements TerminalTransport {
         final List<String> starts = new ArrayList<>();
         final List<String> resizes = new ArrayList<>();
+        final List<String> refreshes = new ArrayList<>();
         final BlockingQueue<Byte> input = new LinkedBlockingQueue<>();
         final CountDownLatch writing = new CountDownLatch(1);
         final CountDownLatch closed = new CountDownLatch(1);
@@ -517,6 +612,11 @@ public class TerminalSessionTransportTest {
         @Override
         public void resize(int columns, int rows) {
             resizes.add(columns + "x" + rows);
+        }
+
+        @Override
+        public void refreshSize(int columns, int rows) {
+            refreshes.add(columns + "x" + rows);
         }
 
         @Override

@@ -1,10 +1,13 @@
 package com.ivarna.akassh.ui.terminal
 
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.ALT
+import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.CLEAR_LINE
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.CTRL
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.FN
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.SHIFT
+import com.ivarna.akassh.ui.terminal.TerminalExtraKeysLayout.WORD_DEL
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,7 +33,7 @@ class TerminalExtraKeysLayoutTest {
             assertEquals(TerminalExtraKeysLayout.COLUMNS, row.size)
             assertEquals(TerminalExtraKeysLayout.TERMUX_ROWS[i], row.take(TerminalExtraKeysLayout.TERMUX_ROWS[i].size))
         }
-        assertEquals(TerminalExtraKeysLayout.COLUMNS, TerminalExtraKeysLayout.F_KEYS.size)
+        assertEquals(12, TerminalExtraKeysLayout.F_KEYS.size)
     }
 
     @Test
@@ -59,9 +62,21 @@ class TerminalExtraKeysLayoutTest {
         allKeys.filterNot { it in uiKeys }.forEach { key ->
             assertTrue(
                 key,
-                key in TerminalKeyCodes.SPECIAL_KEY_CODES || key.codePointCount(0, key.length) == 1,
+                key in TerminalKeyCodes.SPECIAL_KEY_CODES ||
+                    key in TerminalKeyCodes.MACRO_KEYS ||
+                    key.codePointCount(0, key.length) == 1,
             )
         }
+    }
+
+    @Test
+    fun lineAndWordClearMacros_sitAtStartOfExtraKeys_withClearLabels() {
+        assertEquals(CLEAR_LINE, TerminalExtraKeysLayout.EXTRA_KEYS[0].first())
+        assertEquals(WORD_DEL, TerminalExtraKeysLayout.EXTRA_KEYS[1].first())
+        assertEquals("CLR", TerminalExtraKeysLayout.label(CLEAR_LINE))
+        assertEquals("^W", TerminalExtraKeysLayout.label(WORD_DEL))
+        assertTrue(KeyRepeat.isRepeatable(WORD_DEL))
+        assertFalse(KeyRepeat.isRepeatable(CLEAR_LINE))
     }
 
     @Test

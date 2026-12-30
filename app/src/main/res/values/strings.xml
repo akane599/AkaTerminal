@@ -36,6 +36,8 @@
     <string name="extra_key_delete">Delete</string>
     <string name="extra_key_insert">Insert</string>
     <string name="extra_key_enter">Enter</string>
+    <string name="extra_key_clear_line">Clear line</string>
+    <string name="extra_key_delete_word">Delete word</string>
     <string name="extra_key_shift">Shift</string>
     <string name="extra_key_fn">Function keys</string>
 </resources>

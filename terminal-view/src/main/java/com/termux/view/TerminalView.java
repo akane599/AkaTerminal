@@ -73,12 +73,29 @@ public final class TerminalView extends View {
     float mScaleFactor = 1.f;
     final GestureAndScaleRecognizer mGestureRecognizer;
 
+    /**
+     * Number of terminal rows of finger drag that map to one mouse-wheel tick when mouse tracking
+     * is active (tmux, Claude Code, Codex, OpenCode, vim, Ratatui, Bubbletea each advance 3-5
+     * lines per wheel tick, so 1 tick per 3 rows gives ~1:1 touch tracking).
+     */
+    static final int MOUSE_WHEEL_ROWS_PER_TICK = 3;
+
+    /** Listener notified when the local scrollback viewport offset ({@link #getTopRow()}) changes. */
+    public interface OnTopRowChangedListener {
+        void onTopRowChanged(int topRow);
+    }
+
+    private OnTopRowChangedListener mOnTopRowChangedListener;
+    private int mLastReportedTopRow = 0;
+
     /** Keep track of where mouse touch event started which we report as mouse scroll. */
     private int mMouseScrollStartX = -1, mMouseScrollStartY = -1;
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
 
     final Scroller mScroller;
+    private Runnable mFlingRunnable;
+    private MotionEvent mFlingEvent;
 
     /** What was left in from scrolling movement. */
     float mScrollRemainder;
@@ -132,11 +149,16 @@ public final class TerminalView extends View {
         mGestureRecognizer = new GestureAndScaleRecognizer(context, new GestureAndScaleRecognizer.Listener() {
 
             boolean scrolledWithFinger;
+            boolean abortedFlingOnDown;
 
             @Override
             public boolean onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
-                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
+                boolean wasAbortedFling = abortedFlingOnDown;
+                abortedFlingOnDown = false;
+                if (mEmulator != null && mEmulator.isMouseTrackingActive()
+                    && !event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    && !isSelectingText() && !scrolledWithFinger && !wasAbortedFling) {
                     // Quick event processing when mouse tracking is active - do not wait for check of double tapping
                     // for zooming.
                     sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
@@ -162,7 +184,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onScroll(MotionEvent e, float distanceX, float distanceY) {
-                if (mEmulator == null) return true;
+                if (mEmulator == null || mRenderer == null) return true;
                 if (mEmulator.isMouseTrackingActive() && e.isFromSource(InputDevice.SOURCE_MOUSE)) {
                     // If moving with mouse pointer while pressing button, report that instead of scroll.
                     // This means that we never report moving with button press-events for touch input,
@@ -171,10 +193,11 @@ public final class TerminalView extends View {
                     sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
                 } else {
                     scrolledWithFinger = true;
+                    int stepPx = scrollStepPixels(mEmulator.isMouseTrackingActive());
                     distanceY += mScrollRemainder;
-                    int deltaRows = (int) (distanceY / mRenderer.mFontLineSpacing);
-                    mScrollRemainder = distanceY - deltaRows * mRenderer.mFontLineSpacing;
-                    doScroll(e, deltaRows);
+                    int deltaSteps = (int) (distanceY / stepPx);
+                    mScrollRemainder = distanceY - deltaSteps * stepPx;
+                    if (deltaSteps != 0) doScroll(e, deltaSteps);
                 }
                 return true;
             }
@@ -189,48 +212,82 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onFling(final MotionEvent e2, float velocityX, float velocityY) {
-                if (mEmulator == null) return true;
-                // Do not start scrolling until last fling has been taken care of:
-                if (!mScroller.isFinished()) return true;
+                if (mEmulator == null || mRenderer == null) return true;
+                // Cancel any prior fling so rapid consecutive flicks chain smoothly.
+                abortFling();
 
                 final boolean mouseTrackingAtStartOfFling = mEmulator.isMouseTrackingActive();
-                float SCALE = 0.25f;
+                final int stepPx = scrollStepPixels(mouseTrackingAtStartOfFling);
+                final int minPx;
+                final int maxPx;
                 if (mouseTrackingAtStartOfFling) {
-                    mScroller.fling(0, 0, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.mRows / 2, mEmulator.mRows / 2);
+                    int maxTicks = Math.max(12, mEmulator.mRows);
+                    minPx = -maxTicks * stepPx;
+                    maxPx = maxTicks * stepPx;
+                } else if (mEmulator.isAlternateBufferActive()) {
+                    int maxRows = Math.max(24, mEmulator.mRows * 2);
+                    minPx = -maxRows * stepPx;
+                    maxPx = maxRows * stepPx;
                 } else {
-                    mScroller.fling(0, mTopRow, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.getScreen().getActiveTranscriptRows(), 0);
+                    int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
+                    long upRoom = (long) Math.max(0, rowsInHistory + mTopRow) * stepPx;
+                    long downRoom = (long) Math.max(0, -mTopRow) * stepPx;
+                    minPx = -(int) Math.min(upRoom, Integer.MAX_VALUE / 2);
+                    maxPx = (int) Math.min(downRoom, Integer.MAX_VALUE / 2);
                 }
 
-                post(new Runnable() {
+                // Run Android's Scroller in real pixels so its spline friction matches native
+                // scrollable views across all screen densities, then convert deltas to scroll steps.
+                mScroller.fling(0, 0, 0, -(int) velocityY, 0, 0, minPx, maxPx);
+                final MotionEvent clonedEvent = MotionEvent.obtain(e2);
+                mFlingEvent = clonedEvent;
+
+                Runnable flingTask = new Runnable() {
                     private int mLastY = 0;
+                    private float mFlingRemainderPx = 0f;
 
                     @Override
                     public void run() {
-                        if (mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()) {
-                            mScroller.abortAnimation();
+                        if (mFlingRunnable != this) return;
+                        if (mEmulator == null || mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()) {
+                            abortFling();
                             return;
                         }
-                        if (mScroller.isFinished()) return;
+                        if (mScroller.isFinished()) {
+                            abortFling();
+                            return;
+                        }
                         boolean more = mScroller.computeScrollOffset();
                         int newY = mScroller.getCurrY();
-                        int diff = mouseTrackingAtStartOfFling ? (newY - mLastY) : (newY - mTopRow);
-                        doScroll(e2, diff);
+                        mFlingRemainderPx += (newY - mLastY);
                         mLastY = newY;
-                        if (more) post(this);
+                        int deltaSteps = (int) (mFlingRemainderPx / stepPx);
+                        if (deltaSteps != 0) {
+                            mFlingRemainderPx -= deltaSteps * stepPx;
+                            doScroll(clonedEvent, deltaSteps);
+                        }
+                        if (more && !mScroller.isFinished()) {
+                            postOnAnimation(this);
+                        } else {
+                            abortFling();
+                        }
                     }
-                });
+                };
+                mFlingRunnable = flingTask;
+                postOnAnimation(flingTask);
 
                 return true;
             }
 
             @Override
             public boolean onDown(float x, float y) {
-                // Why is true not returned here?
-                // https://developer.android.com/training/gestures/detector.html#detect-a-subset-of-supported-gestures
-                // Although setting this to true still does not solve the following errors when long pressing in terminal view text area
-                // ViewDragHelper: Ignoring pointerId=0 because ACTION_DOWN was not received for this pointer before ACTION_MOVE
-                // Commenting out the call to mGestureDetector.onTouchEvent(event) in GestureAndScaleRecognizer#onTouchEvent() removes
-                // the error logging, so issue is related to GestureDetector
+                mScrollRemainder = 0.0f;
+                if (!mScroller.isFinished() || mFlingRunnable != null) {
+                    abortFling();
+                    abortedFlingOnDown = true;
+                } else {
+                    abortedFlingOnDown = false;
+                }
                 return false;
             }
 
@@ -283,7 +340,9 @@ public final class TerminalView extends View {
      */
     public boolean attachSession(TerminalSession session) {
         if (session == mTermSession) return false;
+        abortFling();
         mTopRow = 0;
+        notifyTopRowChangedIfNeeded();
 
         mTermSession = session;
         mEmulator = null;
@@ -448,38 +507,78 @@ public final class TerminalView extends View {
         if (mEmulator == null) return;
 
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
-        if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
+        int rowShift = mEmulator.getScrollCounter();
 
-        boolean skipScrolling = false;
         if (isSelectingText()) {
             // Do not scroll when selecting text.
-            int rowShift = mEmulator.getScrollCounter();
             if (-mTopRow + rowShift > rowsInHistory) {
                 // .. unless we're hitting the end of history transcript, in which
-                // case we abort text selection and scroll to end.
+                // case we abort text selection and stay clamped at the oldest row.
                 stopTextSelectionMode();
+                mTopRow = -rowsInHistory;
             } else {
-                skipScrolling = true;
                 mTopRow -= rowShift;
                 decrementYTextSelectionCursors(rowShift);
             }
+        } else if (mTopRow < 0) {
+            // Keep the user's scrollback viewport pinned while new output streams (e.g. AI CLI
+            // spinners/tokens) instead of yanking them back to the bottom on every update.
+            mTopRow = Math.max(-rowsInHistory, mTopRow - rowShift);
         }
 
-        if (!skipScrolling && mTopRow != 0) {
-            // Scroll down if not already there.
-            if (mTopRow < -3) {
-                // Awaken scroll bars only if scrolling a noticeable amount
-                // - we do not want visible scroll bars during normal typing
-                // of one row at a time.
-                awakenScrollBars();
-            }
-            mTopRow = 0;
-        }
+        if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
+        if (mTopRow > 0) mTopRow = 0;
 
         mEmulator.clearScrollCounter();
+        notifyTopRowChangedIfNeeded();
 
         invalidate();
         if (mAccessibilityEnabled) setContentDescription(getText());
+    }
+
+    /** Jumps the local scrollback viewport back to the live bottom row (mTopRow == 0). */
+    public void scrollToBottom() {
+        abortFling();
+        if (mTopRow != 0) {
+            if (mTopRow < -3) awakenScrollBars();
+            mTopRow = 0;
+            notifyTopRowChangedIfNeeded();
+            invalidate();
+        }
+    }
+
+    public void setOnTopRowChangedListener(OnTopRowChangedListener listener) {
+        mOnTopRowChangedListener = listener;
+        mLastReportedTopRow = mTopRow;
+        if (listener != null) listener.onTopRowChanged(mTopRow);
+    }
+
+    private void notifyTopRowChangedIfNeeded() {
+        if (mTopRow != mLastReportedTopRow) {
+            mLastReportedTopRow = mTopRow;
+            if (mOnTopRowChangedListener != null) {
+                mOnTopRowChangedListener.onTopRowChanged(mTopRow);
+            }
+        }
+    }
+
+    private int scrollStepPixels(boolean mouseTracking) {
+        int lineSpacing = (mRenderer != null && mRenderer.mFontLineSpacing > 0) ? mRenderer.mFontLineSpacing : 1;
+        return mouseTracking ? lineSpacing * MOUSE_WHEEL_ROWS_PER_TICK : lineSpacing;
+    }
+
+    private void abortFling() {
+        if (mFlingRunnable != null) {
+            removeCallbacks(mFlingRunnable);
+            mFlingRunnable = null;
+        }
+        if (mFlingEvent != null) {
+            mFlingEvent.recycle();
+            mFlingEvent = null;
+        }
+        if (!mScroller.isFinished()) {
+            mScroller.forceFinished(true);
+        }
     }
 
     /** This must be called by the hosting activity in {@link Activity#onContextMenuClosed(Menu)}
@@ -567,6 +666,7 @@ public final class TerminalView extends View {
                 handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
             } else {
                 mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
+                notifyTopRowChangedIfNeeded();
                 if (!awakenScrollBars()) invalidate();
             }
         }
@@ -836,6 +936,7 @@ public final class TerminalView extends View {
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
             mEmulator.setCursorBlinkState(true);
+        scrollToBottom();
 
         final boolean controlDown = controlDownFromEvent || mClient.readControlKey();
         final boolean altDown = leftAltDownFromEvent || mClient.readAltKey();
@@ -899,6 +1000,7 @@ public final class TerminalView extends View {
         TerminalEmulator term = mTermSession.getEmulator();
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
+        scrollToBottom();
         mTermSession.write(code);
         return true;
     }
@@ -979,6 +1081,7 @@ public final class TerminalView extends View {
                 mTerminalCursorBlinkerRunnable.setEmulator(mEmulator);
 
             mTopRow = 0;
+            notifyTopRowChangedIfNeeded();
             scrollTo(0, 0);
             invalidate();
         }
@@ -1035,6 +1138,7 @@ public final class TerminalView extends View {
 
     public void setTopRow(int mTopRow) {
         this.mTopRow = mTopRow;
+        notifyTopRowChangedIfNeeded();
     }
 
 
@@ -1310,7 +1414,9 @@ public final class TerminalView extends View {
                     mCursorVisible = !mCursorVisible;
                     //mClient.logVerbose(LOG_TAG, "Toggling cursor blink state to " + mCursorVisible);
                     mEmulator.setCursorBlinkState(mCursorVisible);
-                    invalidate();
+                    if (!mEmulator.isSynchronizedOutputActive()) {
+                        invalidate();
+                    }
                 }
             } finally {
                 // Recall the Runnable after mBlinkRate milliseconds to toggle the blink state
@@ -1421,6 +1527,7 @@ public final class TerminalView extends View {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        abortFling();
 
         if (mTextSelectionCursorController != null) {
             // Might solve the following exception

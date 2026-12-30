@@ -30,7 +30,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.sharp.ContentCopy
 import androidx.compose.material.icons.sharp.ContentPaste
+import androidx.compose.material.icons.sharp.EditNote
 import androidx.compose.material.icons.sharp.Menu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -160,7 +162,10 @@ class TerminalModifierState {
     }
 }
 
-/** Nativecode `SPECIAL_KEY_CODES` parity — toolbar key name → Android keycode. */
+/** One keystroke in a [TerminalKeyCodes.MACRO_KEYS] sequence. */
+data class KeyChord(val codePoint: Int, val ctrl: Boolean = false, val alt: Boolean = false)
+
+/** Nativecode `SPECIAL_KEY_CODES` parity — toolbar key name → Android keycode, plus control macros. */
 object TerminalKeyCodes {
     val SPECIAL_KEY_CODES: Map<String, Int> = mapOf(
         "ESC" to KeyEvent.KEYCODE_ESCAPE,
@@ -190,17 +195,39 @@ object TerminalKeyCodes {
         "F11" to KeyEvent.KEYCODE_F11,
         "F12" to KeyEvent.KEYCODE_F12
     )
+
+    /**
+     * One-tap control sequences dispatched through `TerminalView.inputCodePoint`:
+     * - `CLEAR_LINE`: Ctrl+E (end of line) then Ctrl+U (kill to start) clears the whole current
+     *   line in Bash, Zsh, Fish, readline, and single-line TUI prompts without triggering Ctrl+A
+     *   tmux/screen prefixes.
+     * - `WORD_DEL`: Ctrl+W deletes the word before the cursor (repeatable while held).
+     */
+    val MACRO_KEYS: Map<String, List<KeyChord>> = mapOf(
+        TerminalExtraKeysLayout.CLEAR_LINE to listOf(
+            KeyChord('e'.code, ctrl = true),
+            KeyChord('u'.code, ctrl = true),
+        ),
+        TerminalExtraKeysLayout.WORD_DEL to listOf(
+            KeyChord('w'.code, ctrl = true),
+        ),
+    )
 }
 
 /**
  * Nativecode `injectKey` parity — special keys go through `TerminalView.onKeyDown /
- * onKeyUp` with meta flags; printable symbols go through `inputCodePoint`. This is
+ * onKeyUp` with meta flags; macros and printable symbols go through `inputCodePoint`. This is
  * the ONLY toolbar inject path (the old `session.write("\u001b…")` / dispatch path is
  * gone — plan §2.3 / §6 PR-T4).
  */
 object TerminalKeyInjector {
     fun injectKey(tv: TerminalView?, key: String, ctrl: Boolean, alt: Boolean, shift: Boolean) {
         tv ?: return
+        val macro = TerminalKeyCodes.MACRO_KEYS[key]
+        if (macro != null) {
+            macro.forEach { chord -> tv.inputCodePoint(chord.codePoint, chord.ctrl, chord.alt) }
+            return
+        }
         val keyCode = TerminalKeyCodes.SPECIAL_KEY_CODES[key]
         if (keyCode != null) {
             var meta = 0
@@ -232,6 +259,8 @@ object TerminalExtraKeysLayout {
     const val ALT = "ALT"
     const val SHIFT = "SHIFT"
     const val FN = "FN"
+    const val CLEAR_LINE = "CLEAR_LINE"
+    const val WORD_DEL = "WORD_DEL"
 
     val TERMUX_ROWS: List<List<String>> = listOf(
         listOf("ESC", "/", "-", "HOME", "UP", "END", "PGUP"),
@@ -239,15 +268,15 @@ object TerminalExtraKeysLayout {
     )
 
     val EXTRA_KEYS: List<List<String>> = listOf(
-        listOf("|", "~", "_", "\\", "BKSP"),
-        listOf(SHIFT, FN, "INS", "DEL", "ENTER"),
+        listOf(CLEAR_LINE, "|", "~", "_", "\\", "BKSP"),
+        listOf(WORD_DEL, SHIFT, FN, "INS", "DEL", "ENTER"),
     )
 
     val ROWS: List<List<String>> = TERMUX_ROWS.zip(EXTRA_KEYS) { termux, extra -> termux + extra }
 
-    const val COLUMNS = 12
+    const val COLUMNS = 13
 
-    val F_KEYS: List<String> = (1..COLUMNS).map { "F$it" }
+    val F_KEYS: List<String> = (1..12).map { "F$it" }
 
     // Termux DEFAULT_CHAR_DISPLAY (classic arrows, ― minus); other keys show their name.
     // TAB too: Termux's ↹ came out small in the fallback font and didn't read as a Tab key.
@@ -257,6 +286,8 @@ object TerminalExtraKeysLayout {
         "LEFT" to "←",
         "RIGHT" to "→",
         "-" to "―",
+        CLEAR_LINE to "CLR",
+        WORD_DEL to "^W",
         SHIFT to "SHFT",
         "ENTER" to "ENT",
         FN to "Fn",
@@ -281,6 +312,8 @@ private fun keyDescriptionRes(key: String): Int? = when (key) {
     "DEL" -> R.string.extra_key_delete
     "INS" -> R.string.extra_key_insert
     "ENTER" -> R.string.extra_key_enter
+    TerminalExtraKeysLayout.CLEAR_LINE -> R.string.extra_key_clear_line
+    TerminalExtraKeysLayout.WORD_DEL -> R.string.extra_key_delete_word
     TerminalExtraKeysLayout.SHIFT -> R.string.extra_key_shift
     TerminalExtraKeysLayout.FN -> R.string.extra_key_fn
     else -> null
@@ -325,12 +358,21 @@ fun TerminalExtraKeys(
     onPaste: () -> Unit,
     modifier: Modifier = Modifier,
     onPasteLongPress: (() -> Unit)? = null,
+    onSelectText: (() -> Unit)? = null,
+    onSelectTextLongPress: (() -> Unit)? = null,
+    composeOpen: Boolean = false,
+    onToggleCompose: (() -> Unit)? = null,
     accelerateRepeat: Boolean = false,
 ) {
     val scroll = rememberScrollState()
     var fnVisible by remember { mutableStateOf(false) }
 
     fun send(key: String) {
+        if (key in TerminalKeyCodes.MACRO_KEYS) {
+            // Macros specify their own control chords; clear one-shot latched modifiers first so
+            // TerminalView.inputCodePoint doesn't OR a stray latched Alt into them.
+            modState.consumeModifiers()
+        }
         TerminalKeyInjector.injectKey(
             terminalView(),
             key,
@@ -403,13 +445,29 @@ fun TerminalExtraKeys(
                 LocalContentColor provides AkaTheme.inks.onChrome,
             ) {
                 Row(modifier = Modifier.padding(vertical = KEY_GAP)) {
-                    DrawerKey(
-                        onClick = onOpenDrawer,
+                    Column(
                         modifier = Modifier
                             .padding(start = KEY_GAP)
                             .width(UTILITY_KEY_WIDTH)
-                            .height(utilityHeight)
-                    )
+                            .height(utilityHeight),
+                        verticalArrangement = Arrangement.spacedBy(KEY_GAP),
+                    ) {
+                        DrawerKey(
+                            onClick = onOpenDrawer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                        if (onSelectText != null) {
+                            SelectTextKey(
+                                onClick = onSelectText,
+                                onLongClick = onSelectTextLongPress,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -422,14 +480,30 @@ fun TerminalExtraKeys(
                             }
                         }
                     }
-                    PasteKey(
-                        onClick = onPaste,
-                        onLongClick = onPasteLongPress,
+                    Column(
                         modifier = Modifier
                             .padding(end = KEY_GAP)
                             .width(UTILITY_KEY_WIDTH)
-                            .height(utilityHeight)
-                    )
+                            .height(utilityHeight),
+                        verticalArrangement = Arrangement.spacedBy(KEY_GAP),
+                    ) {
+                        if (onToggleCompose != null) {
+                            ComposeKey(
+                                active = composeOpen,
+                                onClick = onToggleCompose,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
+                        }
+                        PasteKey(
+                            onClick = onPaste,
+                            onLongClick = onPasteLongPress,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                    }
                 }
             }
         }
@@ -639,6 +713,67 @@ private fun DrawerKey(onClick: () -> Unit, modifier: Modifier = Modifier) {
             contentDescription = stringResource(R.string.terminal_open_drawer),
             tint = AkaTheme.inks.onChrome,
             modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+/** Opens the native Select Text sheet; long-press copies the visible screen immediately. */
+@Composable
+private fun SelectTextKey(
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .then(keyCapModifier(active = false, pressed = pressed))
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClickLabel = stringResource(R.string.terminal_select_text),
+                onLongClickLabel = onLongClick?.let { stringResource(R.string.terminal_select_text_more) },
+                onLongClick = onLongClick,
+                onClick = onClick,
+            ),
+    ) {
+        Icon(
+            imageVector = Icons.Sharp.ContentCopy,
+            contentDescription = stringResource(R.string.terminal_select_text),
+            tint = AkaTheme.inks.onChrome,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+/** Toggles the local command / prompt compose bar; fills akane while open. */
+@Composable
+private fun ComposeKey(
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .then(keyCapModifier(active = active, pressed = pressed))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+    ) {
+        Icon(
+            imageVector = Icons.Sharp.EditNote,
+            contentDescription = stringResource(R.string.terminal_compose_toggle),
+            tint = keyContent(active),
+            modifier = Modifier.size(22.dp),
         )
     }
 }

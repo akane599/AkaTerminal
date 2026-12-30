@@ -199,4 +199,64 @@ class TerminalClipboardTest {
             contextMenuBody.contains("val output = transcript(tv)"),
         )
     }
+
+    @Test
+    fun visibleScreenText_capturesViewportJoinsWrappedLinesAndHidesSgr8() {
+        val output = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) {}
+            override fun titleChanged(oldTitle: String?, newTitle: String?) {}
+            override fun onCopyTextToClipboard(text: String?) {}
+            override fun onPasteTextFromClipboard() {}
+            override fun onBell() {}
+            override fun onColorsChanged() {}
+        }
+        val client = object : TerminalSessionClient {
+            override fun onTextChanged(changedSession: TerminalSession) {}
+            override fun onTitleChanged(changedSession: TerminalSession) {}
+            override fun onSessionFinished(finishedSession: TerminalSession) {}
+            override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}
+            override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+            override fun onBell(session: TerminalSession) {}
+            override fun onColorsChanged(session: TerminalSession) {}
+            override fun onTerminalCursorStateChange(state: Boolean) {}
+            override fun getTerminalCursorStyle(): Int? = null
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
+        }
+        val emulator = TerminalEmulator(output, 12, 4, 100, client)
+        val lines = listOf(
+            "old-1\r\n",
+            "old-2\r\n",
+            "  indented\r\n",
+            "abcdefghijklMNOP\r\n", // wraps across 2 rows of width 12
+            "vis \u001b[8msecret\u001b[0m!",
+        )
+        for (chunk in lines) {
+            emulator.append(chunk.toByteArray(Charsets.UTF_8), chunk.length)
+        }
+
+        // Bottom viewport (topRow = 0, 4 rows): excludes old-1/old-2, keeps indentation, joins wrapped row, strips SGR 8.
+        val bottom = TerminalClipboard.visibleScreenText(emulator.screen, topRow = 0, viewportRows = 4)
+        assertEquals("  indented\nabcdefghijklMNOP\nvis       !", bottom)
+
+        // Scrolled back (topRow = -2, 2 rows): captures old-1 and old-2 from transcript.
+        val scrolled = TerminalClipboard.visibleScreenText(emulator.screen, topRow = -2, viewportRows = 2)
+        assertEquals("old-1\nold-2", scrolled)
+    }
+
+    @Test
+    fun trimBlankLines_preservesFirstLineIndent_andTailForSelect_alignsToLineBoundary() {
+        assertEquals("  alpha\n  beta", TerminalClipboard.trimBlankLines("\n   \n  alpha\n  beta\n\n"))
+        assertEquals("", TerminalClipboard.trimBlankLines("   \n\t\n "))
+
+        val text = "line1\nline2\nline3"
+        assertEquals(text, TerminalClipboard.tailForSelect(text, limit = 50))
+        // Keeping last 10 chars yields "ne2\nline3", so tailForSelect advances past '\n' to "line3".
+        assertEquals("line3", TerminalClipboard.tailForSelect(text, limit = 10))
+    }
 }

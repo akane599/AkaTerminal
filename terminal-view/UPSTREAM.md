@@ -31,4 +31,5 @@ F-Droid build reproducibility.
 ## Local Build Adaptation
 
 - Replaced upstream Groovy `build.gradle` (JitPack / Maven publishing) and legacy `<manifest package="com.termux.view">` with Kotlin DSL `build.gradle.kts` declaring `namespace = "com.termux.view"`, `compileSdk = 36`, `minSdk = 26`, Java 17, `libs.androidx.annotation`, and `api(project(":terminal-emulator"))`.
-- No behavioral modifications were made to the vendored Java or XML sources.
+- Added `ACTION_SELECT_LINE` / `selectLine()` (`Line` ActionMode item in `TextSelectionCursorController.java` + `select_line_text` in `strings.xml`) to expand an active selection to the full logical soft-wrapped line without leaving selection mode.
+- Improved touch scrolling and redraw behavior in `TerminalView.java` for tmux and AI CLIs: sticky scrollback viewport during live streaming, `scrollToBottom()` on user input + `OnTopRowChangedListener`, 3-rows-per-wheel-tick mouse-tracking sensitivity, pixel-space `postOnAnimation` fling physics with cloned `MotionEvent` and immediate touch-down fling abort (without firing a spurious mouse click), and skipping cursor-blink invalidations during DECSET 2026 synchronized updates.

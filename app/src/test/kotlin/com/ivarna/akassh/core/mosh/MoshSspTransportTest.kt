@@ -767,6 +767,79 @@ class MoshSspTransportTest {
         }
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun gapInRemoteStates_sendsImmediateGapAckBeforeHeartbeat() {
+        val mosh = started()
+        val initialNewNum = server.received.first().instruction.newNum
+        server.send(0, 1, screen("one"), ack = initialNewNum)
+        await { listener.output.endsWith("one") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 1L }
+
+        // Advance past sendInterval (250ms), well short of heartbeatMs (3000ms).
+        advance(SEND_INTERVAL_MS)
+        assertTrue(mosh.awaitLoopQuiescent())
+        val sentBeforeGap = server.received.size
+
+        // State 2 was lost; server sends diff 2->3 (oldNum > remoteNum).
+        // Client must immediately ACK state 1 instead of waiting 3s for heartbeat.
+        server.send(2, 3, screen("[lost-base]"))
+        await { server.received.size > sentBeforeGap }
+        assertEquals(1L, server.received.last().instruction.ackNum)
+
+        // Server recovers by sending combined diff 1->3.
+        server.send(1, 3, screen("recovered"))
+        await { listener.output.endsWith("onerecovered") }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun refreshSize_triggersNarrowingRepaintAndRestoresRealWidth() {
+        val mosh = started()
+        val initialNewNum = server.received.first().instruction.newNum
+        server.send(0, 1, screen("ready"), ack = initialNewNum)
+        await { listener.output.endsWith("ready") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 1L }
+
+        mosh.refreshSize(100, 30)
+        await { UserAction.Resize(99, 30) in server.received.last().actions }
+
+        server.send(1, 2, HostAction.Resize(99, 30), screen("repainted"))
+        await { listener.output.endsWith("readyrepainted") }
+
+        advance(SEND_INTERVAL_MS)
+        await { server.received.last().actions.lastOrNull() == UserAction.Resize(100, 30) }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun atomicFrameOutput_deliversBlankScreenAndMultipleHostBytesInOneCallback() {
+        val frames = CopyOnWriteArrayList<String>()
+        val frameListener = object : TerminalTransport.Listener {
+            override fun onOutput(data: ByteArray, offset: Int, length: Int) {}
+            override fun onFrameOutput(data: ByteArray, offset: Int, length: Int) {
+                frames += String(data, offset, length, Charsets.UTF_8)
+            }
+            override fun onClosed(exitCode: Int, reason: String?) {}
+        }
+        val mosh = MoshSspTransport(
+            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+            startupCommand = "",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+            clockMs = clock::get,
+        )
+        transport = mosh
+        mosh.start(100, 30, frameListener)
+        server.awaitFirst()
+
+        server.send(0, 1, screen("partA"), screen("partB"))
+        await { frames.isNotEmpty() }
+
+        assertEquals(1, frames.size)
+        assertTrue(frames.single().contains("\u001b[H\u001b[2J"))
+        assertTrue(frames.single().endsWith("partApartB"))
+    }
+
     private fun sendServerPacketWithRtt(
         crypto: MoshCrypto,
         fragmenter: Fragmenter,

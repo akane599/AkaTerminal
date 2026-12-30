@@ -57,10 +57,12 @@ import androidx.compose.material.icons.sharp.Coffee
 import androidx.compose.material.icons.sharp.Dns
 import androidx.compose.material.icons.sharp.Folder
 import androidx.compose.material.icons.sharp.Keyboard
+import androidx.compose.material.icons.sharp.KeyboardArrowDown
 import androidx.compose.material.icons.sharp.Link
 import androidx.compose.material.icons.sharp.Refresh
 import androidx.compose.material.icons.sharp.Settings
 import androidx.compose.material.icons.sharp.SwapHoriz
+import androidx.compose.material.icons.sharp.Sync
 import androidx.compose.material.icons.sharp.VpnKey
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
@@ -78,6 +80,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,6 +100,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
@@ -134,10 +138,13 @@ import com.ivarna.akassh.ui.components.aka.StatusMark
 import com.ivarna.akassh.ui.components.aka.TileGap
 import com.ivarna.akassh.ui.components.aka.akaSelection
 import com.ivarna.akassh.ui.components.aka.akaTile
+import com.ivarna.akassh.ui.terminal.SelectTextSnapshot
 import com.ivarna.akassh.ui.terminal.TerminalClipboard
+import com.ivarna.akassh.ui.terminal.TerminalComposeBar
 import com.ivarna.akassh.ui.terminal.TerminalExtraKeys
 import com.ivarna.akassh.ui.terminal.TerminalLinks
 import com.ivarna.akassh.ui.terminal.TerminalModifierState
+import com.ivarna.akassh.ui.terminal.TerminalSelectTextDialog
 import com.ivarna.akassh.ui.terminal.hideIme
 import com.ivarna.akassh.ui.terminal.keepTerminalGestures
 import com.ivarna.akassh.ui.theme.AkaSpacing
@@ -202,6 +209,7 @@ fun TerminalScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val sessions by sessionRegistry.sessions.collectAsState()
     val activeIndex by sessionRegistry.activeIndex.collectAsState()
@@ -231,6 +239,27 @@ fun TerminalScreen(
     var linksJob by remember { mutableStateOf<Job?>(null) }
     // Single link tapped in the terminal awaiting user confirmation; null = dialog closed.
     var pendingLink by remember { mutableStateOf<String?>(null) }
+    // Frozen output snapshot for the full-screen native Select Text dialog; null = dialog closed.
+    var selectTextSnapshot by remember { mutableStateOf<SelectTextSnapshot?>(null) }
+    // Toggleable local command / prompt editor above the extra keys, with per-session drafts.
+    var composeOpen by remember { mutableStateOf(false) }
+    val composeDrafts = remember { mutableStateMapOf<String, String>() }
+    val composeUndoDrafts = remember { mutableStateMapOf<String, String>() }
+    // True when the user has scrolled up into local scrollback (topRow <= -3).
+    var scrolledUp by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sessions) {
+        val liveIds = sessions.mapTo(HashSet(sessions.size)) { it.id }
+        composeDrafts.keys.retainAll(liveIds)
+        composeUndoDrafts.keys.retainAll(liveIds)
+        if (sessions.isEmpty()) composeOpen = false
+    }
+    LaunchedEffect(showExtraKeys) {
+        if (!showExtraKeys) composeOpen = false
+    }
+    LaunchedEffect(composeOpen) {
+        terminalViewRef?.let { refreshTerminalSize(it) }
+    }
 
     // Settings may have changed while the screen was away.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -259,7 +288,10 @@ fun TerminalScreen(
     val drawerOpening = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
     // The keyboard would cover half the drawer: hide it as soon as the drawer heads open.
     LaunchedEffect(drawerOpening) {
-        if (drawerOpening) terminalViewRef?.let { hideIme(it) }
+        if (drawerOpening) {
+            focusManager.clearFocus()
+            terminalViewRef?.let { hideIme(it) }
+        }
     }
     BackHandler(enabled = drawerOpening) { closeDrawer() }
 
@@ -297,6 +329,26 @@ fun TerminalScreen(
     fun close(id: String) = withIndexOf(id) { sessionRegistry.closeSession(context, it) }
     fun reconnect(id: String) = sessionRegistry.reconnectSession(context, id)
 
+    fun openSelectText(view: TerminalView?) {
+        focusManager.clearFocus()
+        view?.stopTextSelectionMode()
+        view?.let { hideIme(it) }
+        val screen = TerminalClipboard.visibleScreen(view).orEmpty()
+        val output = TerminalClipboard.selectableOutput(view).orEmpty()
+        if (screen.isEmpty() && output.isEmpty()) {
+            Toast.makeText(context, R.string.terminal_select_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectTextSnapshot = SelectTextSnapshot(screenText = screen, outputText = output)
+    }
+
+    fun refreshScreen(view: TerminalView?) {
+        view ?: return
+        view.updateSize()
+        view.currentSession?.forceRefresh()
+        view.onScreenUpdated()
+    }
+
     ModalNavigationDrawer(
         modifier = modifier,
         drawerState = drawerState,
@@ -312,6 +364,14 @@ fun TerminalScreen(
                 },
                 onReconnect = { id ->
                     reconnect(id)
+                    closeDrawer()
+                },
+                onRefresh = { id ->
+                    withIndexOf(id) { idx ->
+                        val target = sessionRegistry.sessions.value.getOrNull(idx)
+                        target?.session?.forceRefresh()
+                        if (idx == activeIndex) terminalViewRef?.onScreenUpdated()
+                    }
                     closeDrawer()
                 },
                 onClose = { close(it) },
@@ -381,7 +441,15 @@ fun TerminalScreen(
                                         onLinkTap = { url -> pendingLink = url },
                                     ),
                                 )
-                                TerminalClipboard.installContextMenu(this) { showLinks(this) }
+                                setOnTopRowChangedListener { topRow ->
+                                    scrolledUp = topRow <= -3
+                                }
+                                TerminalClipboard.installContextMenu(
+                                    view = this,
+                                    onShowLinks = { showLinks(this) },
+                                    onSelectText = { openSelectText(this) },
+                                    onRefresh = { refreshScreen(this) },
+                                )
                                 terminalViewRef = this
                             }
                         },
@@ -412,6 +480,14 @@ fun TerminalScreen(
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                     }
+                    if (scrolledUp) {
+                        JumpToBottomButton(
+                            onClick = { terminalViewRef?.scrollToBottom() },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(AkaSpacing.md),
+                        )
+                    }
                 }
                 DisposableEffect(sessionRegistry) {
                     onDispose {
@@ -419,6 +495,51 @@ fun TerminalScreen(
                         sessionRegistry.detachView()
                         terminalViewRef = null
                     }
+                }
+                if (composeOpen && active != null) {
+                    val sessionId = active.id
+                    val draft = composeDrafts[sessionId].orEmpty()
+                    val undoDraft = composeUndoDrafts[sessionId]
+                    TerminalComposeBar(
+                        value = draft,
+                        onValueChange = { updated ->
+                            composeDrafts[sessionId] = updated
+                            if (updated.isNotEmpty()) composeUndoDrafts.remove(sessionId)
+                        },
+                        canUndoClear = undoDraft != null,
+                        onClear = {
+                            if (draft.isNotEmpty()) {
+                                composeUndoDrafts[sessionId] = draft
+                                composeDrafts[sessionId] = ""
+                            }
+                        },
+                        onUndoClear = {
+                            undoDraft?.let {
+                                composeDrafts[sessionId] = it
+                                composeUndoDrafts.remove(sessionId)
+                            }
+                        },
+                        onSend = {
+                            if (sessionRegistry.sendComposedInput(sessionId, draft, pressEnter = true)) {
+                                terminalViewRef?.scrollToBottom()
+                                composeDrafts[sessionId] = ""
+                                composeUndoDrafts.remove(sessionId)
+                            }
+                        },
+                        onInsert = {
+                            if (sessionRegistry.sendComposedInput(sessionId, draft, pressEnter = false)) {
+                                terminalViewRef?.scrollToBottom()
+                                composeDrafts[sessionId] = ""
+                                composeUndoDrafts.remove(sessionId)
+                            }
+                        },
+                        onClose = {
+                            composeOpen = false
+                            terminalViewRef?.requestFocus()
+                        },
+                        enabled = !active.isDisconnected,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 if (showExtraKeys) {
                     TerminalExtraKeys(
@@ -428,6 +549,13 @@ fun TerminalScreen(
                         onOpenDrawer = { openDrawer() },
                         onPaste = { TerminalClipboard.pasteWithFeedback(terminalViewRef, context) },
                         onPasteLongPress = { terminalViewRef?.showContextMenu() },
+                        onSelectText = { openSelectText(terminalViewRef) },
+                        onSelectTextLongPress = { TerminalClipboard.copyVisibleScreen(terminalViewRef, context) },
+                        composeOpen = composeOpen,
+                        onToggleCompose = {
+                            composeOpen = !composeOpen
+                            if (!composeOpen) terminalViewRef?.requestFocus()
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -462,6 +590,20 @@ fun TerminalScreen(
                 TerminalClipboard.copy(context, url, R.string.terminal_link_copied)
             },
             onDismiss = { pendingLink = null },
+        )
+    }
+
+    selectTextSnapshot?.let { snapshot ->
+        TerminalSelectTextDialog(
+            snapshot = snapshot,
+            typeface = terminalTypeface,
+            onCopy = { text, confirmationRes ->
+                TerminalClipboard.copy(context, TerminalClipboard.tailForShare(text), confirmationRes)
+            },
+            onShare = { text ->
+                TerminalClipboard.share(context, text)
+            },
+            onDismiss = { selectTextSnapshot = null },
         )
     }
 }
@@ -772,6 +914,7 @@ internal fun TerminalDrawerSheet(
     onOpenKeys: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    onRefresh: (String) -> Unit = {},
 ) {
     val inks = AkaTheme.inks
 
@@ -790,6 +933,7 @@ internal fun TerminalDrawerSheet(
                 selected = i == activeIndex,
                 canCloseOthers = sessions.size > 1,
                 onSelect = { onSelect(session.id) },
+                onRefresh = { onRefresh(session.id) },
                 onReconnect = { onReconnect(session.id) },
                 onOpenSftp = { onOpenSftp(session.hostProfile) },
                 onClose = { onClose(session.id) },
@@ -1050,6 +1194,7 @@ private fun DrawerSessionRow(
     selected: Boolean,
     canCloseOthers: Boolean,
     onSelect: () -> Unit,
+    onRefresh: () -> Unit,
     onReconnect: () -> Unit,
     onOpenSftp: () -> Unit,
     onClose: () -> Unit,
@@ -1141,6 +1286,14 @@ private fun DrawerSessionRow(
             }
         }
         AkaMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+            SessionMenuItem(
+                label = stringResource(R.string.terminal_menu_refresh),
+                icon = Icons.Sharp.Sync,
+                enabled = !session.isDisconnected,
+            ) {
+                menuOpen = false
+                onRefresh()
+            }
             SessionMenuItem("Reconnect", Icons.Sharp.Refresh) {
                 menuOpen = false
                 onReconnect()
@@ -1173,6 +1326,38 @@ private fun SessionMenuItem(label: String, icon: ImageVector?, enabled: Boolean 
         enabled = enabled,
         onClick = onClick,
     )
+}
+
+/** Subtle bottom-right tile shown only while scrolled up into local scrollback. */
+@Composable
+private fun JumpToBottomButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val inks = AkaTheme.inks
+    val shape = MaterialTheme.shapes.small
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Box(
+        modifier = modifier
+            .size(AkaSpacing.touch)
+            .akaTile(shape, pressed = pressed, control = true)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClickLabel = stringResource(R.string.terminal_jump_to_bottom),
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Sharp.KeyboardArrowDown,
+            contentDescription = stringResource(R.string.terminal_jump_to_bottom),
+            tint = inks.onChrome,
+            modifier = Modifier.size(24.dp),
+        )
+    }
 }
 
 /** Shown once the last tab is closed. */
