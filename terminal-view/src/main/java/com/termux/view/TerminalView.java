@@ -150,6 +150,8 @@ public final class TerminalView extends View {
 
             boolean scrolledWithFinger;
             boolean abortedFlingOnDown;
+            /** Unlike {@link #abortedFlingOnDown} not cleared in onUp(), as onSingleTapUp() comes later. */
+            boolean gestureStoppedFling;
 
             @Override
             public boolean onUp(MotionEvent event) {
@@ -177,6 +179,7 @@ public final class TerminalView extends View {
                     stopTextSelectionMode();
                     return true;
                 }
+                if (gestureStoppedFling) return true;
                 requestFocus();
                 mClient.onSingleTapUp(event);
                 return true;
@@ -290,6 +293,7 @@ public final class TerminalView extends View {
                 } else {
                     abortedFlingOnDown = false;
                 }
+                gestureStoppedFling = abortedFlingOnDown;
                 return false;
             }
 

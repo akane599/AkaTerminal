@@ -224,6 +224,26 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun tapThatStopsAFling_isNotATap() {
+        val view = createViewInWindow(lines(180))
+
+        flick(view)
+        idle(48)
+        assertTrue("the scrollback fling must be running", isFlinging(view))
+        tap(view)
+        val stoppedAt = view.topRow
+        idle(600)
+        assertFalse(isFlinging(view))
+        assertNotEquals(0, stoppedAt)
+        assertEquals(stoppedAt, view.topRow)
+        assertEquals("stopping a fling must not open the keyboard", 0, singleTaps)
+
+        tap(view)
+        idle(600)
+        assertEquals("the next tap counts again", 1, singleTaps)
+    }
+
+    @Test
     fun middleClickWithDrag_pastesOnce() {
         val view = createViewInWindow("")
         setClipboard("make deploy\n")
