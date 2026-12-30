@@ -1085,7 +1085,13 @@ class MoshSspTransportTest {
         }
     }
 
-    private fun collectStringsAndBytes(root: Any): List<String> {
+    /** Holds the transport's lock, as its own threads go on changing the collections. */
+    private fun collectStringsAndBytes(transport: MoshSspTransport): List<String> {
+        val lock = MoshSspTransport::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(transport)
+        return synchronized(lock) { collectReachable(transport) }
+    }
+
+    private fun collectReachable(root: Any): List<String> {
         val found = mutableListOf<String>()
         val visited = java.util.IdentityHashMap<Any, Boolean>()
         val queue = ArrayDeque<Any>()
