@@ -211,6 +211,20 @@ class MoshProtobufTest {
         }
     }
 
+    @Test
+    fun hostMessageWithTooManyActions_isRejected() {
+        fun emptyActions(count: Int) =
+            ProtoWriter().bytes(1, ByteArray(2 * count) { if (it % 2 == 0) 0x12 else 0 }).toByteArray()
+
+        // Far more than the three of a real server: an echo acknowledgement, a resize and the output.
+        assertEquals(4_096, MoshProtobuf.decodeHostMessage(emptyActions(4_096)).size)
+        assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(emptyActions(4_097)) }
+
+        // Also when each action comes in an instruction of its own.
+        val separate = MoshProtobuf.encodeHostMessage(List(4_097) { HostAction.EchoAck(it.toLong()) })
+        assertThrows(MoshProtocolException::class.java) { MoshProtobuf.decodeHostMessage(separate) }
+    }
+
     private fun measureThreadAllocatedBytes(block: () -> Unit): Long {
         val factory = Class.forName("java.lang.management.ManagementFactory")
         val bean = factory.getMethod("getThreadMXBean").invoke(null)

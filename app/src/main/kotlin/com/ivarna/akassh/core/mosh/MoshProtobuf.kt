@@ -93,6 +93,9 @@ object MoshProtobuf {
     private const val HEIGHT = 6
     private const val ECHO_ACK_NUM = 8
 
+    /** mosh-server sends at most three. Without a limit, 4 KB of traffic can expand to millions. */
+    private const val MAX_ACTIONS_PER_MESSAGE = 4_096
+
     fun encodeUserMessage(actions: List<UserAction>): ByteArray {
         val message = ProtoWriter()
         for (action in actions) {
@@ -129,7 +132,10 @@ object MoshProtobuf {
         return message.toByteArray()
     }
 
-    /** Skips what it doesn't know. Throws [MoshProtocolException] if [data] isn't a protobuf message. */
+    /**
+     * Skips what it doesn't know. Throws [MoshProtocolException] if [data] isn't a protobuf message or
+     * has more than [MAX_ACTIONS_PER_MESSAGE] actions.
+     */
     fun decodeHostMessage(data: ByteArray): List<HostAction> = decodeInstructions(data) { field, content ->
         when (field) {
             HOST_BYTES -> HostAction.HostBytes(decodeBytes(content, TEXT))
@@ -145,7 +151,12 @@ object MoshProtobuf {
             if (field == INSTRUCTION && message.isBytes) {
                 ProtoReader(message.bytes()).forEachField { extension, instruction ->
                     if (instruction.isBytes) {
-                        decode(extension, instruction.bytes())?.let { actions += it }
+                        decode(extension, instruction.bytes())?.let {
+                            if (actions.size >= MAX_ACTIONS_PER_MESSAGE) {
+                                throw MoshProtocolException("Too many actions in one message")
+                            }
+                            actions += it
+                        }
                     } else {
                         instruction.skip()
                     }
