@@ -1301,4 +1301,33 @@ public class TerminalEmulatorSecurityTest {
         assertEquals("L0/L1/L2//L3/L4/", rows(emu));
         assertEquals(3, emu.getCursorRow());
     }
+
+    @Test
+    public void unassignedCodePoint_keepsItsWidth() {
+        // Reserved for ideographs, so wide, but no Unicode version assigns it (like a new emoji on an old phone).
+        int codePoint = 0x2FFFD;
+        assertEquals(Character.UNASSIGNED, Character.getType(codePoint));
+        assertEquals(2, WcWidth.width(codePoint));
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 3, 100, new RecordingClient());
+        String text = new String(Character.toChars(codePoint)) + "|";
+        feed(emu, text);
+        assertEquals(3, emu.getCursorCol());
+        assertEquals(text, rowText(emu, 0));
+    }
+
+    @Test
+    public void codePointAboveTheMaximum_isReplaced() {
+        byte[][] invalid = {
+            {(byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80}, // U+110000
+            {(byte) 0xF7, (byte) 0xBF, (byte) 0xBF, (byte) 0xBF}, // U+1FFFFF
+            {(byte) 0xED, (byte) 0xA0, (byte) 0x80}, // U+D800
+            {(byte) 0xED, (byte) 0xBF, (byte) 0xBF}, // U+DFFF
+        };
+        for (byte[] bytes : invalid) {
+            TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 3, 100, new RecordingClient());
+            emu.append(bytes, bytes.length);
+            assertEquals("\uFFFD", rowText(emu, 0));
+            assertEquals(1, emu.getCursorCol());
+        }
+    }
 }

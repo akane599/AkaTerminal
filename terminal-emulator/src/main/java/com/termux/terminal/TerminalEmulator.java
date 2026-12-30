@@ -594,11 +594,9 @@ public final class TerminalEmulator {
                         // "It is not possible to use a C1 control obtained from decoding the
                         // UTF-8 text" - http://invisible-island.net/xterm/ctlseqs/ctlseqs.html
                     } else {
-                        switch (Character.getType(codePoint)) {
-                            case Character.UNASSIGNED:
-                            case Character.SURROGATE:
-                                codePoint = UNICODE_REPLACEMENT_CHAR;
-                        }
+                        // Not every unassigned one: the platform's tables may be older than WcWidth's.
+                        if (codePoint > Character.MAX_CODE_POINT || (codePoint >= 0xD800 && codePoint <= 0xDFFF))
+                            codePoint = UNICODE_REPLACEMENT_CHAR;
                         processCodePoint(codePoint);
                     }
                 }
