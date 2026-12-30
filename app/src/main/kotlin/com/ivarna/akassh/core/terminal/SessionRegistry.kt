@@ -2,8 +2,13 @@ package com.ivarna.akassh.core.terminal
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.annotation.MainThread
@@ -32,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +47,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.util.UUID
 
 private const val TAG = "SessionRegistry"
@@ -349,6 +357,28 @@ class SessionRegistry internal constructor(
         }
     }
 
+    /** The text behind a clip's [uri], or null if its app refuses, sends too much or takes too long. */
+    private suspend fun readClip(ctx: Context, uri: Uri): String? {
+        val cancellation = CancellationSignal()
+        // Not a child: it blocks in the other app, so after the timeout it can only be left behind.
+        val reading = scope.async(Dispatchers.IO) {
+            try {
+                readText(ctx.contentResolver, uri, cancellation)
+            } catch (e: IOException) {
+                Log.w(TAG, "Couldn't read the clip", e)
+                null
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Couldn't read the clip", e)
+                null
+            }
+        }
+        return try {
+            withTimeoutOrNull(CLIP_TIMEOUT_MS) { reading.await() }
+        } finally {
+            if (!reading.isCompleted) cancellation.cancel()
+        }
+    }
+
     /** Applies to open and future Mosh sessions. */
     fun applyMoshPowerState(state: MoshPowerState) {
         moshPowerState = state
@@ -561,14 +591,25 @@ class SessionRegistry internal constructor(
         override fun onPasteTextFromClipboard(session: TerminalSession) {
             val ctx = appContext ?: return
             val managed = sessions.value.firstOrNull { it.session === session } ?: return
-            val text = try {
-                clipboard(ctx)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
+            val text: String?
+            val file: Uri?
+            try {
+                val item = clipboard(ctx)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0) ?: return
+                file = item.uri?.takeIf { item.text == null && it.scheme in FILE_SCHEMES }
+                // Without a file to read, coerceToText only returns what the clip itself holds.
+                text = if (file == null) item.coerceToText(ctx)?.toString() else null
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Couldn't read the clipboard", e)
-                null
+                return
             }
-            if (text.isNullOrEmpty()) return
-            launchPaste(managed) { session.emulator?.paste(text) }
+            if (file != null) {
+                launchPaste(managed) {
+                    val read = readClip(ctx, file)
+                    if (read == null) showPasteFailed(ctx) else if (read.isNotEmpty()) session.emulator?.paste(read)
+                }
+            } else if (!text.isNullOrEmpty()) {
+                launchPaste(managed) { session.emulator?.paste(text) }
+            }
         }
 
         override fun onTitleChanged(changedSession: TerminalSession) = Unit
@@ -601,6 +642,10 @@ class SessionRegistry internal constructor(
         const val TRANSCRIPT_ROWS = 4000
         internal const val MAX_AUTO_RECONNECTS = 3
         internal const val COMPOSE_ENTER_DELAY_MS = 35L
+
+        /** For clips that have to be read from the app that set them. */
+        internal const val MAX_CLIP_CHARS = 1024 * 1024
+        internal const val CLIP_TIMEOUT_MS = 5_000L
 
         internal suspend fun deliverComposedInput(
             session: TerminalSession,
@@ -686,6 +731,38 @@ private fun logToAndroid(priority: Int, tag: String?, message: String?, error: T
 }
 
 private fun clipboard(ctx: Context): ClipboardManager? = ctx.getSystemService(ClipboardManager::class.java)
+
+/** Clips with one of these are read from the app that set them, or from a file. */
+private val FILE_SCHEMES = setOf(
+    ContentResolver.SCHEME_CONTENT,
+    ContentResolver.SCHEME_ANDROID_RESOURCE,
+    ContentResolver.SCHEME_FILE,
+)
+
+/** Null for more than [SessionRegistry.MAX_CLIP_CHARS]. Blocks for as long as the app behind [uri] does. */
+private fun readText(resolver: ContentResolver, uri: Uri, cancellation: CancellationSignal): String? {
+    val file = resolver.openTypedAssetFileDescriptor(uri, "text/*", null, cancellation) ?: return null
+    file.createInputStream().use { stream ->
+        // Ends a read that is waiting for more.
+        cancellation.setOnCancelListener { runCatching { stream.close() } }
+        val reader = stream.reader()
+        val text = StringBuilder()
+        val buffer = CharArray(8 * 1024)
+        while (true) {
+            val count = reader.read(buffer)
+            if (count < 0) return text.toString()
+            if (text.length + count > SessionRegistry.MAX_CLIP_CHARS) return null
+            text.append(buffer, 0, count)
+        }
+    }
+}
+
+/** From any thread. */
+private fun showPasteFailed(ctx: Context) {
+    Handler(Looper.getMainLooper()).post {
+        Toast.makeText(ctx, R.string.terminal_paste_failed, Toast.LENGTH_LONG).show()
+    }
+}
 
 private fun copyToClipboard(ctx: Context, text: String) {
     try {

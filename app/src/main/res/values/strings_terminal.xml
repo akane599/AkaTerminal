@@ -4,6 +4,7 @@
     <string name="terminal_paste">Paste</string>
     <string name="terminal_paste_more">More clipboard actions</string>
     <string name="terminal_clipboard_empty">Nothing to paste</string>
+    <string name="terminal_paste_failed">Couldn\'t paste: the copied file is too large or can\'t be read</string>
     <string name="terminal_copied">Copied</string>
     <string name="terminal_screen_copied">Screen copied</string>
     <string name="terminal_output_copied">Output copied</string>

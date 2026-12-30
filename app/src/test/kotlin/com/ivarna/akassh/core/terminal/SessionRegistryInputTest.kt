@@ -2,8 +2,13 @@ package com.ivarna.akassh.core.terminal
 
 import android.app.Application
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.net.Uri
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeLease
@@ -26,19 +31,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** What composed and pasted text looks like when it reaches the remote shell. */
@@ -83,6 +93,31 @@ class SessionRegistryInputTest {
         ): SshExecResult = error("Never used")
     }
 
+    /** Another app's provider: [text] once [answer] is open. */
+    class ClipProvider : ContentProvider() {
+        override fun onCreate() = true
+        override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?) = null
+        override fun getType(u: Uri) = "text/plain"
+        override fun insert(u: Uri, v: ContentValues?) = null
+        override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
+        override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+        override fun openFile(u: Uri, mode: String): ParcelFileDescriptor {
+            openedOnMain = Looper.myLooper() == Looper.getMainLooper()
+            if (!openedOnMain) answer.await()
+            val file = File.createTempFile("clip", ".txt").apply {
+                deleteOnExit()
+                writeText(text)
+            }
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        companion object {
+            var text = ""
+            var answer = CountDownLatch(0)
+            var openedOnMain = false
+        }
+    }
+
     @Before
     fun setUp() {
         val plain = object : VaultCipher {
@@ -113,6 +148,7 @@ class SessionRegistryInputTest {
 
     @After
     fun tearDown() {
+        ClipProvider.answer.countDown()
         registry.closeAll(ctx)
     }
 
@@ -128,6 +164,19 @@ class SessionRegistryInputTest {
     }
 
     private fun setClip(clip: ClipData) = ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+
+    private fun setClipFromProvider(text: String, answer: CountDownLatch = CountDownLatch(0)) {
+        Robolectric.buildContentProvider(ClipProvider::class.java).create("clip.example")
+        ClipProvider.text = text
+        ClipProvider.answer = answer
+        ClipProvider.openedOnMain = false
+        setClip(
+            ClipData(
+                ClipDescription("clip", arrayOf("text/plain")),
+                ClipData.Item(Uri.parse("content://clip.example/1")),
+            ),
+        )
+    }
 
     @Test
     fun twoSendsInARow_keepTheirOwnEnter() {
@@ -146,5 +195,33 @@ class SessionRegistryInputTest {
         tab.session.onPasteTextFromClipboard()
         Thread.sleep(400)
         assertEquals("cmd1<CR>PASTED", shell.received)
+    }
+
+    @Test
+    fun pasteOfAContentUri_readsOffTheMainThreadAndIsLimited() {
+        val answer = CountDownLatch(1)
+        setClipFromProvider("from a file", answer)
+        tab.session.onPasteTextFromClipboard()
+        assertFalse(ClipProvider.openedOnMain)
+        answer.countDown()
+        awaitTrue { shell.received == "from a file" }
+
+        setClipFromProvider("x".repeat(3 * 1024 * 1024))
+        tab.session.onPasteTextFromClipboard()
+        awaitTrue { ShadowToast.getLatestToast() != null }
+        assertEquals("from a file", shell.received)
+    }
+
+    @Test
+    fun pasteFromAProviderThatDoesNotAnswer_isGivenUp() {
+        setClipFromProvider("late", CountDownLatch(1))
+        tab.session.onPasteTextFromClipboard()
+        assertTrue(registry.sendComposedInput(tab.id, "next"))
+        awaitTrue(timeoutMs = 15_000) { shell.received == "next<CR>" }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(ShadowToast.getLatestToast())
+        ClipProvider.answer.countDown()
+        Thread.sleep(200)
+        assertEquals("next<CR>", shell.received)
     }
 }
