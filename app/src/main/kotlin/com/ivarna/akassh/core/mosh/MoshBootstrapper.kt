@@ -38,13 +38,19 @@ object MoshBootstrapper {
 
     /** The last valid `MOSH CONNECT` line of [output], which can have a banner or MOTD around it. */
     fun parseMoshConnect(output: String): MoshSessionParams? =
-        output.lineSequence().mapNotNull(::parseLine).lastOrNull()
+        parseMoshConnect(output, MoshCrypto::parseBase64Key)
 
-    private fun parseLine(line: String): MoshSessionParams? {
+    internal fun parseMoshConnect(
+        output: String,
+        parseKey: (String) -> ByteArray,
+    ): MoshSessionParams? = output.lineSequence().mapNotNull { parseLine(it, parseKey) }.lastOrNull()
+
+    private fun parseLine(line: String, parseKey: (String) -> ByteArray): MoshSessionParams? {
         val (port, key) = connectLine.find(line)?.destructured ?: return null
         val udpPort = port.toInt().takeIf { it in 1..65535 } ?: return null
         return try {
-            MoshCrypto.parseBase64Key(key)
+            val keyBytes = parseKey(key)
+            keyBytes.fill(0)
             MoshSessionParams(udpPort, key)
         } catch (_: MoshCryptoException) {
             null

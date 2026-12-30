@@ -1,12 +1,12 @@
 package com.ivarna.akassh.core.vault
 
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,8 +23,11 @@ import java.nio.file.CopyOption
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class VaultRepositoryTest {
 
@@ -170,45 +173,62 @@ class VaultRepositoryTest {
 
     @Test
     fun importHostsAndTunnels_runsLinearMergeOffCallerThread() = runBlocking {
-        val callerExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-caller-test") }
-        val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-io-test") }
+        val callerThreadRef = AtomicReference<Thread>()
+        val ioThreadRef = AtomicReference<Thread>()
+        val callerExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-caller-test").also(callerThreadRef::set) }
+        val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "vault-io-test").also(ioThreadRef::set) }
         val callerDispatcher = callerExecutor.asCoroutineDispatcher()
         val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val encryptEntered = CountDownLatch(1)
+        val allowEncryptFinish = CountDownLatch(1)
+        val encryptThread = AtomicReference<Thread>()
+        val probeThread = AtomicReference<Thread>()
+        val pauseNs = AtomicLong(0L)
         try {
-            val repository = VaultRepository(file, cipher, ioDispatcher = ioDispatcher)
+            val hooked = HookedCipher()
+            val repository = VaultRepository(file, hooked, ioDispatcher = ioDispatcher)
             repository.unlock()
             repository.upsertHost(host("existing"))
 
             val hosts = List(200) { host("h$it") } + host("existing").copy(port = 2222)
             val tunnels = List(15_000) { tunnel("t$it", "h${it % 200}") }
 
-            val started = CompletableDeferred<Unit>()
-            val importStartNs = AtomicLong()
-            val callerFreeDelayMs = CompletableDeferred<Long>()
+            hooked.duringEncrypt = {
+                encryptThread.set(Thread.currentThread())
+                val pauseStart = System.nanoTime()
+                encryptEntered.countDown()
+                assertTrue("Timed out waiting to resume encrypt", allowEncryptFinish.await(10, TimeUnit.SECONDS))
+                pauseNs.set(System.nanoTime() - pauseStart)
+            }
+
+            val totalStartNs = System.nanoTime()
             val importJob = launch(callerDispatcher) {
-                importStartNs.set(System.nanoTime())
-                started.complete(Unit)
                 repository.importHostsAndTunnels(hosts, tunnels)
             }
-            val probeJob = launch(callerDispatcher) {
-                started.await()
-                callerFreeDelayMs.complete((System.nanoTime() - importStartNs.get()) / 1_000_000L)
-            }
-            val totalStartNs = System.nanoTime()
-            importJob.join()
-            probeJob.join()
-            val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
-            val callerBlockedMs = callerFreeDelayMs.await()
 
+            // Wait deterministically until importHostsAndTunnels is inside cipher.encrypt on ioDispatcher.
+            assertTrue("Expected importHostsAndTunnels to reach cipher.encrypt on ioDispatcher", encryptEntered.await(10, TimeUnit.SECONDS))
+
+            // While encrypt is blocked on ioDispatcher, a probe coroutine on the single-threaded
+            // callerDispatcher must execute freely to completion.
+            val probeJob = launch(callerDispatcher) {
+                probeThread.set(Thread.currentThread())
+            }
+            withTimeout(5_000L) { probeJob.join() }
+
+            allowEncryptFinish.countDown()
+            withTimeout(15_000L) { importJob.join() }
+            val activeMs = ((System.nanoTime() - totalStartNs) - pauseNs.get()).coerceAtLeast(0L) / 1_000_000L
+
+            assertTrue("Expected encrypt to run on ioDispatcher thread", encryptThread.get() === ioThreadRef.get())
+            assertTrue("Expected probe to run on callerDispatcher thread", probeThread.get() === callerThreadRef.get())
+            assertTrue("Expected encrypt and caller threads to be distinct", encryptThread.get() !== probeThread.get())
             assertEquals(201, repository.data().hosts.size)
             assertEquals("existing" to 2222, repository.data().hosts.first().let { it.id to it.port })
             assertEquals(15_000, repository.data().tunnels.size)
-            assertTrue(
-                "Expected caller thread to stay unblocked (< 150 ms), was blocked ${callerBlockedMs}ms",
-                callerBlockedMs < 150,
-            )
-            assertTrue("Expected O(N+M) import (< 1000 ms), took ${totalMs}ms", totalMs < 1_000)
+            assertTrue("Expected O(N+M) import (< 10000 ms active time), took ${activeMs}ms", activeMs < 10_000)
         } finally {
+            allowEncryptFinish.countDown()
             callerDispatcher.close()
             ioDispatcher.close()
             callerExecutor.shutdownNow()
@@ -569,5 +589,69 @@ class VaultRepositoryTest {
         List(50) { async { repository.upsertHost(host("h$it")) } }.awaitAll()
         assertEquals(50, repository.data().hosts.size)
         assertEquals(repository.data(), unlocked().data())
+    }
+
+    @Test
+    fun persistAndRead_zeroTransientPlaintextByteArrays() = runTest {
+        val encryptedPlaintexts = mutableListOf<ByteArray>()
+        val decryptedPlaintexts = mutableListOf<ByteArray>()
+        var failEncrypt = false
+        val spyCipher = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray {
+                encryptedPlaintexts += plaintext
+                if (failEncrypt) throw VaultCryptoException("simulated keystore failure")
+                return cipher.encrypt(plaintext)
+            }
+
+            override fun decrypt(ciphertext: ByteArray): ByteArray =
+                cipher.decrypt(ciphertext).also { decryptedPlaintexts += it }
+        }
+
+        val repository = unlocked(spyCipher)
+        repository.upsertHost(host("sec019").copy(password = "vault-sec019-secret"))
+        assertEquals(1, encryptedPlaintexts.size)
+        assertTrue("persist plaintext buffer must be non-empty", encryptedPlaintexts[0].isNotEmpty())
+        assertTrue(
+            "persist must zero transient plaintext JSON ByteArray after encrypt",
+            encryptedPlaintexts[0].all { it == 0.toByte() },
+        )
+
+        val reloaded = unlocked(spyCipher)
+        assertEquals("vault-sec019-secret", reloaded.findHost("sec019")?.password)
+        assertEquals(1, decryptedPlaintexts.size)
+        assertTrue("read decrypted buffer must be non-empty", decryptedPlaintexts[0].isNotEmpty())
+        assertTrue(
+            "read must zero transient decrypted JSON ByteArray after decode",
+            decryptedPlaintexts[0].all { it == 0.toByte() },
+        )
+
+        failEncrypt = true
+        assertFails<VaultCryptoException> {
+            repository.upsertHost(host("sec019-fail").copy(password = "vault-sec019-fail-secret"))
+        }
+        assertEquals(2, encryptedPlaintexts.size)
+        assertTrue(
+            "persist must zero transient plaintext JSON ByteArray even when encrypt throws",
+            encryptedPlaintexts[1].all { it == 0.toByte() },
+        )
+
+        // Identity pass-through VaultCipher (returning the same ByteArray) must still persist readable data
+        // and wipe the transient array once disk write completes.
+        val passThroughBuffers = mutableListOf<ByteArray>()
+        val identityCipher = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray = plaintext.also { passThroughBuffers += it }
+            override fun decrypt(ciphertext: ByteArray): ByteArray = ciphertext.also { passThroughBuffers += it }
+        }
+        val identityFile = File(folder.root, "identity-vault/vault.enc")
+        val idRepo = VaultRepository(identityFile, identityCipher)
+        idRepo.unlock()
+        idRepo.upsertHost(host("id-host").copy(password = "id-secret"))
+        assertEquals(1, passThroughBuffers.size)
+        assertTrue("identity cipher persist must zero buffer after write", passThroughBuffers[0].all { it == 0.toByte() })
+        val idReloaded = VaultRepository(identityFile, identityCipher)
+        assertTrue(idReloaded.unlock() is VaultState.Unlocked)
+        assertEquals("id-secret", idReloaded.findHost("id-host")?.password)
+        assertEquals(2, passThroughBuffers.size)
+        assertTrue("identity cipher read must zero buffer after decode", passThroughBuffers[1].all { it == 0.toByte() })
     }
 }

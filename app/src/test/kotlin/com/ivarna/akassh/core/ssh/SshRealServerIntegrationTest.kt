@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.ssh
 
+import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.tunnel.TunnelManager
 import com.ivarna.akassh.core.vault.AuthMethod
@@ -18,7 +19,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.AssumptionViolatedException
 import org.junit.Before
 import org.junit.Rule
@@ -272,7 +272,7 @@ class SshRealServerIntegrationTest {
     internal companion object {
         const val SSHD = "/usr/sbin/sshd"
         const val SFTP_SERVER = "/usr/lib/openssh/sftp-server"
-        const val REQUIRE_REAL_SERVER_PROP = "akassh.requireRealServerTests"
+        const val REQUIRE_REAL_SERVER_PROP = RealServerTestGate.REQUIRE_REAL_SERVER_PROP
         const val TIMEOUT_MS = 30_000L
 
         internal fun checkSshServerPrerequisite(
@@ -280,15 +280,7 @@ class SshRealServerIntegrationTest {
             message: String,
             ciEnv: String? = System.getenv("CI"),
             requireProp: String? = System.getProperty(REQUIRE_REAL_SERVER_PROP),
-        ) {
-            val required = ciEnv.equals("true", ignoreCase = true) ||
-                requireProp.equals("true", ignoreCase = true)
-            if (required) {
-                assertTrue(message, available)
-            } else {
-                assumeTrue(message, available)
-            }
-        }
+        ) = RealServerTestGate.require(available, message, ciEnv, requireProp)
     }
 }
 

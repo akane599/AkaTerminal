@@ -10,6 +10,10 @@ import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.termux.terminal.TerminalTransport
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +23,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class MoshSspTransportTest {
@@ -170,7 +176,7 @@ class MoshSspTransportTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun forgottenState_isReplacedByARepaint() {
-        started(timings = MoshTimings(staleBaseMs = 200))
+        val transport = started(timings = MoshTimings(staleBaseMs = 200))
         server.send(0, 1, screen("one"))
         server.send(1, 2, screen("two"))
         await { listener.output.endsWith("onetwo") }
@@ -178,8 +184,10 @@ class MoshSspTransportTest {
         await { server.received.last().instruction.ackNum == 2L }
 
         // The server doesn't remember state 2 and keeps sending diffs from state 1.
+        val beforeStale = transport.receivedDatagramCountForTest
         server.send(1, 3, screen("[from 1]"))
-        Thread.sleep(SETTLE_MS)
+        await { transport.receivedDatagramCountForTest > beforeStale }
+        assertTrue(transport.awaitLoopQuiescent())
         advance(2_100L)
         server.send(1, 4, screen("[from 1 again]"))
         await {
@@ -222,8 +230,10 @@ class MoshSspTransportTest {
 
         // Replay an authentic packet carrying an older sequence number (seq 0 < expectedSeq 1).
         val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+        val beforeReplay = transport.receivedDatagramCountForTest
         server.sendRaw(crypto.encrypt(MoshPacket(0L, Direction.TO_CLIENT, 123, MoshPacket.NO_TIMESTAMP, ByteArray(4))))
-        Thread.sleep(SETTLE_MS)
+        await { transport.receivedDatagramCountForTest > beforeReplay }
+        assertTrue(transport.awaitLoopQuiescent())
         advance(1_000L)
         await { transport.statusFlow.value.lastHeardElapsedMs == 7_000L }
         assertTrue(transport.statusFlow.value.needsAttention)
@@ -255,12 +265,14 @@ class MoshSspTransportTest {
         listener.awaitClosed()
         await { server.received.last().instruction.newNum == -1L }
         server.send(0, 1, ack = -1)
-        Thread.sleep(SETTLE_MS)
+        await { transport.isTornDownForTest }
         val count = server.received.size
+        val transmitted = transport.transmittedPacketCountForTest
         repeat(5) {
             advance(2_000L)
-            Thread.sleep(10L)
+            assertTrue(transport.awaitLoopQuiescent())
         }
+        assertEquals(transmitted, transport.transmittedPacketCountForTest)
         assertEquals(count, server.received.size)
         assertEquals(listOf<Pair<Int, String?>>(0 to "Closed"), listener.closed)
         assertThrows(IOException::class.java) { transport.type("x") }
@@ -268,15 +280,28 @@ class MoshSspTransportTest {
 
     @Test(timeout = TIMEOUT_MS)
     fun close_endsAPendingBootstrap() {
+        val enteredResolve = CountDownLatch(1)
         val never = CountDownLatch(1)
         // Blocks its thread, so it can't notice the cancellation.
-        val transport = MoshSspTransport({ never.await(); error("") }, "", MoshPowerState.FOREGROUND, MoshTimings())
-        transport.start(80, 24, listener)
-        Thread.sleep(50)
-        transport.close()
-        listener.awaitClosed()
-        assertEquals(0, listener.closed.single().first)
-        never.countDown()
+        val transport = MoshSspTransport(
+            resolveServer = {
+                enteredResolve.countDown()
+                never.await()
+                error("")
+            },
+            startupCommand = "",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+        )
+        try {
+            transport.start(80, 24, listener)
+            assertTrue("Expected bootstrap to enter resolveServer", enteredResolve.await(5, TimeUnit.SECONDS))
+            transport.close()
+            listener.awaitClosed()
+            assertEquals(0, listener.closed.single().first)
+        } finally {
+            never.countDown()
+        }
     }
 
     @Test(timeout = TIMEOUT_MS)
@@ -341,7 +366,7 @@ class MoshSspTransportTest {
         assertFalse(transport.statusFlow.value.needsAttention)
 
         advance(4_999L)
-        Thread.sleep(SETTLE_MS)
+        assertTrue(transport.awaitLoopQuiescent())
         assertFalse(transport.statusFlow.value.needsAttention)
         assertEquals(0L, transport.statusFlow.value.lastHeardElapsedMs)
 
@@ -452,6 +477,321 @@ class MoshSspTransportTest {
         )
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun startupCommandAndCoalescedKeystrokes_zeroTransientByteArrays() {
+        val capturedStartup = mutableListOf<ByteArray>()
+        val mosh = MoshSspTransport(
+            resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+            startupCommand = "export MOSH_SEC019=secret",
+            initialPowerState = MoshPowerState.FOREGROUND,
+            timings = MoshTimings(),
+            clockMs = clock::get,
+            encodeStartupCommand = { s -> s.encodeToByteArray().also { capturedStartup += it } },
+        )
+        transport = mosh
+        assertEquals(1, capturedStartup.size)
+        assertTrue(
+            "MoshSspTransport init must zero transient startupCommand ByteArray after enqueuing",
+            capturedStartup[0].all { it == 0.toByte() },
+        )
+
+        // Coalescing two unsent keystrokes must zero the superseded UserAction.Keystroke.keys buffer.
+        val actionsField = MoshSspTransport::class.java.getDeclaredField("actions").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val actions = actionsField.get(mosh) as ArrayDeque<UserAction>
+        val firstActionKeys = (actions.last() as UserAction.Keystroke).keys
+        assertFalse("queued startup action must hold plaintext before coalescing", firstActionKeys.all { it == 0.toByte() })
+
+        val callerBuf = "typed-secret".encodeToByteArray()
+        val callerCopy = callerBuf.copyOf()
+        mosh.write(callerBuf, 0, callerBuf.size)
+        assertTrue("write() must not mutate caller's input buffer", callerBuf.contentEquals(callerCopy))
+        assertTrue(
+            "coalescing unsent keystrokes must zero superseded previous.keys ByteArray",
+            firstActionKeys.all { it == 0.toByte() },
+        )
+
+        val mergedKeys = (actions.last() as UserAction.Keystroke).keys
+        assertEquals("export MOSH_SEC019=secret\ntyped-secret", mergedKeys.decodeToString())
+        mosh.close()
+        assertTrue("close() must zero remaining queued keystroke bytes", mergedKeys.all { it == 0.toByte() })
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun lateAckAfterClearPendingActions_doesNotThrowNoSuchElementException() {
+        val enteredHold = CountDownLatch(1)
+        val releaseHold = CountDownLatch(1)
+        val closedLatch = CountDownLatch(1)
+        val holdListener = object : TerminalTransport.Listener {
+            override fun onOutput(data: ByteArray, offset: Int, length: Int) {
+                if (String(data, offset, length, Charsets.UTF_8).contains("hold")) {
+                    enteredHold.countDown()
+                    releaseHold.await(10, TimeUnit.SECONDS)
+                }
+            }
+
+            override fun onClosed(exitCode: Int, reason: String?) {
+                closedLatch.countDown()
+            }
+        }
+
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught += error }
+        try {
+            val mosh = MoshSspTransport(
+                resolveServer = { MoshBootstrapResult("127.0.0.1", server.port, TEST_KEY) },
+                startupCommand = "",
+                initialPowerState = MoshPowerState.FOREGROUND,
+                timings = MoshTimings(),
+                clockMs = clock::get,
+            )
+            transport = mosh
+            mosh.start(100, 30, holdListener)
+            val first = server.awaitFirst()
+
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            // Echo client's timestamp so smoothedRtt = 0 -> sayGoodbye retryTimeout is MIN_RETRY_TIMEOUT_MS (50ms).
+            val holdInstruction = TransportInstruction(
+                oldNum = 0,
+                newNum = 1,
+                ackNum = 0,
+                throwawayNum = 0,
+                diff = MoshProtobuf.encodeHostMessage(listOf(screen("hold"))),
+            )
+            for (frag in testFragmenter.fragment(holdInstruction)) {
+                val pkt = MoshPacket(0L, Direction.TO_CLIENT, 1, first.packet.timestamp, frag.encode())
+                server.sendRaw(crypto.encrypt(pkt))
+            }
+            assertTrue("expected receive(socket1) to hold receiveLock in onOutput", enteredHold.await(5, TimeUnit.SECONDS))
+
+            // Queue an unacknowledged action and rebind so socket2 launches a second receive coroutine.
+            mosh.type("secret")
+            mosh.onNetworkChanged()
+            await { server.received.any { it.from != first.from && typed(it) == "secret" } }
+            val second = server.received.last { it.from != first.from }
+
+            // Deliver an authentic ACK for state 2 to socket2; receive(socket2) pulls it from the kernel
+            // buffer and blocks waiting for receiveLock while socket1 holds it.
+            val lateAck = TransportInstruction(
+                oldNum = 0,
+                newNum = 2,
+                ackNum = second.instruction.newNum,
+                throwawayNum = 0,
+            )
+            for (frag in testFragmenter.fragment(lateAck)) {
+                val pkt = MoshPacket(1L, Direction.TO_CLIENT, 2, MoshPacket.NO_TIMESTAMP, frag.encode())
+                server.sendRaw(crypto.encrypt(pkt))
+            }
+            Thread.sleep(100L)
+
+            // Close and wait for sayGoodbye (5 * 150ms) + run()'s finally (clearPendingActions) to finish.
+            mosh.close()
+            await { server.received.count { it.instruction.newNum == -1L } >= 5 }
+            Thread.sleep(300L)
+
+            // Release receiveLock so socket2 processes its already-received ACK after clearPendingActions().
+            releaseHold.countDown()
+            assertTrue("expected onClosed after releasing receiveLock", closedLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(150L)
+
+            assertTrue("unexpected uncaught exceptions on Dispatchers.IO: $uncaught", uncaught.isEmpty())
+        } finally {
+            releaseHold.countDown()
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun outOfOrderAndUnknownAck_andBoundaryWriteResizeCalls_areHandledSafely() {
+        val mosh = started()
+        val initialNewNum = server.received.first().instruction.newNum
+        server.send(0, 1, screen("init"), ack = initialNewNum)
+        await { listener.output.endsWith("init") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().instruction.ackNum == 1L }
+
+        // Zero-length write is a no-op; invalid offset/length bounds fail fast with IndexOutOfBoundsException.
+        val sample = "ignored".encodeToByteArray()
+        mosh.write(sample, 0, 0)
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, 0, -1) }
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, -1, 1) }
+        assertThrows(IndexOutOfBoundsException::class.java) { mosh.write(sample, 5, 5) }
+        // Redundant resize to the current terminal size is ignored without queuing an action.
+        mosh.resize(100, 30)
+
+        // Queue real input and deliver packets carrying unknown/future and stale/older ackNums.
+        mosh.type("abc")
+        advance(SEND_INTERVAL_MS)
+        await { typed(server.received.last()) == "abc" }
+        val sentNewNum = server.received.last().instruction.newNum
+
+        // Future unknown ackNum (999) and stale ackNum (0) must not drop unacknowledged actions or throw.
+        server.send(1, 2, screen("x"), ack = 999L)
+        server.send(2, 3, screen("y"), ack = 0L)
+        await { listener.output.endsWith("initxy") }
+
+        val beforeRetry = server.received.size
+        advance(RETRY_ADVANCE_MS)
+        await { server.received.size > beforeRetry }
+        assertEquals("abc", typed(server.received.last()))
+
+        // Now acknowledge the real state and verify pending input drains cleanly.
+        server.send(3, 4, screen("z"), ack = sentNewNum)
+        await { listener.output.endsWith("initxyz") }
+        advance(ACK_DELAY_MS)
+        await { server.received.last().actions.isEmpty() }
+
+        // resize() after close() must be a safe no-op.
+        mosh.close()
+        listener.awaitClosed()
+        mosh.resize(120, 40)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun jitteryRttPackets_throttlesStatusEmissions() {
+        val mosh = started()
+        val emissions = CopyOnWriteArrayList<MoshStatus>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            mosh.statusFlow.collect { emissions += it }
+        }
+        try {
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            // 50 packets over 490 ms (< 500 ms) with ±2..10 ms RTT jitter around 50 ms.
+            val jitterPattern = intArrayOf(40, 60, 42, 58, 46, 54, 48, 52, 40, 60)
+            for (i in 0 until 50) {
+                if (i > 0) advance(10L)
+                val targetRtt = jitterPattern[i % jitterPattern.size]
+                val marker = "<p$i>"
+                sendServerPacketWithRtt(
+                    crypto = crypto,
+                    fragmenter = testFragmenter,
+                    seq = i.toLong(),
+                    oldNum = i.toLong(),
+                    newNum = (i + 1).toLong(),
+                    targetRttMs = targetRtt,
+                    marker = marker,
+                )
+                await { listener.output.endsWith(marker) }
+            }
+            assertTrue(
+                "Expected <= 2 status emissions during 500 ms RTT jitter burst, got ${emissions.size}: $emissions",
+                emissions.size <= 2,
+            )
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun rttThrottle_allowsDelayedLargeRttChangeAndImmediateStateTransitions() {
+        val mosh = started()
+        val emissions = CopyOnWriteArrayList<MoshStatus>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            mosh.statusFlow.collect { emissions += it }
+        }
+        try {
+            val crypto = MoshCrypto(MoshCrypto.parseBase64Key(TEST_KEY))
+            val testFragmenter = Fragmenter()
+            var seq = 0L
+            var stateNum = 0L
+
+            // Initial packet publishes CONNECTED + initial RTT immediately.
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 40, "<init>")
+            await { listener.output.endsWith("<init>") }
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+
+            // Genuine state transitions inside the RTT throttle window must still emit immediately.
+            advance(100L)
+            val beforeRebind = server.received.size
+            mosh.onNetworkChanged()
+            assertEquals(MoshConnectionState.SYNCING, mosh.statusFlow.value.state)
+            await { server.received.size > beforeRebind }
+
+            advance(50L)
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 40, "<resync>")
+            await { listener.output.endsWith("<resync>") }
+            assertEquals(MoshConnectionState.CONNECTED, mosh.statusFlow.value.state)
+
+            // After the RTT throttle interval, a small RTT delta (< 5 ms) stays suppressed.
+            val emissionsBeforeSmallDrift = emissions.size
+            advance(1_500L)
+            // EWMA: 0.875 * 40 + 0.125 * 56 = 42.0 (delta = 2 ms < 5 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 56, "<small>")
+            await { listener.output.endsWith("<small>") }
+            assertEquals(
+                "Small RTT delta (< 5 ms) must remain suppressed even after throttle interval",
+                emissionsBeforeSmallDrift,
+                emissions.size,
+            )
+            assertEquals(40, mosh.statusFlow.value.rttMs)
+
+            // A large RTT shift (>= 5 ms) after the throttle interval emits immediately.
+            advance(100L)
+            // EWMA: 0.875 * 42 + 0.125 * 200 = 61.75 -> 61 (delta = 21 ms >= 5 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 200, "<large>")
+            await { listener.output.endsWith("<large>") }
+            assertEquals(emissionsBeforeSmallDrift + 1, emissions.size)
+            assertEquals(61, mosh.statusFlow.value.rttMs)
+
+            // Another large RTT shift within the new throttle window stays suppressed.
+            advance(100L)
+            // EWMA: 0.875 * 61.75 + 0.125 * 200 = 79.03 -> 79 (delta = 18 ms, but elapsed = 100 ms).
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 200, "<too-soon>")
+            await { listener.output.endsWith("<too-soon>") }
+            assertEquals(emissionsBeforeSmallDrift + 1, emissions.size)
+            assertEquals(61, mosh.statusFlow.value.rttMs)
+
+            // Genuine silence transition emits immediately, and recovery clears it immediately.
+            advance(5_000L)
+            await { mosh.statusFlow.value.needsAttention }
+            assertEquals(5_000L, mosh.statusFlow.value.lastHeardElapsedMs)
+
+            advance(100L)
+            sendServerPacketWithRtt(crypto, testFragmenter, seq++, stateNum, ++stateNum, 61, "<recover>")
+            await { listener.output.endsWith("<recover>") }
+            assertFalse(mosh.statusFlow.value.needsAttention)
+            assertEquals(0L, mosh.statusFlow.value.lastHeardElapsedMs)
+
+            // Closing emits DISCONNECTED immediately.
+            mosh.close()
+            listener.awaitClosed()
+            assertEquals(MoshConnectionState.DISCONNECTED, mosh.statusFlow.value.state)
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    private fun sendServerPacketWithRtt(
+        crypto: MoshCrypto,
+        fragmenter: Fragmenter,
+        seq: Long,
+        oldNum: Long,
+        newNum: Long,
+        targetRttMs: Int,
+        marker: String,
+    ) {
+        val nowTs = (clock.get() and 0xFFFF).toInt().let { if (it == MoshPacket.NO_TIMESTAMP) 0 else it }
+        val replyTs = (nowTs - targetRttMs) and 0xFFFF
+        assertFalse("reply timestamp must not collide with NO_TIMESTAMP", replyTs == MoshPacket.NO_TIMESTAMP)
+        val instruction = TransportInstruction(
+            oldNum = oldNum,
+            newNum = newNum,
+            ackNum = server.received.last().instruction.newNum,
+            throwawayNum = 0,
+            diff = MoshProtobuf.encodeHostMessage(listOf(screen(marker))),
+        )
+        for (frag in fragmenter.fragment(instruction)) {
+            val pkt = MoshPacket(seq, Direction.TO_CLIENT, nowTs, replyTs, frag.encode())
+            server.sendRaw(crypto.encrypt(pkt))
+        }
+    }
+
     private fun collectStringsAndBytes(root: Any): List<String> {
         val found = mutableListOf<String>()
         val visited = java.util.IdentityHashMap<Any, Boolean>()
@@ -517,6 +857,5 @@ class MoshSspTransportTest {
         const val ACK_DELAY_MS = 100L
         const val SEND_INTERVAL_MS = 250L
         const val RETRY_ADVANCE_MS = 1_200L
-        const val SETTLE_MS = 40L
     }
 }

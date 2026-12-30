@@ -270,6 +270,106 @@ class SshShellTransportTest {
         )
     }
 
+    @Test(timeout = TIMEOUT_MS)
+    fun connect_zeroesTransientStartupCommandByteArray() {
+        val secret = host("a").copy(startupCommand = "export SHELL_SEC019=secret")
+        val transport = transport(secret)
+        connector.connect()
+        transport.start(80, 24, listener)
+        shell.connected.await()
+
+        while (!shell.written().contains("export SHELL_SEC019=secret\n")) Thread.sleep(5)
+        assertTrue("expected startup command write buffer to be captured", shell.capturedWriteBuffers.isNotEmpty())
+        assertTrue(
+            "SshShellTransport.connect must zero transient startupCommand ByteArray after write",
+            shell.capturedWriteBuffers.first().all { it == 0.toByte() },
+        )
+        transport.close()
+        listener.awaitClosed()
+
+        // Also zero when output.write throws IOException.
+        val failingShell = FakeShell().apply { failNextWrite = true }
+        val failingConnector = FakeConnector().apply { connect() }
+        val failingListener = RecordingListener()
+        val failingTransport = SshShellTransport(
+            failingConnector,
+            secret,
+            FakeLookup(),
+            FakeInteraction(),
+            SshConnectOptions(),
+            null,
+            Dispatchers.IO,
+        ) { failingShell }
+        failingTransport.start(80, 24, failingListener)
+        failingListener.awaitClosed()
+        assertTrue("expected startup write attempt before failure", failingShell.capturedWriteBuffers.isNotEmpty())
+        assertTrue(
+            "SshShellTransport.connect must zero transient startupCommand ByteArray even when write throws",
+            failingShell.capturedWriteBuffers.first().all { it == 0.toByte() },
+        )
+    }
+
+    @Test
+    fun awaitExit_sanitizesAndCapsRemoteExitSignal() {
+        val jschSession = com.jcraft.jsch.JSch().getSession("u", "127.0.0.1", 22)
+        com.jcraft.jsch.Session::class.java.getDeclaredField("isConnected").apply {
+            isAccessible = true
+            setBoolean(jschSession, true)
+        }
+        val lease = object : SshSessionLease {
+            override val hostProfile = host("a")
+            override val resolvedRemoteAddress = "127.0.0.1"
+            override val isConnected = true
+            override fun setKeepAliveSeconds(seconds: Int) = Unit
+            override fun openChannel(type: String): com.jcraft.jsch.Channel = jschSession.openChannel(type)
+            override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream = error("Unused")
+            override fun setPortForwardingL(
+                bindAddress: String,
+                lport: Int,
+                host: String,
+                rport: Int,
+                serverSocketFactory: com.jcraft.jsch.ServerSocketFactory?,
+                connectTimeoutMs: Int,
+            ): Int = error("Unused")
+            override fun delPortForwardingL(bindAddress: String, lport: Int) = error("Unused")
+            override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) = error("Unused")
+            override fun delPortForwardingR(bindAddress: String?, rport: Int) = error("Unused")
+            override fun close() = Unit
+        }
+
+        fun runAwaitExit(rawSignal: String?): ShellExit {
+            val clazz = Class.forName("com.ivarna.akassh.core.ssh.JschShellChannel")
+            val ctor = clazz.getDeclaredConstructor(SshSessionLease::class.java).apply { isAccessible = true }
+            val jschShell = ctor.newInstance(lease) as ShellChannel
+            val channelField = clazz.getDeclaredField("channel").apply { isAccessible = true }
+            val channel = channelField.get(jschShell)
+            val baseChannel = com.jcraft.jsch.Channel::class.java
+            baseChannel.getDeclaredField("close").apply { isAccessible = true; setBoolean(channel, true) }
+            baseChannel.getDeclaredField("exitstatus").apply { isAccessible = true; setInt(channel, -1) }
+            baseChannel.getDeclaredField("exitsignal").apply { isAccessible = true; set(channel, rawSignal) }
+            return jschShell.awaitExit()
+        }
+
+        val hostile = runAwaitExit("TERM\n\u202e\u0000" + "A".repeat(200_000))
+        assertEquals(128, hostile.code)
+        assertFalse("exit reason must strip newlines", hostile.reason.contains('\n'))
+        assertFalse("exit reason must strip BiDi overrides", hostile.reason.contains('\u202e'))
+        assertFalse("exit reason must strip NUL", hostile.reason.contains('\u0000'))
+        assertEquals("Killed by signal TERM" + "A".repeat(28), hostile.reason)
+
+        val empty = runAwaitExit("")
+        assertEquals(128, empty.code)
+        assertEquals("Killed by signal", empty.reason)
+
+        val controlOnly = runAwaitExit("\n\r\u202e\u0007")
+        assertEquals(128, controlOnly.code)
+        assertEquals("Killed by signal", controlOnly.reason)
+
+        val valid = runAwaitExit("SIGUSR1@openssh.com")
+        assertEquals(128, valid.code)
+        assertEquals("Killed by signal SIGUSR1@openssh.com", valid.reason)
+    }
+
     private fun hostProfileFields(transport: SshShellTransport): List<HostProfile> {
         val found = mutableListOf<HostProfile>()
         for (field in SshShellTransport::class.java.declaredFields) {
@@ -337,6 +437,8 @@ class SshShellTransportTest {
         var onAwaitExit: () -> Unit = {}
         var onClose: () -> Unit = {}
         var failWritesOnceEnded = false
+        var failNextWrite = false
+        val capturedWriteBuffers = CopyOnWriteArrayList<ByteArray>()
 
         @Volatile
         var isClosed = false
@@ -350,6 +452,11 @@ class SshShellTransportTest {
             }
 
             override fun write(b: ByteArray, off: Int, len: Int) {
+                capturedWriteBuffers += b
+                if (failNextWrite) {
+                    failNextWrite = false
+                    throw IOException("Simulated write failure")
+                }
                 if (failWritesOnceEnded && isEnded) throw IOException("Channel closed")
                 writes.write(b, off, len)
             }

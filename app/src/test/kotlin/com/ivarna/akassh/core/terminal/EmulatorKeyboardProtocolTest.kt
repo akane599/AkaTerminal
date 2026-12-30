@@ -8,7 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * The vendored Termux emulator (v0.118.0) has no kitty keyboard protocol. Programs that use it
+ * The vendored Termux emulator (v0.118.3) has no kitty keyboard protocol. Programs that use it
  * (codex, via crossterm) pop and reset its flags on exit with `CSI < Ps u` / `CSI < u`, which the
  * emulator didn't parse: it dropped `CSI <` and printed the rest, so "1uu" was left on the screen
  * after codex quit. Those sequences are now consumed silently. The `CSI ? u` query still gets no

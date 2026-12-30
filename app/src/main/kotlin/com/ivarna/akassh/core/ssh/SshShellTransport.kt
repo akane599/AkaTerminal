@@ -177,10 +177,14 @@ class SshShellTransport internal constructor(
             val connected = connect()
             notifyState(SshTransportState.Connected)
             val buffer = ByteArray(READ_BUFFER_BYTES)
-            while (true) {
-                val count = connected.input.read(buffer)
-                if (count < 0) break
-                if (count > 0) listener.onOutput(buffer, 0, count)
+            try {
+                while (true) {
+                    val count = connected.input.read(buffer)
+                    if (count < 0) break
+                    if (count > 0) listener.onOutput(buffer, 0, count)
+                }
+            } finally {
+                buffer.fill(0)
             }
             isRemoteEnding.set(true)
             connected.awaitExit()
@@ -219,8 +223,13 @@ class SshShellTransport internal constructor(
             val size = wantedSize
             opened.connect(size, options.connectTimeoutMs)
             if (target.startupCommand.isNotBlank()) {
-                opened.output.write("${target.startupCommand}\n".encodeToByteArray())
-                opened.output.flush()
+                val startupBytes = "${target.startupCommand}\n".encodeToByteArray()
+                try {
+                    opened.output.write(startupBytes)
+                    opened.output.flush()
+                } finally {
+                    startupBytes.fill(0)
+                }
             }
             synchronized(resizeLock) { appliedSize = size }
             shell = opened
@@ -271,7 +280,7 @@ class SshShellTransport internal constructor(
 
 private class JschShellChannel(private val lease: SshSessionLease) : ShellChannel {
 
-    private val channel = lease.session.openChannel("shell") as? ChannelShell
+    private val channel = lease.openChannel("shell") as? ChannelShell
         ?: throw IOException("Couldn't open a shell")
     private val pipe = BytePipe(PIPE_BYTES)
 
@@ -294,10 +303,12 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
     override fun awaitExit(): ShellExit {
         // The exit status and the close follow the end of the output.
         waitUntil { channel.isClosed }
-        val signal = channel.exitSignal
+        val rawSignal = channel.exitSignal
+        val signal = sanitizeExitSignal(rawSignal)
         return when {
             channel.exitStatus >= 0 -> ShellExit(channel.exitStatus, "Exited with status ${channel.exitStatus}")
             signal != null -> ShellExit(KILLED_BY_SIGNAL, "Killed by signal $signal")
+            rawSignal != null -> ShellExit(KILLED_BY_SIGNAL, "Killed by signal")
             // JSch closes a dead session's channels just before it reports the session as gone.
             waitUntil { !lease.isConnected } -> ShellExit(-1, "The connection was lost")
             else -> ShellExit(0, "Closed by the server")
@@ -325,6 +336,23 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
         const val EXIT_CHECKS = 50
         const val EXIT_CHECK_MS = 20L
     }
+}
+
+private const val MAX_EXIT_SIGNAL_CHARS = 32
+
+/** Restricts server-supplied SSH exit-signal names to a bounded RFC 4254 ASCII token. */
+internal fun sanitizeExitSignal(raw: String?): String? {
+    if (raw.isNullOrEmpty()) return null
+    val scanLimit = minOf(raw.length, MAX_EXIT_SIGNAL_CHARS * 4)
+    val out = StringBuilder(minOf(raw.length, MAX_EXIT_SIGNAL_CHARS))
+    for (index in 0 until scanLimit) {
+        if (out.length >= MAX_EXIT_SIGNAL_CHARS) break
+        val ch = raw[index]
+        if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in "_-@.") {
+            out.append(ch)
+        }
+    }
+    return out.toString().takeIf { it.isNotEmpty() }
 }
 
 /**

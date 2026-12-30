@@ -124,6 +124,29 @@ class TerminalClipboardTest {
     }
 
     @Test
+    fun validatedWebUri_rejectsBidiFormatUnicodeWhitespaceControlsAndOversizedUrls() {
+        val disallowed = listOf(
+            "https://example.com/dl/doc_\u202Efdp.kpa",
+            "https://example.com/\u2066isolate",
+            "https://example.com/\u200Bzwsp",
+            "https://example.com/\uFEFFbom",
+            "https://example.com/a\u00A0nbsp",
+            "https://example.com/a\u202Fnnbsp",
+            "https://example.com/a\u3000ideographic",
+            "https://example.com/a\u0085nel",
+            "https://example.com/a\uDB40\uDC01tag",
+            "https://example.com/" + "a".repeat(8_193),
+            "www.example.com/" + "a".repeat(8_192 - 8 - "www.example.com/".length + 1),
+        )
+        for (url in disallowed) {
+            assertNull("Expected validatedWebUri to reject: ${url.take(80)}", TerminalClipboard.validatedWebUri(url))
+        }
+
+        val maxHttps = "https://example.com/" + "a".repeat(8_192 - "https://example.com/".length)
+        assertEquals(maxHttps, TerminalClipboard.validatedWebUri(maxHttps))
+    }
+
+    @Test
     fun singleTapUp_doesNotOpenLinkDirectlyWithoutConfirmation() {
         val src = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
         val tapHandler = src.substringAfter("override fun onSingleTapUp(").substringBefore("override fun onKeyDown(")
@@ -134,6 +157,46 @@ class TerminalClipboardTest {
         assertTrue(
             "onSingleTapUp must delegate tapped links to onLinkTap confirmation callback",
             tapHandler.contains("onLinkTap(url)"),
+        )
+    }
+
+    @Test
+    fun terminalLinksDialog_routesOpenThroughConfirmation_usesLazyColumn_andOffloadsExtraction() {
+        val screenSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
+        val linksDialogCall = screenSrc.substringAfter("linkChoices?.let { links ->")
+            .substringBefore("pendingLink?.let { url ->")
+        assertFalse(
+            "TerminalLinksDialog.onOpen must not call TerminalClipboard.openLink directly without confirmation",
+            linksDialogCall.contains("TerminalClipboard.openLink("),
+        )
+        assertTrue(
+            "TerminalLinksDialog.onOpen must route through pendingLink (ConfirmOpenLinkDialog)",
+            linksDialogCall.contains("pendingLink = url"),
+        )
+
+        val linksDialogBody = screenSrc.substringAfter("internal fun TerminalLinksDialog(")
+            .substringBefore("internal fun ConfirmOpenLinkDialog(")
+        assertTrue(
+            "TerminalLinksDialog must render links lazily in a LazyColumn",
+            linksDialogBody.contains("LazyColumn("),
+        )
+        assertFalse(
+            "TerminalLinksDialog must not eagerly compose links with links.forEach",
+            linksDialogBody.contains("links.forEach"),
+        )
+
+        val showLinksBody = screenSrc.substringAfter("fun showLinks(")
+            .substringBefore("// By id:")
+        assertTrue(
+            "showLinks must run link extraction off the main thread on Dispatchers.Default",
+            showLinksBody.contains("Dispatchers.Default"),
+        )
+
+        val clipboardSrc = File("src/main/kotlin/com/ivarna/akassh/ui/terminal/TerminalClipboard.kt").readText()
+        val contextMenuBody = clipboardSrc.substringAfter("fun installContextMenu(")
+        assertFalse(
+            "installContextMenu must not eagerly materialize full transcript on menu creation",
+            contextMenuBody.contains("val output = transcript(tv)"),
         )
     }
 }

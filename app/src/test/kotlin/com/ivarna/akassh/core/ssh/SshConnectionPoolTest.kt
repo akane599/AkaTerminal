@@ -255,6 +255,123 @@ class SshConnectionPoolTest {
         assertFalse(stalledLease.isConnected)
     }
 
+    @Test(timeout = 10_000)
+    fun release_stalledDisconnect_abortsWithinTimeout_andReleasesProxyJumpParent() = runTest {
+        val ioManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.IO, closeTimeoutMs = 150L)
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, host("j"))
+        val releaseStalled = CountDownLatch(1)
+        val targetAborted = CountDownLatch(1)
+        val bastionDisconnected = CountDownLatch(1)
+
+        val lease = ioManager.acquire(target, lookup, interaction)
+        val bastionLink = dialer.links[0]
+        val targetLink = dialer.links[1]
+        bastionLink.onBeforeDisconnect = { bastionDisconnected.countDown() }
+        targetLink.onBeforeDisconnect = { releaseStalled.await(5, TimeUnit.SECONDS) }
+        targetLink.onAbort = {
+            targetAborted.countDown()
+            releaseStalled.countDown()
+        }
+
+        lease.close()
+
+        assertTrue("stalled release() must abort target link after closeTimeoutMs", targetAborted.await(2, TimeUnit.SECONDS))
+        assertTrue("ProxyJump parent lease must be released once target teardown completes", bastionDisconnected.await(2, TimeUnit.SECONDS))
+
+        // Orphan link rejected by register() after closeAll() must also abort on stalled disconnect.
+        val dialer2 = FakeDialer()
+        val ioManager2 = SshConnectionManager(dialer2, ioDispatcher = Dispatchers.IO, closeTimeoutMs = 150L)
+        val dialStarted = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val orphanRelease = CountDownLatch(1)
+        val orphanAborted = CountDownLatch(1)
+        dialer2.beforeConnected = {
+            dialStarted.complete(Unit)
+            gate.await()
+        }
+        dialer2.onLinkCreated = { link ->
+            link.onBeforeDisconnect = { orphanRelease.await(5, TimeUnit.SECONDS) }
+            link.onAbort = {
+                orphanAborted.countDown()
+                orphanRelease.countDown()
+            }
+        }
+        val connecting = async(Dispatchers.IO) { runCatching { ioManager2.acquire(a, FakeLookup(a), interaction) } }
+        dialStarted.await()
+        ioManager2.closeAll()
+        gate.complete(Unit)
+
+        assertTrue(connecting.await().exceptionOrNull() is IOException)
+        assertTrue("stalled orphan link disconnect must abort after closeTimeoutMs", orphanAborted.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test(timeout = 10_000)
+    fun acquire_suspendedAcrossCloseAll_doesNotReusePostCloseConnection() = runTest {
+        val unconfinedManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.Unconfined)
+        val c = host("c")
+        val b = host("b", jump = "c")
+        val target = host("a", jump = "b")
+        val lookup = FakeLookup(target, b, c)
+
+        val bDialStarted = CompletableDeferred<Unit>()
+        val allowBDial = CompletableDeferred<Unit>()
+        val pausedBetweenHops = CountDownLatch(1)
+        val allowPreCloseToContinue = CountDownLatch(1)
+        val cCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        dialer.beforeConnected = { profile ->
+            if (profile.id == "b" && bDialStarted.complete(Unit)) {
+                allowBDial.await()
+            }
+        }
+        dialer.onLinkCreated = { link ->
+            if (link.profile.id == "c" && cCount.incrementAndGet() == 2) {
+                // Runs synchronously in connect("b")'s finally (after withConnectLock("b") releases)
+                // when preClose reuses b1 and releases its orphaned c2 parent lease.
+                link.onBeforeDisconnect = {
+                    pausedBetweenHops.countDown()
+                    allowPreCloseToContinue.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+
+        // setupB creates c1 and holds connectLocks["b"] while dialing b1.
+        val setupB = async(Dispatchers.IO) { unconfinedManager.acquire(b, lookup, interaction) }
+        bDialStarted.await()
+        // Mark c1 disconnected so preClose dials a separate c2, then queues behind setupB on connectLocks["b"].
+        dialer.links.single { it.profile.id == "c" }.isConnected = false
+
+        val preClose = async(Dispatchers.IO) {
+            runCatching { unconfinedManager.acquire(target, lookup, interaction) }
+        }
+        // Wait until preClose has created c2 and queued on connectLocks["b"].
+        while (cCount.get() < 2) Thread.sleep(1)
+
+        // Release setupB: b1 enters pool["b"], preClose reuses b1, releases connectLocks["b"],
+        // and pauses in c2.onBeforeDisconnect with zero connectLocks held right before connect("a").
+        allowBDial.complete(Unit)
+        val setupBLease = setupB.await()
+        assertTrue(pausedBetweenHops.await(5, TimeUnit.SECONDS))
+
+        // closeAll() runs, then a post-closeAll acquire() populates pool["a"].
+        unconfinedManager.closeAll()
+        val postCloseLease = unconfinedManager.acquire(target, lookup, interaction)
+        assertTrue(postCloseLease.isConnected)
+
+        allowPreCloseToContinue.countDown()
+        val preCloseResult = preClose.await()
+
+        assertTrue(
+            "pre-closeAll acquire() must fail instead of reusing post-closeAll connection, got: $preCloseResult",
+            preCloseResult.exceptionOrNull() is IOException,
+        )
+        assertTrue(postCloseLease.isConnected)
+        setupBLease.close()
+        postCloseLease.close()
+        unconfinedManager.closeAll()
+    }
+
     @Test
     fun keepAlive_followsTheAppAndTheHostOverride() = runTest {
         val eager = host("b", keepAlive = 10)
@@ -501,6 +618,138 @@ class SshConnectionPoolTest {
         assertEquals("Idle connectLocks entries should be evicted", 0, lockMap.size)
     }
 
+    @Test
+    fun closedLease_cannotOpenChannelsOrForwardsOnSharedSession() = runTest {
+        assertTrue(
+            "SshSessionLease must not expose raw JSch Session getter",
+            SshSessionLease::class.java.methods.none { it.name == "getSession" },
+        )
+
+        val sharedSession = com.jcraft.jsch.JSch().getSession("akane", "127.0.0.1", 22)
+        Session::class.java.getDeclaredField("isConnected").apply {
+            isAccessible = true
+            setBoolean(sharedSession, true)
+        }
+        dialer.onLinkCreated = { it.customSession = sharedSession }
+
+        val lookup = FakeLookup(a)
+        val lease1 = acquire(a, lookup)
+        val lease2 = acquire(a, lookup)
+        assertTrue(lease1.isConnected && lease2.isConnected)
+
+        lease1.close()
+        assertFalse(lease1.isConnected)
+        assertTrue("closing lease1 must keep lease2 alive on shared session", lease2.isConnected)
+
+        val openChannelErr = runCatching { lease1.openChannel("sftp") }.exceptionOrNull()
+        assertTrue("closed lease openChannel must fail with IOException", openChannelErr is IOException)
+        assertEquals("SSH lease is closed", openChannelErr?.message)
+
+        val directTcpErr = runCatching { lease1.openDirectTcpIp("127.0.0.1", 80, 1_000) }.exceptionOrNull()
+        assertTrue("closed lease openDirectTcpIp must fail with IOException", directTcpErr is IOException)
+        assertEquals("SSH lease is closed", directTcpErr?.message)
+
+        val fwdLErr = runCatching { lease1.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", 80) }.exceptionOrNull()
+        assertTrue("closed lease setPortForwardingL must fail with IOException", fwdLErr is IOException)
+        assertEquals("SSH lease is closed", fwdLErr?.message)
+
+        val delLErr = runCatching { lease1.delPortForwardingL("127.0.0.1", 8080) }.exceptionOrNull()
+        assertTrue("closed lease delPortForwardingL must fail with IOException", delLErr is IOException)
+        assertEquals("SSH lease is closed", delLErr?.message)
+
+        val fwdRErr = runCatching { lease1.setPortForwardingR(null, 8080, "127.0.0.1", 80) }.exceptionOrNull()
+        assertTrue("closed lease setPortForwardingR must fail with IOException", fwdRErr is IOException)
+        assertEquals("SSH lease is closed", fwdRErr?.message)
+
+        val delRErr = runCatching { lease1.delPortForwardingR(null, 8080) }.exceptionOrNull()
+        assertTrue("closed lease delPortForwardingR must fail with IOException", delRErr is IOException)
+        assertEquals("SSH lease is closed", delRErr?.message)
+
+        // Meanwhile lease2 can still open channels on the live shared session.
+        val liveChannel = lease2.openChannel("sftp")
+        assertTrue(liveChannel is com.jcraft.jsch.ChannelSftp)
+        liveChannel.disconnect()
+        lease2.close()
+    }
+
+    @Test
+    fun editedJumpHost_dialsNewRoute_andDeadTargetReusesLiveJumpHost() = runTest {
+        val jump = host("j")
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, jump)
+
+        val firstLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a"), dialer.dialed)
+        val firstJumpLink = dialer.links[0]
+        val firstTargetLink = dialer.links[1]
+
+        // Dead target with live jump host must reuse the live jump host and only redial target.
+        firstTargetLink.isConnected = false
+        val secondLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a", "a"), dialer.dialed)
+        assertTrue(firstJumpLink.isConnected)
+        assertTrue(secondLease.isConnected)
+
+        // Editing the jump host changes the route of target, superseding the pooled target without closing live leases.
+        val editedJump = jump.copy(hostname = "jump2.example.com")
+        lookup.hosts["j"] = editedJump
+        val thirdLease = acquire(target, lookup)
+        assertEquals(listOf("j", "a", "a", "j", "a"), dialer.dialed)
+        assertTrue(secondLease.isConnected)
+        assertTrue(thirdLease.isConnected)
+
+        firstLease.close()
+        secondLease.close()
+        thirdLease.close()
+        assertTrue(dialer.links.none { it.isConnected })
+    }
+
+    @Test
+    fun lease_setKeepAliveSeconds_appliesWhileOpen_andIsIgnoredAfterClose() = runTest {
+        val lookup = FakeLookup(a)
+        val lease1 = acquire(a, lookup)
+        val lease2 = acquire(a, lookup)
+        val link = dialer.links.single()
+
+        lease1.setKeepAliveSeconds(0)
+        assertEquals(0, link.keepAlive)
+        assertEquals(0, link.probes)
+
+        lease1.setKeepAliveSeconds(30)
+        assertEquals(30, link.keepAlive)
+        assertEquals("transitioning from 0 to positive must trigger a probe", 1, link.probes)
+
+        lease1.close()
+        lease1.setKeepAliveSeconds(5)
+        assertEquals("closed lease must not alter shared connection keepalive", 30, link.keepAlive)
+        assertTrue(lease2.isConnected)
+
+        lease2.close()
+    }
+
+    @Test
+    fun resolveJumpChain_lockedVaultMessage_andCloseAllOnEmptyManager() = runTest {
+        val target = host("a", jump = "j")
+        val lockedLookup = object : HostLookup {
+            override val isUnlocked = false
+            override fun findHost(id: String): HostProfile? = null
+            override fun findKey(id: String) = null
+        }
+        val lockedError = runCatching { resolveJumpChain(target, lockedLookup) }.exceptionOrNull()
+        assertTrue(lockedError is IllegalArgumentException)
+        assertTrue(lockedError?.message.orEmpty().contains("Unlock the vault"))
+
+        val unlockedError = runCatching { resolveJumpChain(target, FakeLookup(target)) }.exceptionOrNull()
+        assertTrue(unlockedError is IllegalArgumentException)
+        assertTrue(unlockedError?.message.orEmpty().contains("no longer exists"))
+
+        // closeAll() on an empty manager is a safe no-op and does not break subsequent acquires.
+        manager.closeAll()
+        val lease = acquire(a, FakeLookup(a))
+        assertTrue(lease.isConnected)
+        lease.close()
+    }
+
     private suspend fun acquire(profile: HostProfile, lookup: HostLookup, isolated: Boolean = false) =
         manager.acquire(profile, lookup, interaction, SshConnectOptions(isolated = isolated))
 
@@ -542,11 +791,12 @@ class SshConnectionPoolTest {
         var onBeforeSetKeepAlive: (Int) -> Unit = {}
         var onBeforeDisconnect: () -> Unit = {}
         var onAbort: () -> Unit = {}
+        var customSession: Session? = null
 
         override var lastReadAtNanos = System.nanoTime()
         override var isAwaitingData = true
 
-        override val session: Session get() = error("No real session")
+        override val session: Session get() = customSession ?: error("No real session")
         override val remoteAddress = "192.0.2.1"
         @Volatile override var isConnected = true
 

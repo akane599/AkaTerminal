@@ -70,6 +70,21 @@ class MoshBootstrapperTest {
     }
 
     @Test
+    fun parseMoshConnect_zeroesTransientDecodedKeyBytes() {
+        val capturedKeys = mutableListOf<ByteArray>()
+        val parsed = MoshBootstrapper.parseMoshConnect("MOSH CONNECT 60001 $key\n") { raw ->
+            MoshCrypto.parseBase64Key(raw).also { capturedKeys += it }
+        }
+        assertEquals(MoshSessionParams(60001, key), parsed)
+        assertEquals(1, capturedKeys.size)
+        assertEquals(MoshCrypto.KEY_BYTES, capturedKeys[0].size)
+        assertTrue(
+            "parseMoshConnect must zero transient decoded 16-byte Mosh key",
+            capturedKeys[0].all { it == 0.toByte() },
+        )
+    }
+
+    @Test
     fun command_isBuiltFromTheProfile() {
         val base = "new -s -c 256 -l LANG=en_US.UTF-8"
         fun command(server: String, ports: String = "") =

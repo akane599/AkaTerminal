@@ -4,20 +4,27 @@ import androidx.biometric.BiometricManager.Authenticators
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.PortForwardRule
 import com.ivarna.akassh.ui.screens.ForwardDraft
 import com.ivarna.akassh.ui.screens.ForwardDraftErrors
 import com.ivarna.akassh.ui.screens.HostField
 import com.ivarna.akassh.ui.screens.hostProblems
 import com.ivarna.akassh.ui.screens.matching
+import com.ivarna.akassh.ui.screens.runDialogSubmit
+import com.ivarna.akassh.ui.screens.saveTunnelRule
 import com.ivarna.akassh.ui.screens.sortedHosts
 import com.ivarna.akassh.ui.screens.vaultAuthenticators
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 
 /** The logic behind the screens that needs no Compose. */
 class UiHelpersTest {
@@ -162,6 +169,34 @@ class UiHelpersTest {
         )
     }
 
+    @Test
+    fun `secret-bearing fields across key, prompt, and host screens never use rememberSaveable`() {
+        val filesToCheck = listOf(
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/KeysScreen.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/components/SshPromptDialogs.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/HostsScreen.kt",
+            "src/main/kotlin/com/ivarna/akassh/ui/screens/HostEditorSheet.kt",
+        )
+        val forbiddenSaveable = Regex(
+            """\b(?:var|val)\s+(password|passphrase|keyText|startupCommand|answers)\s+(?:by|=)\s+rememberSaveable\b""",
+        )
+        val offenders = mutableListOf<String>()
+        for (path in filesToCheck) {
+            val file = File(path)
+            assertTrue("Expected source file $path to exist", file.isFile)
+            file.readLines().forEachIndexed { idx, line ->
+                if (forbiddenSaveable.containsMatchIn(line)) {
+                    offenders += "$path:${idx + 1}: ${line.trim()}"
+                }
+            }
+        }
+        assertEquals(
+            "Secret-bearing UI state must use remember (never rememberSaveable); see also SecurityUiBoundariesRobolectricTest",
+            emptyList<String>(),
+            offenders,
+        )
+    }
+
     // Port forwards
 
     private val draft = ForwardDraft(
@@ -223,6 +258,197 @@ class UiHelpersTest {
         assertEquals(
             listOf(strong, strong, weak, weak, strong, strong),
             listOf(26, 27, 28, 29, 30, 36).map { vaultAuthenticators(it) },
+        )
+    }
+
+    // Dialog submit & tunnel save ordering (ARCH-005 / BUG-001)
+
+    @Test
+    fun runDialogSubmit_dismissesOnlyOnSuccess_showsInlineErrorOnFailure_andRethrowsCancellation() = runTest {
+        var dismissed = 0
+        var finished = 0
+        val errors = mutableListOf<String>()
+
+        // 1. Success dismisses and resets busy state without errors.
+        runDialogSubmit(
+            fallbackError = "Save failed",
+            onError = { errors += it },
+            onFinished = { finished++ },
+            onSuccess = { dismissed++ },
+        ) { /* succeeds */ }
+        assertEquals(1, dismissed)
+        assertEquals(1, finished)
+        assertEquals(emptyList<String>(), errors)
+
+        // 2. Persistence error keeps dialog open (no dismiss), resets busy, and surfaces message or fallback.
+        runDialogSubmit(
+            fallbackError = "Save failed",
+            onError = { errors += it },
+            onFinished = { finished++ },
+            onSuccess = { dismissed++ },
+        ) { throw IOException("Vault is locked") }
+        runDialogSubmit(
+            fallbackError = "Save failed",
+            onError = { errors += it },
+            onFinished = { finished++ },
+            onSuccess = { dismissed++ },
+        ) { throw IOException("   ") }
+        assertEquals(1, dismissed)
+        assertEquals(3, finished)
+        assertEquals(listOf("Vault is locked", "Save failed"), errors)
+
+        // 3. CancellationException propagates without dismissing or reporting an error, while still finishing.
+        var caughtCancel = false
+        try {
+            runDialogSubmit(
+                fallbackError = "Save failed",
+                onError = { errors += it },
+                onFinished = { finished++ },
+                onSuccess = { dismissed++ },
+            ) { throw CancellationException("left composition") }
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue(caughtCancel)
+        assertEquals(1, dismissed)
+        assertEquals(4, finished)
+        assertEquals(listOf("Vault is locked", "Save failed"), errors)
+    }
+
+    @Test
+    fun saveTunnelRule_stopsActiveTunnelOnlyAfterPersistSucceedsAndEndpointChanges() = runTest {
+        val original = PortForwardRule(
+            id = "r1",
+            name = "db",
+            hostId = "web",
+            direction = ForwardDirection.LOCAL,
+            bindAddress = "127.0.0.1",
+            localPort = 5433,
+            remoteHost = "10.0.0.5",
+            remotePort = 5432,
+        )
+        val changedPort = original.copy(localPort = 5434)
+        val renamedOnly = original.copy(name = "primary db", autoStartWithSession = true)
+
+        // 1. Failed persist must NOT stop the running tunnel.
+        val stopped = mutableListOf<String>()
+        var threw = false
+        try {
+            saveTunnelRule(
+                previous = original,
+                saved = changedPort,
+                isActive = true,
+                persistRule = { throw IOException("disk full") },
+                stopTunnel = { stopped += it },
+            )
+        } catch (_: IOException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertEquals(emptyList<String>(), stopped)
+
+        // 2. Successful persist changing endpoint stops active tunnel strictly AFTER persist.
+        val events = mutableListOf<String>()
+        saveTunnelRule(
+            previous = original,
+            saved = changedPort,
+            isActive = true,
+            persistRule = { events += "persist:${it.localPort}" },
+            stopTunnel = { events += "stop:$it" },
+        )
+        assertEquals(listOf("persist:5434", "stop:r1"), events)
+
+        // 3. Metadata-only edit or inactive tunnel does not stop anything.
+        events.clear()
+        saveTunnelRule(
+            previous = original,
+            saved = renamedOnly,
+            isActive = true,
+            persistRule = { events += "persist:${it.name}" },
+            stopTunnel = { events += "stop:$it" },
+        )
+        saveTunnelRule(
+            previous = original,
+            saved = changedPort,
+            isActive = false,
+            persistRule = { events += "persist-inactive" },
+            stopTunnel = { events += "stop:$it" },
+        )
+        assertEquals(listOf("persist:primary db", "persist-inactive"), events)
+    }
+
+    // ARCH-006
+
+    @Test
+    fun uiPrimitives_noRawAlertDialogOrDropdownMenuOutsideAka_andNoLegacyAliasWrappers() {
+        val mainRoot = File("src/main/kotlin/com/ivarna/akassh")
+        val akaPrefix = "src/main/kotlin/com/ivarna/akassh/ui/components/aka/"
+        val rawAlertDialog = Regex("""\bAlertDialog\s*\(""")
+        val rawDropdownMenu = Regex("""\bDropdownMenu\s*\(""")
+        val shadowAkaMenuDecl = Regex("""\bfun\s+AkaMenu\b""")
+        val removedAliases = Regex(
+            """\b(PromptDialog|DestructiveButton|LabeledField|PickerOption|ChoiceTiles|PickerField|SettingsPageConfirmDialog|SharedAkaMenu)\b""",
+        )
+
+        val rawDialogOffenders = mutableListOf<String>()
+        val rawMenuOffenders = mutableListOf<String>()
+        val aliasOffenders = mutableListOf<String>()
+
+        mainRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .forEach { file ->
+                val normalized = file.path.replace('\\', '/')
+                val inAka = normalized.contains(akaPrefix)
+                file.readLines().forEachIndexed { idx, line ->
+                    val location = "$normalized:${idx + 1}"
+                    if (!inAka && rawAlertDialog.containsMatchIn(line)) {
+                        rawDialogOffenders += "$location: ${line.trim()}"
+                    }
+                    if (!inAka && rawDropdownMenu.containsMatchIn(line)) {
+                        rawMenuOffenders += "$location: ${line.trim()}"
+                    }
+                    if (!inAka && shadowAkaMenuDecl.containsMatchIn(line)) {
+                        aliasOffenders += "$location: ${line.trim()}"
+                    }
+                    removedAliases.find(line)?.let { match ->
+                        aliasOffenders += "$location: ${match.value}"
+                    }
+                }
+            }
+
+        assertEquals(
+            "Screens and components outside ui/components/aka/ must use AkaDialog/AkaConfirmDialog instead of raw AlertDialog",
+            emptyList<String>(),
+            rawDialogOffenders,
+        )
+        assertEquals(
+            "Screens and components outside ui/components/aka/ must use ui.components.aka.AkaMenu instead of raw DropdownMenu",
+            emptyList<String>(),
+            rawMenuOffenders,
+        )
+        assertEquals(
+            "Removed legacy UI alias wrappers must not remain in main source",
+            emptyList<String>(),
+            aliasOffenders,
+        )
+
+        val sftpSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/SftpScreen.kt").readText()
+        val nameDialogBody = sftpSrc.substringAfter("private fun SftpNameDialog(")
+            .substringBefore("private fun SftpConfirmDialog(")
+        assertTrue(
+            "SftpNameDialog must use AkaDialog",
+            nameDialogBody.contains("AkaDialog("),
+        )
+        assertTrue(
+            "SftpNameDialog must disable outside-click dismissal so typed names aren't lost",
+            nameDialogBody.contains("dismissOnClickOutside = false"),
+        )
+        val confirmDialogBody = sftpSrc.substringAfter("private fun SftpConfirmDialog(")
+            .substringBefore("private fun SftpPreviewDialog(")
+        assertTrue(
+            "SftpConfirmDialog must delegate to AkaConfirmDialog (scrollable AkaDialog + AkaDestructiveButton)",
+            confirmDialogBody.contains("AkaConfirmDialog("),
         )
     }
 }

@@ -57,6 +57,11 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
             } else {
                 null
             },
+            onConnectFailed = if (via != null) {
+                { expectedClientPort.set(0) }
+            } else {
+                null
+            },
         )
         var opened: Session? = null
         try {
@@ -70,7 +75,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
                         opened = session
                         val prompts = AuthPrompts(profile, interaction)
                         configure(session, profile, options, sockets, prompts, interaction)
-                        connect(session, sockets, prompts, options)
+                        connect(session, profile, sockets, prompts, options)
                         JschLink(
                             session = session,
                             sockets = sockets,
@@ -108,7 +113,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         val stopListening = {
             if (listenerClosed.compareAndSet(false, true)) {
                 val port = tunnelPort.get()
-                if (port > 0) runCatching { via.session.delPortForwardingL(LOOPBACK, port) }
+                if (port > 0) runCatching { via.delPortForwardingL(LOOPBACK, port) }
             }
         }
         val serverSockets = ServerSocketFactory { port, _, bindAddr ->
@@ -119,13 +124,15 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
                 onAccepted = stopListening,
             )
         }
-        val boundPort = via.session.setPortForwardingL(
+        val boundPort = via.setPortForwardingL(
             LOOPBACK, 0, connectName(profile), profile.port, serverSockets, options.connectTimeoutMs,
         )
         tunnelPort.set(boundPort)
         try {
             return connect(LOOPBACK, boundPort)
         } finally {
+            // Invalidate the expected client port before closing the fallback listener.
+            expectedClientPort.set(0)
             // Fallback teardown if dialing failed before the single expected client connected.
             stopListening()
         }
@@ -160,7 +167,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         }
     }
 
-    private fun configure(
+    internal fun configure(
         session: Session,
         profile: HostProfile,
         options: SshConnectOptions,
@@ -189,9 +196,6 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
             session.setConfig(direction, "${session.getConfig(direction)},${CryptoBootstrap.CHACHA20_POLY1305}")
         }
         session.userInfo = prompts
-        if (profile.authMethod == AuthMethod.PASSWORD && !profile.password.isNullOrEmpty()) {
-            session.setPassword(profile.password.encodeToByteArray())
-        }
         session.serverAliveCountMax = KEEP_ALIVE_MAX_MISSED
         session.serverAliveInterval = keepAliveMillis(options.effectiveKeepAliveSeconds(profile.keepAliveSeconds))
     }
@@ -199,6 +203,7 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
     /** [Session.connect], but a cancellation also interrupts the socket and any open prompt. */
     private suspend fun connect(
         session: Session,
+        profile: HostProfile,
         sockets: TrackingSocketFactory,
         prompts: AuthPrompts,
         options: SshConnectOptions,
@@ -212,7 +217,18 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
             }
         }
         try {
-            runInterruptible(Dispatchers.IO) { session.connect(options.connectTimeoutMs) }
+            runInterruptible(Dispatchers.IO) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                if (profile.authMethod == AuthMethod.PASSWORD && !profile.password.isNullOrEmpty()) {
+                    applySessionPassword(session, profile.password.encodeToByteArray())
+                }
+                try {
+                    session.connect(options.connectTimeoutMs)
+                } finally {
+                    // Drop any retained password reference if Session.connect() threw before its own finally bzero.
+                    session.setPassword(ByteArray(0))
+                }
+            }
             isConnected = true
         } catch (e: JSchException) {
             throw if (prompts.isCancelled) SshAuthCancelledException().apply { initCause(e) } else e
@@ -221,11 +237,20 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         }
     }
 
-    private companion object {
+    internal companion object {
         const val LOOPBACK = "127.0.0.1"
 
         /** As OpenSSH: a connection is lost after three unanswered keepalives. */
         const val KEEP_ALIVE_MAX_MISSED = 3
+
+        /** Copies [passwordBytes] into [session] and always zeroes the caller's transient buffer. */
+        internal fun applySessionPassword(session: Session, passwordBytes: ByteArray) {
+            try {
+                session.setPassword(passwordBytes)
+            } finally {
+                passwordBytes.fill(0)
+            }
+        }
 
         /** The host name without the brackets an IPv6 address may be written in. */
         fun connectName(profile: HostProfile): String =
@@ -277,6 +302,7 @@ private class JschLink(
 internal class TrackingSocketFactory(
     private val connectTimeoutMs: Int,
     private val onBeforeConnect: ((Socket, InetAddress) -> Unit)? = null,
+    private val onConnectFailed: (() -> Unit)? = null,
     private val resolveAddresses: (String) -> Array<InetAddress> = InetAddress::getAllByName,
     private val openSocket: () -> Socket = ::Socket,
     private val nanoTime: () -> Long = System::nanoTime,
@@ -331,9 +357,14 @@ internal class TrackingSocketFactory(
                 remoteAddress = socket.inetAddress.hostAddress
                 return socket
             } catch (e: IOException) {
-                socket.close()
+                onConnectFailed?.invoke()
+                runCatching { socket.close() }
                 failure?.let(e::addSuppressed)
                 failure = e
+            } catch (e: Throwable) {
+                onConnectFailed?.invoke()
+                runCatching { socket.close() }
+                throw e
             }
         }
         throw failure ?: IOException("$host has no address")
@@ -381,7 +412,7 @@ internal class TrackingSocketFactory(
  */
 internal class OneShotServerSocket(
     port: Int,
-    bindAddr: InetAddress,
+    private val bindAddr: InetAddress,
     private val expectedClientPort: () -> Int,
     private val onAccepted: () -> Unit,
 ) : ServerSocket(port, 1, bindAddr) {
@@ -396,7 +427,12 @@ internal class OneShotServerSocket(
             }
             val client = super.accept()
             val expected = expectedClientPort()
-            if (expected != 0 && client.port == expected && accepted.compareAndSet(false, true)) {
+            if (
+                expected != 0 &&
+                client.inetAddress == bindAddr &&
+                client.port == expected &&
+                accepted.compareAndSet(false, true)
+            ) {
                 runCatching { close() }
                 onAccepted()
                 return client

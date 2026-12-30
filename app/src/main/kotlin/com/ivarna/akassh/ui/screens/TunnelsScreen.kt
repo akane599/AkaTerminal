@@ -27,6 +27,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,6 +40,7 @@ import com.ivarna.akassh.core.tunnel.TunnelStatus
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.PortForwardValidation
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
@@ -57,9 +59,9 @@ import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.AkaTheme
 import com.ivarna.akassh.ui.theme.CodeStyle
+import kotlinx.coroutines.launch
 import java.util.UUID
 
-private const val LOOPBACK = "127.0.0.1"
 private const val DEFAULT_SOCKS_PORT = "1080"
 
 /** The editor is open for a new rule; otherwise it is the id of the rule being edited. */
@@ -74,7 +76,7 @@ fun TunnelsScreen(
     onStartTunnel: (PortForwardRule, HostProfile) -> Unit,
     onStopTunnel: (String) -> Unit,
     onStopAll: () -> Unit,
-    onSaveRule: (PortForwardRule) -> Unit,
+    onSaveRule: suspend (PortForwardRule) -> Unit,
     onDeleteRule: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -141,10 +143,13 @@ fun TunnelsScreen(
                 hosts = hosts,
                 isRunning = tunnelsById[id]?.isOn == true,
                 onSave = { saved ->
-                    editingId = null
-                    // It would go on forwarding the old way under the new description.
-                    if (rule != null && !saved.forwardsLike(rule) && tunnelsById[id] != null) onStopTunnel(id)
-                    onSaveRule(saved)
+                    saveTunnelRule(
+                        previous = rule,
+                        saved = saved,
+                        isActive = tunnelsById[id] != null,
+                        persistRule = onSaveRule,
+                        stopTunnel = onStopTunnel,
+                    )
                 },
                 onDismiss = { editingId = null },
             )
@@ -161,7 +166,6 @@ fun TunnelsScreen(
             confirmLabel = "Delete",
             onConfirm = {
                 deletingId = null
-                if (tunnelsById[rule.id] != null) onStopTunnel(rule.id)
                 onDeleteRule(rule.id)
             },
             onDismiss = { deletingId = null },
@@ -191,6 +195,21 @@ private val ActiveTunnel.boundRule: PortForwardRule
 /** Whether a running tunnel of [other] already does what this rule says. */
 private fun PortForwardRule.forwardsLike(other: PortForwardRule): Boolean =
     this == other.copy(name = name, autoStartWithSession = autoStartWithSession)
+
+/** Persists [saved] first, then stops any active tunnel whose forwarding endpoint changed. */
+internal suspend fun saveTunnelRule(
+    previous: PortForwardRule?,
+    saved: PortForwardRule,
+    isActive: Boolean,
+    persistRule: suspend (PortForwardRule) -> Unit,
+    stopTunnel: (String) -> Unit,
+) {
+    persistRule(saved)
+    // It would go on forwarding the old way under the new description.
+    if (previous != null && !saved.forwardsLike(previous) && isActive) {
+        stopTunnel(previous.id)
+    }
+}
 
 @Composable
 private fun RunningBar(count: Int, onStopAll: () -> Unit) {
@@ -389,11 +408,29 @@ internal data class ForwardDraft(
 
     fun check(): ForwardDraftErrors = ForwardDraftErrors(
         host = if (hostId == null) "Choose a host" else null,
-        bindAddress = addressError(bindAddress, isRequired = direction != ForwardDirection.REMOTE),
-        localPort = portError(shownLocalPort, allowsAuto = direction != ForwardDirection.REMOTE),
-        localHost = if (direction == ForwardDirection.REMOTE) addressError(localHost) else null,
-        remoteHost = if (direction == ForwardDirection.LOCAL) addressError(remoteHost) else null,
-        remotePort = if (direction == ForwardDirection.DYNAMIC) null else portError(remotePort, allowsAuto = false),
+        bindAddress = PortForwardValidation.bindAddressError(
+            bindAddress,
+            isRequired = direction != ForwardDirection.REMOTE,
+        ),
+        localPort = PortForwardValidation.portError(
+            shownLocalPort,
+            allowEphemeral = PortForwardValidation.allowsEphemeralListenPort(direction),
+        ),
+        localHost = if (direction == ForwardDirection.REMOTE) {
+            PortForwardValidation.targetHostError(localHost)
+        } else {
+            null
+        },
+        remoteHost = if (direction == ForwardDirection.LOCAL) {
+            PortForwardValidation.targetHostError(remoteHost)
+        } else {
+            null
+        },
+        remotePort = if (direction == ForwardDirection.DYNAMIC) {
+            null
+        } else {
+            PortForwardValidation.portError(remotePort, allowEphemeral = false)
+        },
     )
 
     /** Null while [check] finds something. */
@@ -409,27 +446,11 @@ internal data class ForwardDraft(
             direction = direction,
             bindAddress = bindAddress.trim(),
             localPort = shownLocalPort.trim().toInt(),
-            localHost = if (isRemote) localHost.trim() else LOOPBACK,
-            remoteHost = if (isLocal) remoteHost.trim() else LOOPBACK,
+            localHost = if (isRemote) localHost.trim() else PortForwardValidation.DEFAULT_LOOPBACK,
+            remoteHost = if (isLocal) remoteHost.trim() else PortForwardValidation.DEFAULT_LOOPBACK,
             remotePort = if (isLocal || isRemote) remotePort.trim().toInt() else 0,
             autoStartWithSession = autoStart,
         )
-    }
-
-    private fun portError(text: String, allowsAuto: Boolean): String? {
-        val port = text.trim().toIntOrNull()
-        return when {
-            text.isBlank() -> "Enter a port"
-            port != null && port in (if (allowsAuto) 0 else 1)..65535 -> null
-            allowsAuto -> "Use 1 to 65535, or 0 for any free port"
-            else -> "Use 1 to 65535"
-        }
-    }
-
-    private fun addressError(text: String, isRequired: Boolean = true): String? = when {
-        text.isBlank() -> if (isRequired) "Enter an address" else null
-        text.trim().any { it.isWhitespace() } -> "An address has no spaces"
-        else -> null
     }
 }
 
@@ -449,14 +470,15 @@ private fun PortForwardEditorDialog(
     rule: PortForwardRule?,
     hosts: List<HostProfile>,
     isRunning: Boolean,
-    onSave: (PortForwardRule) -> Unit,
+    onSave: suspend (PortForwardRule) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val isSocksRule = rule?.direction == ForwardDirection.DYNAMIC
     var name by rememberSaveable { mutableStateOf(rule?.name.orEmpty()) }
     var hostId by rememberSaveable { mutableStateOf(if (rule != null) rule.hostId else hosts.singleOrNull()?.id) }
     var direction by rememberSaveable { mutableStateOf(rule?.direction ?: ForwardDirection.LOCAL) }
-    var bindAddress by rememberSaveable { mutableStateOf(rule?.bindAddress ?: LOOPBACK) }
+    var bindAddress by rememberSaveable { mutableStateOf(rule?.bindAddress ?: PortForwardValidation.DEFAULT_LOOPBACK) }
     var localPort by rememberSaveable {
         mutableStateOf(if (rule == null || isSocksRule) "" else rule.localPort.toString())
     }
@@ -464,14 +486,16 @@ private fun PortForwardEditorDialog(
     var socksPort by rememberSaveable {
         mutableStateOf(if (rule != null && isSocksRule) rule.localPort.toString() else DEFAULT_SOCKS_PORT)
     }
-    var localHost by rememberSaveable { mutableStateOf(rule?.localHost ?: LOOPBACK) }
-    var remoteHost by rememberSaveable { mutableStateOf(rule?.remoteHost ?: LOOPBACK) }
+    var localHost by rememberSaveable { mutableStateOf(rule?.localHost ?: PortForwardValidation.DEFAULT_LOOPBACK) }
+    var remoteHost by rememberSaveable { mutableStateOf(rule?.remoteHost ?: PortForwardValidation.DEFAULT_LOOPBACK) }
     var remotePort by rememberSaveable {
         mutableStateOf(rule?.remotePort?.takeIf { it > 0 }?.toString().orEmpty())
     }
     var autoStart by rememberSaveable { mutableStateOf(rule?.autoStartWithSession ?: false) }
     // Empty fields aren't mistakes before the first try.
     var showsMissing by rememberSaveable { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     val draft = ForwardDraft(
         name = name,
@@ -490,14 +514,31 @@ private fun PortForwardEditorDialog(
 
     AkaDialog(
         title = if (rule == null) "New forward" else "Edit forward",
-        onDismiss = onDismiss,
+        onDismiss = { if (!isBusy) onDismiss() },
         confirmButton = {
             AkaButton(
                 "Save",
                 onClick = {
+                    if (isBusy) return@AkaButton
                     val saved = draft.toRule(rule?.id ?: UUID.randomUUID().toString())
-                    if (saved != null) onSave(saved) else showsMissing = true
+                    if (saved == null) {
+                        showsMissing = true
+                        return@AkaButton
+                    }
+                    isBusy = true
+                    saveError = null
+                    scope.launch {
+                        runDialogSubmit(
+                            fallbackError = "Couldn't save tunnel",
+                            onError = { saveError = it },
+                            onFinished = { isBusy = false },
+                            onSuccess = onDismiss,
+                        ) {
+                            onSave(saved)
+                        }
+                    }
                 },
+                enabled = !isBusy,
             )
         },
         dismissButton = { AkaButton("Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY) },
@@ -529,7 +570,7 @@ private fun PortForwardEditorDialog(
         AkaTextField(label = "Name (optional)", value = name, onValueChange = { name = it })
 
         val bindHint = "Other devices on the network can use this port"
-            .takeUnless { bindAddress.isBlank() || isLoopback(bindAddress) }
+            .takeIf { PortForwardValidation.isNonLoopbackBind(bindAddress, direction) }
         when (direction) {
             ForwardDirection.LOCAL -> {
                 AddressField(
@@ -562,7 +603,8 @@ private fun PortForwardEditorDialog(
                     { bindAddress = it },
                     "Remote bind address",
                     shown(errors.bindAddress, bindAddress),
-                    "Other addresses need GatewayPorts on the server".takeUnless { isLoopback(bindAddress) },
+                    "Other addresses need GatewayPorts on the server"
+                        .takeIf { PortForwardValidation.isNonLoopbackBind(bindAddress, ForwardDirection.REMOTE) },
                 )
                 PortField(
                     remotePort,
@@ -614,11 +656,9 @@ private fun PortForwardEditorDialog(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        saveError?.let { InlineFailureRow(it) }
     }
 }
-
-private fun isLoopback(address: String): Boolean =
-    address.trim().let { it.startsWith("127.") || it == "::1" || it.equals("localhost", ignoreCase = true) }
 
 /** For a port that this phone listens on. */
 private fun listenHint(port: String): String = when (port.trim().toIntOrNull()) {

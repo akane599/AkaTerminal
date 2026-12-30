@@ -184,4 +184,75 @@ class TerminalFontTest {
         assertNull(committedName.get())
         assertEquals(emptyList<String>(), dir.list()?.toList().orEmpty())
     }
+
+    @Test
+    fun generation_incrementsOnImportAndReset_andNotOnFailedImport() {
+        val dir = File(temp.root, "terminal")
+        val target = File(dir, "font.ttf")
+        val initialGen = TerminalFont.generation.value
+
+        val failed = TerminalFont.importStream(
+            target = target,
+            openStream = { ByteArrayInputStream("BAD".toByteArray()) },
+            validate = { TerminalFont.ImportResult.NotMonospace },
+            onCommit = {},
+        )
+        assertEquals(TerminalFont.ImportResult.NotMonospace, failed)
+        assertEquals(initialGen, TerminalFont.generation.value)
+
+        val ok = TerminalFont.importStream(
+            target = target,
+            openStream = { ByteArrayInputStream("GOOD".toByteArray()) },
+            validate = { TerminalFont.ImportResult.Ok },
+            onCommit = {},
+        )
+        assertEquals(TerminalFont.ImportResult.Ok, ok)
+        assertEquals(initialGen + 1, TerminalFont.generation.value)
+
+        TerminalFont.resetTarget(target) {}
+        assertEquals(initialGen + 2, TerminalFont.generation.value)
+    }
+
+    @Test
+    fun terminalScreen_offloadsFontLoadOffMainThreadAndDoesNotStatInAppliedStyle() {
+        val screenSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalScreen.kt").readText()
+        val appliedStyle = screenSrc.substringAfter("private class AppliedTerminalStyle")
+            .substringBefore("private class AkaTerminalViewClient")
+        assertFalse(
+            "AppliedTerminalStyle.apply must not call TerminalFont.load synchronously on the main thread",
+            appliedStyle.contains("TerminalFont.load("),
+        )
+        assertTrue(
+            "TerminalScreen must resolve TerminalFont.load asynchronously on Dispatchers.IO",
+            screenSrc.contains("withContext(Dispatchers.IO)") && screenSrc.contains("TerminalFont.load("),
+        )
+    }
+
+    @Test
+    fun terminalFont_sharesSafFileHelperAndTerminalPreferences_andSettingsBoundsFontLabel() {
+        val fontSrc = File("src/main/kotlin/com/ivarna/akassh/core/terminal/TerminalFont.kt").readText()
+        assertFalse(
+            "TerminalFont must reuse SafFileHelper.MAX_FONT_BYTES instead of duplicating it",
+            fontSrc.contains("const val MAX_FONT_BYTES"),
+        )
+        assertFalse(
+            "TerminalFont must reuse TerminalPreferences.PREFS_NAME instead of duplicating it",
+            fontSrc.contains("const val PREFS_NAME"),
+        )
+        assertFalse(
+            "TerminalFont must delegate SAF metadata queries to SafFileHelper rather than querying OpenableColumns directly",
+            fontSrc.contains("OpenableColumns"),
+        )
+        assertTrue(fontSrc.contains("SafFileHelper.MAX_FONT_BYTES"))
+        assertTrue(fontSrc.contains("SafFileHelper.queryDisplayName("))
+        assertTrue(fontSrc.contains("TerminalPreferences.PREFS_NAME"))
+
+        val settingsSrc = File("src/main/kotlin/com/ivarna/akassh/ui/screens/TerminalSettingsScreen.kt").readText()
+        val fontTile = settingsSrc.substringAfter("private fun FontTile(")
+            .substringBefore("private fun SettingTile(")
+        assertTrue(
+            "TerminalSettingsScreen must bound customFont label with maxLines = 2 and TextOverflow.Ellipsis",
+            fontTile.contains("maxLines = 2") && fontTile.contains("TextOverflow.Ellipsis"),
+        )
+    }
 }

@@ -2,6 +2,7 @@ package com.ivarna.akassh.ui.terminal
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalLinksTest {
@@ -84,5 +85,49 @@ class TerminalLinksTest {
             listOf("https://github.com/ohmyzsh/ohmyzsh.git", "https://ubuntu.com", "www.kernel.org"),
             TerminalLinks.findAll(text)
         )
+    }
+
+    @Test
+    fun clean_80kTrailingBracketsAndDots_completesInLinearTime() {
+        val closers = "https://a" + ")".repeat(80_000)
+        val dots = "https://a" + ".".repeat(80_000)
+        val started = System.nanoTime()
+        assertEquals("https://a", TerminalLinks.clean(closers))
+        assertEquals("https://a", TerminalLinks.clean(dots))
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("O(N) clean should finish well under 500 ms, took $tookMs ms", tookMs < 500)
+    }
+
+    @Test
+    fun urlIn_stopsAtUnicodeWhitespaceControlAndBidiFormatChars() {
+        // BiDi RLO (U+202E) spoofing filename suffix must not enter extracted URL.
+        assertEquals("https://example.com/dl/doc_", TerminalLinks.urlIn("https://example.com/dl/doc_\u202Efdp.kpa"))
+        // BiDi isolates (U+2066..U+2069) and invisible format chars (ZWSP U+200B, BOM U+FEFF).
+        assertEquals("https://example.com/a", TerminalLinks.urlIn("https://example.com/a\u2066spoof"))
+        assertEquals("https://example.com/b", TerminalLinks.urlIn("https://example.com/b\u200Bhidden"))
+        assertEquals("https://example.com/c", TerminalLinks.urlIn("https://example.com/c\uFEFFtail"))
+        // Unicode whitespace (NBSP U+00A0, narrow NBSP U+202F, ideographic space U+3000) and C1 control (U+0085).
+        assertEquals("https://example.com/d", TerminalLinks.urlIn("https://example.com/d\u00A0trailingword"))
+        assertEquals("https://example.com/e", TerminalLinks.urlIn("https://example.com/e\u202Fmore"))
+        assertEquals("https://example.com/f", TerminalLinks.urlIn("https://example.com/f\u3000more"))
+        assertEquals("https://example.com/g", TerminalLinks.urlIn("https://example.com/g\u0085next"))
+        // Supplementary Unicode Format character (U+E0001 Language Tag).
+        assertEquals("https://example.com/h", TerminalLinks.urlIn("https://example.com/h\uDB40\uDC01tag"))
+        // Host starting directly with a BiDi control yields no link.
+        assertNull(TerminalLinks.urlIn("https://\u202Eevil.example"))
+    }
+
+    @Test
+    fun urlIn_rejectsOversizedUrlsExceedingMaxLength() {
+        val exactMax = "https://example.com/" + "a".repeat(8_192 - "https://example.com/".length)
+        assertEquals(exactMax, TerminalLinks.urlIn(exactMax))
+
+        val tooLong = exactMax + "a"
+        assertNull(TerminalLinks.urlIn(tooLong))
+
+        // Bare www. adds 8 chars ("https://") on normalization; enforce cap on normalized URI length.
+        val exactWww = "www.example.com/" + "a".repeat(8_192 - 8 - "www.example.com/".length)
+        assertEquals(exactWww, TerminalLinks.urlIn(exactWww))
+        assertNull(TerminalLinks.urlIn(exactWww + "a"))
     }
 }

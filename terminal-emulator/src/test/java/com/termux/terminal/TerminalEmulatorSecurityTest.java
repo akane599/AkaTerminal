@@ -584,4 +584,559 @@ public class TerminalEmulatorSecurityTest {
         assertTrue(restoredMain.contains("main-0"));
         assertTrue(restoredMain.contains("main-14"));
     }
+
+    @Test
+    public void bug010_rowWrapReset_onScrollRecycleResizeAndRightEdgeClear() {
+        // 1. Alt-screen ring buffer recycling: wrapped row scrolled past buffer capacity must not stay wrapped.
+        TerminalBuffer alt = new TerminalBuffer(10, 4, 4);
+        alt.setLineWrap(0);
+        alt.scrollDownOneLine(0, 4, TextStyle.NORMAL);
+        assertFalse("Recycled row after scroll must have mLineWrap=false", alt.getLineWrap(3));
+        alt.setChar(0, 3, 'h', TextStyle.NORMAL);
+        alt.setChar(1, 3, 'i', TextStyle.NORMAL);
+        alt.scrollDownOneLine(0, 4, TextStyle.NORMAL);
+        alt.setChar(0, 3, 'b', TextStyle.NORMAL);
+        alt.setChar(1, 3, 'y', TextStyle.NORMAL);
+        alt.setChar(2, 3, 'e', TextStyle.NORMAL);
+        assertEquals("hi\nbye", alt.getSelectedText(0, 2, 10, 3));
+        int[] altCursor = new int[]{3, 3};
+        alt.resize(12, 4, 4, altCursor, TextStyle.NORMAL, true);
+        assertEquals("hi\nbye", alt.getTranscriptText());
+
+        // 2. Vertical shrink & expand fast path in TerminalBuffer.resize() calls TerminalRow.clear().
+        TerminalBuffer main = new TerminalBuffer(10, 20, 6);
+        main.setLineWrap(3);
+        int[] cursor = new int[]{0, 0};
+        main.resize(10, 3, 20, cursor, TextStyle.NORMAL, false);
+        main.resize(10, 6, 20, cursor, TextStyle.NORMAL, false);
+        assertFalse("Expanded row cleared by resize() must have mLineWrap=false", main.getLineWrap(3));
+
+        // 3. Clearing to right edge via CSI 2 J / CSI 0 K / blockSet must reset mLineWrap,
+        //    while partial clears or zero-width clears preserve it.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 6, 4, 100, new RecordingClient());
+        feed(emu, "12345678");
+        assertTrue(emu.getScreen().getLineWrap(0));
+        // Partial clear of columns 0..2 or zero-width clear at right edge does not clear mLineWrap.
+        emu.getScreen().blockSet(0, 0, 2, 1, ' ', TextStyle.NORMAL);
+        emu.getScreen().blockSet(6, 0, 0, 1, ' ', TextStyle.NORMAL);
+        assertTrue("Partial or zero-width clear must preserve mLineWrap", emu.getScreen().getLineWrap(0));
+        // CSI 0 K from col 3 to right edge clears mLineWrap.
+        feed(emu, "\u001b[1;4H\u001b[0K");
+        assertFalse("CSI 0 K clearing to right edge must clear mLineWrap", emu.getScreen().getLineWrap(0));
+
+        // Full screen clear (CSI 2 J) resets mLineWrap so subsequent lines do not glue together.
+        feed(emu, "\u001b[HabcdefXY");
+        assertTrue(emu.getScreen().getLineWrap(0));
+        feed(emu, "\u001b[2J\u001b[Hhi\r\nbye");
+        assertFalse("CSI 2 J must clear mLineWrap", emu.getScreen().getLineWrap(0));
+        assertEquals("hi\nbye", emu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug011_xtsaveAndXtrestore_preserveOffAndOnModes() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        // Modes 1000 (mouse), 1 (DECCKM), 5 (DECSCNM), 2004 (bracketed paste) are initially OFF.
+        assertFalse(emu.isMouseTrackingActive());
+        assertFalse(emu.isCursorKeysApplicationMode());
+        assertFalse(emu.isReverseVideo());
+
+        // Save OFF state, enable modes, then restore via XTRESTORE: all must return to OFF.
+        feed(emu, "\u001b[?1000;1;5;2004s\u001b[?1000;1;5;2004h\u001b[?1000;1;5;2004r");
+        assertFalse("XTRESTORE must restore mouse tracking to OFF", emu.isMouseTrackingActive());
+        assertFalse("XTRESTORE must restore DECCKM to OFF", emu.isCursorKeysApplicationMode());
+        assertFalse("XTRESTORE must restore reverse video to OFF", emu.isReverseVideo());
+        emu.paste("hi");
+        assertEquals("XTRESTORE must restore bracketed paste to OFF", "hi", out.joinedWrites());
+
+        // Saving a disabled cursor (25), re-enabling it, and restoring must keep it OFF.
+        feed(emu, "\u001b[?25l\u001b[?25s\u001b[?25h\u001b[?25r");
+        assertFalse("XTRESTORE must restore saved disabled cursor to OFF", emu.isCursorEnabled());
+
+        // Saving an ON mode (1000, 1), disabling it, and restoring must turn it back ON.
+        feed(emu, "\u001b[?1000;1h\u001b[?1000;1s\u001b[?1000;1l\u001b[?1000;1r");
+        assertTrue("XTRESTORE must restore saved ON mouse tracking", emu.isMouseTrackingActive());
+        assertTrue("XTRESTORE must restore saved ON DECCKM", emu.isCursorKeysApplicationMode());
+    }
+
+    private static void fillDenseCombiningGrid(TerminalEmulator emu, int cols, int rows) {
+        String cell = "a" + "\u0301".repeat(15);
+        String rowText = cell.repeat(cols);
+        for (int r = 0; r < rows; r++) {
+            feed(emu, "\u001b[" + (r + 1) + ";1H" + rowText);
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void sec015_declrmmSuDecicDecdcDeccraAndIrmRep_completeWithoutQuadraticStall() {
+        // 1. Functional correctness of coalesced horizontal-margin SU (CSI Ps S).
+        TerminalEmulator marginEmu = new TerminalEmulator(new RecordingOutput(), 6, 4, 100, new RecordingClient());
+        feed(marginEmu, "1aaaa2\r\n3bbbb4\r\n5cccc6\r\n7dddd8");
+        feed(marginEmu, "\u001b[?69h\u001b[2;5s\u001b[42m");
+        marginEmu.clearScrollCounter();
+        feed(marginEmu, "\u001b[2S");
+        assertEquals("1cccc2\n3dddd4\n5    6\n7    8", marginEmu.getScreen().getTranscriptText());
+        assertEquals(2, marginEmu.getScrollCounter());
+        assertEquals(2, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(2, 1)));
+        assertEquals(2, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(3, 4)));
+        assertEquals(TextStyle.COLOR_INDEX_BACKGROUND, TextStyle.decodeBackColor(marginEmu.getScreen().getStyleAt(3, 0)));
+        // Full-region scroll clears all rows inside margins without touching outside columns.
+        feed(marginEmu, "\u001b[4S");
+        assertEquals("1    2\n3    4\n5    6\n7    8", marginEmu.getScreen().getTranscriptText());
+
+        // 2. Worst-case dense combining grid: DECLRMM + CSI 24 S, CSI 1 S/T, DECIC/DECDC, DECCRA, IRM+REP.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        fillDenseCombiningGrid(emu, 80, 24);
+
+        long startNs = System.nanoTime();
+        // DECLRMM + single CSI 24 S (previously ~9-12 s) and alternating SU/SD.
+        feed(emu, "\u001b[?69h\u001b[1;79s");
+        feed(emu, "\u001b[1S\u001b[1T".repeat(10));
+        feed(emu, "\u001b[24S");
+        feed(emu, "\u001b[?69l");
+
+        // Refill dense rows and exercise DECIC/DECDC, DECCRA (self-copy & shifted), and IRM + REP.
+        fillDenseCombiningGrid(emu, 80, 24);
+        feed(emu, "\u001b[1;1H" + "\u001b['}\u001b['~".repeat(10));
+        feed(emu, "\u001b[$v".repeat(20));
+        feed(emu, "\u001b[1;1;24;79;1;1;2$v".repeat(5));
+        feed(emu, "\u001b[4h" + "\rA\u001b[80b".repeat(20) + "\u001b[4l");
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertTrue("SEC-015 vectors must finish well under 500 ms, took " + elapsedMs + " ms", elapsedMs < 500L);
+    }
+
+    @Test(timeout = 5000)
+    public void perf007_plainRepOverWideAndCombiningRows_isBoundedAndLinear() {
+        // 1. Semantic checks: REP repeats graphic chars within current line, ignores combining marks,
+        //    and coalesces IRM shifts accurately.
+        TerminalEmulator sem = new TerminalEmulator(new RecordingOutput(), 10, 3, 100, new RecordingClient());
+        feed(sem, "A\u001b[4b");
+        assertEquals("AAAAA", sem.getScreen().getTranscriptText());
+        // Bound to remaining columns on current line (does not wrap onto row 1).
+        feed(sem, "\u001b[9999b");
+        assertEquals("AAAAAAAAAA", sem.getScreen().getTranscriptText());
+        assertEquals(0, sem.getCursorRow());
+        // Another REP at right margin while about to wrap must not spill onto next row.
+        feed(sem, "\u001b[9999b");
+        assertEquals("AAAAAAAAAA", sem.getScreen().getTranscriptText());
+        assertEquals(0, sem.getCursorRow());
+
+        // Combining mark must not be repeated by REP.
+        TerminalEmulator comb = new TerminalEmulator(new RecordingOutput(), 10, 2, 100, new RecordingClient());
+        feed(comb, "a\u0301\u001b[10b");
+        TerminalRow combRow = comb.getScreen().mLines[comb.getScreen().externalToInternalRow(0)];
+        assertEquals("REP must ignore zero-width combining marks", 11, combRow.getSpaceUsed());
+
+        // IRM + REP must shift existing text right accurately (including styles).
+        TerminalEmulator irm = new TerminalEmulator(new RecordingOutput(), 8, 2, 100, new RecordingClient());
+        feed(irm, "\u001b[31m123456\u001b[0m\r\u001b[2G\u001b[4hX\u001b[2b\u001b[4l");
+        assertEquals("1XXX2345", irm.getScreen().getTranscriptText());
+        assertEquals(1, TextStyle.decodeForeColor(irm.getScreen().getStyleAt(0, 4)));
+
+        // 2. Worst-case PERF-007 vectors: emoji REP and combining REP on 140x40 (previously 4-46+ s).
+        TerminalEmulator wide = new TerminalEmulator(new RecordingOutput(), 140, 40, 100, new RecordingClient());
+        long startNs = System.nanoTime();
+        feed(wide, "\uD83D\uDE00" + "\u001b[9999b".repeat(200));
+        // Adversarial variant resetting to column 0 before each REP across ~16 KiB.
+        feed(wide, ("\r\uD83D\uDE00\u001b[9999b").repeat(1200));
+        // Combining-mark REP flood.
+        TerminalEmulator dense = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        feed(dense, "a\u0301" + "\u001b[9999b".repeat(500));
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertTrue("PERF-007 REP vectors must finish well under 500 ms, took " + elapsedMs + " ms", elapsedMs < 500L);
+    }
+
+    @Test
+    public void sec015_terminalRowCopyIntervalAndSetChar_preserveWideCombiningOverlapAndInvariants() {
+        // 1. Double-wide-split same-row overlap: ['中'(0..1), '文'(2..3)] copying [0, 2) -> col 1.
+        TerminalRow row = new TerminalRow(4, TextStyle.NORMAL);
+        long sRed = TextStyle.encode(1, TextStyle.COLOR_INDEX_BACKGROUND, 0);
+        long sBlue = TextStyle.encode(4, TextStyle.COLOR_INDEX_BACKGROUND, 0);
+        row.setChar(0, '中', sRed);
+        row.setChar(2, '文', sBlue);
+        row.copyInterval(row, 0, 2, 1);
+        assertRowInvariants(row, 4);
+        assertEquals(" 中 ", new String(row.mText, 0, row.getSpaceUsed()));
+        assertEquals(sRed, row.getStyle(1));
+
+        // 2. Source wide char split at sourceX1 (second half -> ' ') and sourceX2 (first half -> ' ').
+        TerminalRow src = new TerminalRow(4, TextStyle.NORMAL);
+        src.setChar(0, '中', sRed);
+        src.setChar(0, 0x0301, sRed);
+        src.setChar(2, '文', sBlue);
+        TerminalRow dst = new TerminalRow(4, TextStyle.NORMAL);
+        dst.setChar(0, 'x', TextStyle.NORMAL);
+        dst.setChar(1, 'y', TextStyle.NORMAL);
+        dst.setChar(2, 'z', TextStyle.NORMAL);
+        dst.setChar(3, 'w', TextStyle.NORMAL);
+        dst.copyInterval(src, 1, 3, 1);
+        assertRowInvariants(dst, 4);
+        assertEquals("x  w", new String(dst.mText, 0, dst.getSpaceUsed()));
+
+        // 3. Same-row right shift splitting trailing wide char into last column and preserving combining marks.
+        TerminalRow shift = new TerminalRow(5, TextStyle.NORMAL);
+        shift.setChar(0, 'a', sRed);
+        shift.setChar(0, 0x0301, sRed);
+        shift.setChar(1, 0x1F600, sBlue); // surrogate wide emoji at cols 1..2
+        shift.setChar(3, '中', sRed);     // wide char at cols 3..4
+        shift.copyInterval(shift, 0, 4, 1);
+        assertRowInvariants(shift, 5);
+        // Col 0 unchanged ('a'+'\u0301'), col 1 = 'a'+'\u0301', cols 2..3 = emoji, col 4 = ' ' (split '中').
+        assertEquals("a\u0301a\u0301\uD83D\uDE00 ", new String(shift.mText, 0, shift.getSpaceUsed()));
+
+        // 4. Wide char overwriting adjacent cell that has combining marks drops old combining marks.
+        TerminalRow overwrite = new TerminalRow(4, TextStyle.NORMAL);
+        overwrite.setChar(0, 'a', TextStyle.NORMAL);
+        overwrite.setChar(1, 'b', TextStyle.NORMAL);
+        overwrite.setChar(1, 0x0301, TextStyle.NORMAL);
+        overwrite.setChar(2, 'c', TextStyle.NORMAL);
+        overwrite.setChar(0, '中', sRed);
+        assertRowInvariants(overwrite, 4);
+        assertEquals("中c ", new String(overwrite.mText, 0, overwrite.getSpaceUsed()));
+
+        // 5. Deterministic randomized stress over fast/slow rows, wide/surrogate/combining chars, and copyInterval.
+        java.util.Random rng = new java.util.Random(42L);
+        int cols = 12;
+        TerminalRow[] rows = new TerminalRow[]{
+            new TerminalRow(cols, TextStyle.NORMAL),
+            new TerminalRow(cols, TextStyle.NORMAL)
+        };
+        int[] alphabet = new int[]{'a', 'b', ' ', '中', '文', 0x1F600, 0x0301, 0xE0100};
+        for (int step = 0; step < 500; step++) {
+            TerminalRow target = rows[rng.nextInt(2)];
+            int op = rng.nextInt(10);
+            if (op < 6) {
+                int c = rng.nextInt(cols);
+                int cp = alphabet[rng.nextInt(alphabet.length)];
+                if (WcWidth.width(cp) == 2 && c == cols - 1) c = cols - 2;
+                target.setChar(c, cp, TextStyle.encode(step % 8, TextStyle.COLOR_INDEX_BACKGROUND, 0));
+            } else if (op < 9) {
+                TerminalRow source = rows[rng.nextInt(2)];
+                int x1 = rng.nextInt(cols);
+                int x2 = x1 + rng.nextInt(cols - x1 + 1);
+                int dest = rng.nextInt(cols - (x2 - x1) + 1);
+                target.copyInterval(source, x1, x2, dest);
+            } else {
+                target.clear(TextStyle.NORMAL);
+            }
+            assertRowInvariants(target, cols);
+        }
+    }
+
+    /** Verifies TerminalRow column offsets match a linear scan from index 0 and total width equals cols. */
+    private static void assertRowInvariants(TerminalRow row, int cols) {
+        int spaceUsed = row.getSpaceUsed();
+        assertTrue("spaceUsed must be positive and <= mText.length", spaceUsed >= 0 && spaceUsed <= row.mText.length);
+        assertEquals(spaceUsed, row.findStartOfColumn(cols));
+        int currentCol = 0;
+        int idx = 0;
+        while (idx < spaceUsed) {
+            int cellStart = idx;
+            int cp = Character.codePointAt(row.mText, idx);
+            int w = WcWidth.width(cp);
+            assertTrue("Cell base char must have positive width at idx=" + idx, w == 1 || w == 2);
+            idx += Character.charCount(cp);
+            while (idx < spaceUsed) {
+                int nextCp = Character.codePointAt(row.mText, idx);
+                if (WcWidth.width(nextCp) > 0) break;
+                idx += Character.charCount(nextCp);
+            }
+            assertEquals("findStartOfColumn mismatch at col " + currentCol, cellStart, row.findStartOfColumn(currentCol));
+            if (w == 2) {
+                assertEquals("findStartOfColumn mismatch at second half of wide col " + (currentCol + 1),
+                    cellStart, row.findStartOfColumn(currentCol + 1));
+            }
+            currentCol += w;
+        }
+        assertEquals("Total column display width must equal mColumns", cols, currentCol);
+    }
+
+    @Test
+    public void bug008_wideCharOverwritingAdjacentCombiningCell_dropsCombiningMarksAndPreservesRowInvariants() {
+        // 1. E2E TerminalEmulator stream: wide char at col 0 overwriting col 1 with combining mark
+        //    must drop col 1's combining mark instead of grafting it onto the new wide char.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 6, 2, 100, new RecordingClient());
+        feed(emu, "ab\u0301c\r中");
+        TerminalRow row0 = emu.getScreen().mLines[emu.getScreen().externalToInternalRow(0)];
+        assertRowInvariants(row0, 6);
+        assertEquals("中c", emu.getScreen().getTranscriptText());
+        assertEquals("中c   ", new String(row0.mText, 0, row0.getSpaceUsed()));
+
+        // 2. Exhausting the 15-combining-mark budget on col 1 then overwriting with a wide char at col 0
+        //    must leave a fresh combining-mark budget so a subsequent U+0302 attaches to '中'.
+        TerminalEmulator budgetEmu = new TerminalEmulator(new RecordingOutput(), 6, 2, 100, new RecordingClient());
+        feed(budgetEmu, "ab" + "\u0301".repeat(15) + "c\r中\u0302");
+        TerminalRow budgetRow = budgetEmu.getScreen().mLines[budgetEmu.getScreen().externalToInternalRow(0)];
+        assertRowInvariants(budgetRow, 6);
+        assertEquals("中\u0302c", budgetEmu.getScreen().getTranscriptText());
+        assertEquals("中\u0302c   ", new String(budgetRow.mText, 0, budgetRow.getSpaceUsed()));
+
+        // 3. Supplementary width-1 base + supplementary variation selector (U+E0100) + BMP combining mark
+        //    at col 1 overwritten by supplementary wide emoji (U+1F600) at col 0 (< mColumns - 2)
+        //    and at col == mColumns - 2, preserving mColumnStart and mSpaceUsed invariants.
+        TerminalRow row = new TerminalRow(5, TextStyle.NORMAL);
+        row.setChar(0, 'a', TextStyle.NORMAL);
+        row.setChar(0, 0x0300, TextStyle.NORMAL);
+        row.setChar(1, 0x1D400, TextStyle.NORMAL);
+        row.setChar(1, 0xE0100, TextStyle.NORMAL);
+        row.setChar(1, 0x0301, TextStyle.NORMAL);
+        row.setChar(2, 'c', TextStyle.NORMAL);
+        row.setChar(4, 'z', TextStyle.NORMAL);
+        row.setChar(4, 0xE0100, TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+
+        row.setChar(0, 0x1F600, TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+        assertEquals("\uD83D\uDE00c z\uDB40\uDD00", new String(row.mText, 0, row.getSpaceUsed()));
+
+        // Overwrite at columnToSet == mColumns - 2 (col 3) dropping col 4's supplementary combining mark.
+        row.setChar(3, '中', TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+        assertEquals("\uD83D\uDE00c中", new String(row.mText, 0, row.getSpaceUsed()));
+        assertEquals(4, row.getSpaceUsed());
+
+        // Overwrite adjacent wide char with combining marks at col 1..2 from col 0.
+        TerminalRow wideAdj = new TerminalRow(5, TextStyle.NORMAL);
+        wideAdj.setChar(0, 'a', TextStyle.NORMAL);
+        wideAdj.setChar(1, '漢', TextStyle.NORMAL);
+        wideAdj.setChar(1, 0x0301, TextStyle.NORMAL);
+        wideAdj.setChar(1, 0xE0100, TextStyle.NORMAL);
+        wideAdj.setChar(3, 'c', TextStyle.NORMAL);
+        wideAdj.setChar(0, '中', TextStyle.NORMAL);
+        assertRowInvariants(wideAdj, 5);
+        assertEquals("中 c ", new String(wideAdj.mText, 0, wideAdj.getSpaceUsed()));
+    }
+
+    @Test
+    public void bug012_decsed_erasesLinearScreenRangesAndPreservesProtectedCells() {
+        // DECSED 0 (CSI ? 0 J): erase from cursor to end of display, preserving protected cells.
+        TerminalEmulator emu0 = new TerminalEmulator(new RecordingOutput(), 10, 4, 100, new RecordingClient());
+        feed(emu0, "0123456789\r\nabcdefghij\r\nA\u001b[1\"qB\u001b[0\"qCDEFGHIJ\r\n9876543210");
+        feed(emu0, "\u001b[2;6H\u001b[?0J");
+        assertEquals("0123456789", emu0.getScreen().getSelectedText(0, 0, 9, 0));
+        assertEquals("abcde", emu0.getScreen().getSelectedText(0, 1, 9, 1));
+        assertEquals(" B", emu0.getScreen().getSelectedText(0, 2, 9, 2));
+        assertEquals("", emu0.getScreen().getSelectedText(0, 3, 9, 3));
+
+        // DECSED 1 (CSI ? 1 J): erase from start of display through cursor, preserving protected cells.
+        TerminalEmulator emu1 = new TerminalEmulator(new RecordingOutput(), 10, 4, 100, new RecordingClient());
+        feed(emu1, "01234567\u001b[1\"q8\u001b[0\"q9\r\nabcdefghij\r\nABCDEFGHIJ\r\n9876543210");
+        feed(emu1, "\u001b[3;5H\u001b[?1J");
+        assertEquals("        8", emu1.getScreen().getSelectedText(0, 0, 9, 0));
+        assertEquals("", emu1.getScreen().getSelectedText(0, 1, 9, 1));
+        assertEquals("     FGHIJ", emu1.getScreen().getSelectedText(0, 2, 9, 2));
+        assertEquals("9876543210", emu1.getScreen().getSelectedText(0, 3, 9, 3));
+
+        // DECSEL (CSI ? 0 K / CSI ? 1 K) must continue erasing only the cursor row.
+        TerminalEmulator lineEmu = new TerminalEmulator(new RecordingOutput(), 6, 3, 100, new RecordingClient());
+        feed(lineEmu, "111111\r\n222222\r\n333333");
+        feed(lineEmu, "\u001b[2;4H\u001b[?0K");
+        assertEquals("111111\n222\n333333", lineEmu.getScreen().getTranscriptText());
+        feed(lineEmu, "\u001b[2;2H\u001b[?1K");
+        assertEquals("111111\n  2\n333333", lineEmu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug013_originMode_cnlCplVprHpa_doNotDoubleAddMargins() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+        // Vertical scroll region rows 6..20 (0-based [5, 20)) and enable DECOM.
+        feed(emu, "\u001b[6;20r\u001b[?6h");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+
+        // HPA (CSI n `) must not shift cursor row by mTopMargin.
+        feed(emu, "\u001b[1`");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[4`");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(3, emu.getCursorCol());
+
+        // CNL (CSI n E) and CPL (CSI n F) must move relative to current row without adding mTopMargin.
+        feed(emu, "\u001b[1E");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[1F");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+
+        // Enable DECLRMM with left/right margins 6..40 (0-based [5, 40)); cursor homes to (5, 5).
+        feed(emu, "\u001b[?69h\u001b[6;40s");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // VPR (CSI n e) must keep column at 5 and move row by +1 to 6.
+        feed(emu, "\u001b[1e");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // HPA under DECLRMM + DECOM moves relative to left margin without altering row.
+        feed(emu, "\u001b[3`");
+        assertEquals(6, emu.getCursorRow());
+        assertEquals(7, emu.getCursorCol());
+
+        // CNL / CPL under DECLRMM + DECOM reset column to left margin and stay clamped inside margins.
+        feed(emu, "\u001b[2E");
+        assertEquals(8, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[1F");
+        assertEquals(7, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        feed(emu, "\u001b[99E");
+        assertEquals(19, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[99F");
+        assertEquals(5, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        feed(emu, "\u001b[99e");
+        assertEquals(19, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+
+        // Disabling DECOM restores absolute behavior.
+        feed(emu, "\u001b[?6l\u001b[3;5H");
+        assertEquals(2, emu.getCursorRow());
+        assertEquals(4, emu.getCursorCol());
+        feed(emu, "\u001b[1e");
+        assertEquals(3, emu.getCursorRow());
+        assertEquals(4, emu.getCursorCol());
+        feed(emu, "\u001b[2`");
+        assertEquals(3, emu.getCursorRow());
+        assertEquals(1, emu.getCursorCol());
+        feed(emu, "\u001b[1E");
+        assertEquals(4, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[2F");
+        assertEquals(2, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+    }
+
+    @Test
+    public void bug014_truncatedUtf8InEscapes_andOverlongBoundarySequences() {
+        // 1. Truncated UTF-8 inside CSI must abort CSI and not leak U+FFFD to the screen.
+        TerminalEmulator csiEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncCsi = new byte[]{0x1b, '[', '3', '1', (byte) 0xC2, 'm', 'X'};
+        csiEmu.append(truncCsi, truncCsi.length);
+        assertEquals("mX", csiEmu.getScreen().getTranscriptText());
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND,
+            TextStyle.decodeForeColor(csiEmu.getScreen().getStyleAt(0, 1)));
+
+        // 2. Truncated UTF-8 inside OSC 52 must stay inside OSC (no screen leak, invalid Base64 ignored).
+        RecordingOutput osc52Out = new RecordingOutput();
+        TerminalEmulator osc52Emu = new TerminalEmulator(osc52Out, 40, 4, 100, new RecordingClient());
+        byte[] truncOsc52 = new byte[]{
+            0x1b, ']', '5', '2', ';', 'c', ';', 'a', 'G', 'V', 's', (byte) 0xC2, 'b', 'G', '8', '=', 0x07
+        };
+        osc52Emu.append(truncOsc52, truncOsc52.length);
+        assertEquals("", osc52Emu.getScreen().getTranscriptText());
+        assertTrue("Truncated UTF-8 inside OSC 52 Base64 must not decode cleanly",
+            osc52Out.clipboardCopies.isEmpty());
+
+        // 3. Truncated UTF-8 inside OSC 0 title enters title as U+FFFD without leaking to screen.
+        TerminalEmulator osc0Emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncOsc0 = new byte[]{0x1b, ']', '0', ';', 'h', 'i', (byte) 0xC2, '!', 0x07};
+        osc0Emu.append(truncOsc0, truncOsc0.length);
+        assertEquals("", osc0Emu.getScreen().getTranscriptText());
+        assertEquals("hi\uFFFD!", osc0Emu.getTitle());
+
+        // 4. Truncated UTF-8 inside APC is swallowed without leaking U+FFFD to screen.
+        TerminalEmulator apcEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] truncApc = new byte[]{0x1b, '_', (byte) 0xC2, 'x', 0x1b, '\\', 'A'};
+        apcEmu.append(truncApc, truncApc.length);
+        assertEquals("A", apcEmu.getScreen().getTranscriptText());
+
+        // 5. Overlong 3-byte U+07FF (0xE0 0x9F 0xBF) and 4-byte U+FFFF (0xF0 0x8F 0xBF 0xBF) must become U+FFFD,
+        //    while valid boundary sequences U+07FF, U+0800, and U+10000 decode normally.
+        TerminalEmulator utf8Emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        byte[] overlongAndValid = new byte[]{
+            (byte) 0xE0, (byte) 0x9F, (byte) 0xBF,             // overlong U+07FF -> U+FFFD
+            (byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF, // overlong U+FFFF -> U+FFFD
+            (byte) 0xDF, (byte) 0xBF,                          // valid 2-byte U+07FF
+            (byte) 0xE0, (byte) 0xA0, (byte) 0x80,             // valid 3-byte U+0800
+            (byte) 0xF0, (byte) 0x90, (byte) 0x80, (byte) 0x80  // valid 4-byte U+10000
+        };
+        utf8Emu.append(overlongAndValid, overlongAndValid.length);
+        assertEquals("\uFFFD\uFFFD\u07FF\u0800\uD800\uDC00", utf8Emu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug015_osc10ChainedQueriesAndSkippedSlots_replyWithCorrectCodesAndParseAllColors() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+
+        // 1. Chained OSC 10;?;?;? must reply with OSC 10, 11, and 12 (not three OSC 10 replies).
+        feed(emu, "\u001b]10;?;?;?\u0007");
+        assertEquals(3, out.writes.size());
+        assertTrue("First reply must be OSC 10, got " + out.writes.get(0),
+            out.writes.get(0).startsWith("\u001b]10;rgb:"));
+        assertTrue("Second reply must be OSC 11, got " + out.writes.get(1),
+            out.writes.get(1).startsWith("\u001b]11;rgb:"));
+        assertTrue("Third reply must be OSC 12, got " + out.writes.get(2),
+            out.writes.get(2).startsWith("\u001b]12;rgb:"));
+
+        // 2. Chained OSC 11;?;? with ST terminator replies with OSC 11 and 12.
+        out.writes.clear();
+        feed(emu, "\u001b]11;?;?\u001b\\");
+        assertEquals(2, out.writes.size());
+        assertTrue(out.writes.get(0).startsWith("\u001b]11;rgb:") && out.writes.get(0).endsWith("\u001b\\"));
+        assertTrue(out.writes.get(1).startsWith("\u001b]12;rgb:") && out.writes.get(1).endsWith("\u001b\\"));
+
+        // 3. Consecutive empty slots OSC 10;;;#112233 skip fg & bg and update cursor color.
+        int origFg = emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND];
+        int origBg = emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND];
+        feed(emu, "\u001b]10;;;#112233\u0007");
+        assertEquals(origFg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND]);
+        assertEquals(origBg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]);
+        assertEquals(0xFF112233, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR]);
+
+        // 4. Middle empty slot OSC 10;#223344;;#556677 updates fg & cursor while preserving bg.
+        feed(emu, "\u001b]10;#223344;;#556677\u0007");
+        assertEquals(0xFF223344, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND]);
+        assertEquals(origBg, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]);
+        assertEquals(0xFF556677, emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR]);
+
+        // 5. Skipped slots ending in a query OSC 10;;;? replies with OSC 12 for cursor color.
+        out.writes.clear();
+        feed(emu, "\u001b]10;;;?\u0007");
+        assertEquals(List.of("\u001b]12;rgb:5555/6666/7777\u0007"), out.writes);
+    }
+
+    @Test
+    public void bug016_apcWithConsecutiveEscBeforeSt_terminatesCleanly() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(emu, "before\u001b_payload\u001b\u001b\\after");
+        feed(emu, "\r\n1\u001b_x\u001b\u001b\u001b\\2");
+        feed(emu, "\r\n3\u001b_a\u001bb\\c\u001b\\4");
+        assertEquals("beforeafter\n12\n34", emu.getScreen().getTranscriptText());
+    }
+
+    @Test
+    public void bug017_csiOver32Params_discardsExcessWithoutCorruptingParam32OrSubParams() {
+        // 1. 33 semicolon-separated SGR params: param 32 is 3 (italic), param 33 is 1 (discarded).
+        //    Must not merge into 31 (red foreground).
+        TerminalEmulator sgrEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(sgrEmu, "\u001b[" + "0;".repeat(31) + "3;1mX");
+        long styleX = sgrEmu.getScreen().getStyleAt(0, 0);
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(styleX));
+        assertEquals(TextStyle.CHARACTER_ATTRIBUTE_ITALIC, TextStyle.decodeEffect(styleX));
+
+        // 2. Colon sub-parameter overflow on 33rd slot must neither merge into mArgs[31] nor wrap
+        //    bit shift (1 << 32 == 1) onto bit 0 and suppress mArgs[0].
+        TerminalEmulator colonEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(colonEmu, "\u001b[1;" + "23;".repeat(30) + "3:1mY");
+        long styleY = colonEmu.getScreen().getStyleAt(0, 0);
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, TextStyle.decodeForeColor(styleY));
+        assertEquals(TextStyle.CHARACTER_ATTRIBUTE_BOLD | TextStyle.CHARACTER_ATTRIBUTE_ITALIC,
+            TextStyle.decodeEffect(styleY));
+
+        // 3. DECSET with >32 params: param 32 is 1 (DECCKM), param 33 is 000 (discarded, not merged to 1000).
+        TerminalEmulator decsetEmu = new TerminalEmulator(new RecordingOutput(), 40, 4, 100, new RecordingClient());
+        feed(decsetEmu, "\u001b[?" + "0;".repeat(31) + "1;000h");
+        assertTrue("32nd DECSET param (1 = DECCKM) must be applied", decsetEmu.isCursorKeysApplicationMode());
+        assertFalse("Excess 33rd DECSET param must not merge into 1000 (mouse tracking)",
+            decsetEmu.isMouseTrackingActive());
+    }
 }

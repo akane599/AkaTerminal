@@ -5,8 +5,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -47,6 +48,8 @@ data class SftpTransferState(
  */
 class SftpOverwritePrompt internal constructor(
     val hostId: String,
+    val hostTitle: String,
+    val remoteDir: String,
     val names: List<String>,
     val canSkip: Boolean,
 ) {
@@ -104,7 +107,7 @@ class SftpTransferManager internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val beginTransfer: () -> Unit = {},
     private val endTransfer: () -> Unit = {},
-    private val isOverwriteAllowed: () -> Boolean = { true },
+    private val isTransferAllowed: VaultAccessGate = VaultAccessGate { true },
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
     private val progressIntervalMs: Long = PROGRESS_INTERVAL_MS,
 ) {
@@ -112,13 +115,13 @@ class SftpTransferManager internal constructor(
         scope: CoroutineScope,
         beginTransfer: () -> Unit,
         endTransfer: () -> Unit,
-        isOverwriteAllowed: () -> Boolean = { true },
+        isTransferAllowed: VaultAccessGate = VaultAccessGate { true },
     ) : this(
         scope = scope,
         ioDispatcher = Dispatchers.IO,
         beginTransfer = beginTransfer,
         endTransfer = endTransfer,
-        isOverwriteAllowed = isOverwriteAllowed,
+        isTransferAllowed = isTransferAllowed,
     )
 
     private val _transferState = MutableStateFlow<SftpTransferState?>(null)
@@ -135,8 +138,7 @@ class SftpTransferManager internal constructor(
     private var activeJob: Job? = null
     private var activeUploadDir: String? = null
 
-    /** Transfers have a session of their own, so browsing never waits for them. */
-    @Volatile
+    /** Transfers have a session of their own, so browsing never waits for them. Guarded by [lock]. */
     private var activeSession: SftpSession? = null
 
     fun download(
@@ -180,8 +182,11 @@ class SftpTransferManager internal constructor(
             var isWritten = false
             var isComplete = false
             try {
-                trackActiveTransfer {
-                    withTransferSession(openSession) { session ->
+                withTransferSession(transferId, openSession) { session ->
+                    if (!isTransferAllowed.isVaultAccessible()) {
+                        throw CancellationException("Transfer cancelled: vault locked")
+                    }
+                    trackActiveTransfer {
                         openOutput().use { output ->
                             isWritten = true
                             session.download(remotePath, output, reporter::report)
@@ -236,16 +241,19 @@ class SftpTransferManager internal constructor(
         uploadDir = dir,
     ) { transferId ->
         val reporter = ProgressReporter(transferId)
-        withTransferSession(openSession) { session ->
+        withTransferSession(transferId, openSession) { session ->
             val files = withUniqueNames(resolveSources())
-            val existing = session.list(dir, showHidden = true).mapTo(HashSet()) { it.name }
+            val existing = session.existingNames(dir, files.map { it.name })
             val taken = files.filter { it.name in existing }
-            val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, taken, files)) {
+            val chosen = if (taken.isEmpty() || askToReplace(transferId, hostId, hostTitle, dir, taken, files)) {
                 files
             } else {
                 files - taken.toSet()
             }
             if (chosen.isEmpty()) return@withTransferSession "Nothing uploaded"
+            if (!isTransferAllowed.isVaultAccessible()) {
+                throw CancellationException("Transfer cancelled: vault locked")
+            }
             trackActiveTransfer {
                 chosen.forEachIndexed { index, file ->
                     reporter.reset()
@@ -295,6 +303,7 @@ class SftpTransferManager internal constructor(
         val current: SftpTransferState
         val jobToCancel: Job?
         val promptToCancel: SftpOverwritePrompt?
+        val sessionToClose: SftpSession?
         val uploadDir: String?
         synchronized(lock) {
             val state = _transferState.value ?: return false
@@ -305,12 +314,14 @@ class SftpTransferManager internal constructor(
             jobToCancel = activeJob
             promptToCancel = _overwritePrompt.value
             _overwritePrompt.value = null
+            sessionToClose = activeSession
+            activeSession = null
             uploadDir = activeUploadDir
         }
         promptToCancel?.answer?.cancel()
         jobToCancel?.cancel()
         // Cancelling alone waits for the next chunk, which a dead connection never delivers.
-        activeSession?.closeAfterCancelling()
+        sessionToClose?.closeAfterCancelling()
         _events.tryEmit(
             SftpTransferEvent.Cancelled(
                 hostId = current.hostId,
@@ -334,6 +345,15 @@ class SftpTransferManager internal constructor(
         val transferId: Long
         val job: Job
         synchronized(lock) {
+            if (!isTransferAllowed.isVaultAccessible()) {
+                _events.tryEmit(
+                    SftpTransferEvent.Rejected(
+                        hostId = initial.hostId,
+                        message = "Unlock the vault to transfer files",
+                    ),
+                )
+                return false
+            }
             if (_transferState.value != null) {
                 _events.tryEmit(
                     SftpTransferEvent.Rejected(
@@ -349,27 +369,47 @@ class SftpTransferManager internal constructor(
             job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                 try {
                     val message = work(transferId)
-                    _events.tryEmit(
-                        SftpTransferEvent.Completed(
-                            hostId = initial.hostId,
-                            isUpload = initial.isUpload,
-                            uploadDir = uploadDir,
-                            message = message,
-                        ),
-                    )
+                    val shouldEmitCompleted = synchronized(lock) {
+                        if (activeTransferId == transferId && _transferState.value?.isCancelling != true) {
+                            clearActiveTransferLocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldEmitCompleted) {
+                        _events.tryEmit(
+                            SftpTransferEvent.Completed(
+                                hostId = initial.hostId,
+                                isUpload = initial.isUpload,
+                                uploadDir = uploadDir,
+                                message = message,
+                            ),
+                        )
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     // Cancelling closes the session, which can come out as a failure too.
                     ensureActive()
-                    _events.tryEmit(
-                        SftpTransferEvent.Failed(
-                            hostId = initial.hostId,
-                            isUpload = initial.isUpload,
-                            uploadDir = uploadDir,
-                            message = e.readable(),
-                        ),
-                    )
+                    val shouldEmitFailed = synchronized(lock) {
+                        if (activeTransferId == transferId && _transferState.value?.isCancelling != true) {
+                            clearActiveTransferLocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldEmitFailed) {
+                        _events.tryEmit(
+                            SftpTransferEvent.Failed(
+                                hostId = initial.hostId,
+                                isUpload = initial.isUpload,
+                                uploadDir = uploadDir,
+                                message = e.readable(),
+                            ),
+                        )
+                    }
                 }
             }
             activeJob = job
@@ -377,15 +417,20 @@ class SftpTransferManager internal constructor(
         job.invokeOnCompletion {
             synchronized(lock) {
                 if (activeTransferId == transferId) {
-                    _transferState.value = null
-                    _overwritePrompt.value = null
-                    activeJob = null
-                    activeUploadDir = null
+                    clearActiveTransferLocked()
                 }
             }
         }
         job.start()
         return true
+    }
+
+    private fun clearActiveTransferLocked() {
+        _transferState.value = null
+        _overwritePrompt.value = null
+        activeJob = null
+        activeUploadDir = null
+        activeSession = null
     }
 
     /** Counts only actual I/O against the active transfer refcount, never interactive prompts. */
@@ -399,16 +444,26 @@ class SftpTransferManager internal constructor(
     }
 
     private suspend fun <T> withTransferSession(
+        transferId: Long,
         openSession: suspend () -> SftpSession,
         work: suspend (SftpSession) -> T,
     ): T = openSession().use { opened ->
-        activeSession = opened
+        synchronized(lock) {
+            if (activeTransferId != transferId || _transferState.value?.isCancelling == true) {
+                throw CancellationException("Transfer cancelled")
+            }
+            activeSession = opened
+        }
         try {
             // [cancelTransfer] either saw the session, or is seen here.
             currentCoroutineContext().ensureActive()
             work(opened)
         } finally {
-            activeSession = null
+            synchronized(lock) {
+                if (activeTransferId == transferId && activeSession === opened) {
+                    activeSession = null
+                }
+            }
         }
     }
 
@@ -437,16 +492,23 @@ class SftpTransferManager internal constructor(
     private suspend fun askToReplace(
         transferId: Long,
         hostId: String,
+        hostTitle: String,
+        remoteDir: String,
         taken: List<SftpUploadSource>,
         all: List<SftpUploadSource>,
     ): Boolean {
         val prompt = SftpOverwritePrompt(
             hostId = hostId,
+            hostTitle = hostTitle,
+            remoteDir = SftpPaths.normalize(remoteDir),
             names = taken.map { it.name },
             canSkip = taken.size < all.size,
         )
         synchronized(lock) {
-            if (activeTransferId != transferId || _transferState.value?.isCancelling == true || !isOverwriteAllowed()) {
+            if (activeTransferId != transferId ||
+                _transferState.value?.isCancelling == true ||
+                !isTransferAllowed.isVaultAccessible()
+            ) {
                 throw CancellationException("Overwrite prompt cancelled")
             }
             _overwritePrompt.value = prompt
@@ -498,22 +560,10 @@ class SftpTransferManager internal constructor(
     }
 
     private fun describe(resolver: ContentResolver, uri: Uri): SftpUploadSource {
-        var name: String? = null
-        var size = -1L
-        runCatching {
-            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-            resolver.query(uri, columns, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameColumn >= 0) name = cursor.getString(nameColumn)
-                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
-                }
-            }
-        }
+        val meta = SafFileHelper.queryDisplayNameAndSize(resolver, uri)
         // The name comes from another app: it must not lead out of the folder.
-        val safeName = sanitizeSftpUploadName(name, uri.lastPathSegment)
-        return SftpUploadSource(uri, safeName, size)
+        val safeName = sanitizeSftpUploadName(meta.displayName, uri.lastPathSegment)
+        return SftpUploadSource(uri, safeName, meta.sizeBytes)
     }
 
     private companion object {
@@ -522,10 +572,8 @@ class SftpTransferManager internal constructor(
 }
 
 internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String {
-    val raw = (displayName ?: lastPathSegment).orEmpty()
-    if ('\u0000' in raw) return "upload"
-    val safeName = raw.substringAfterLast('/').substringAfterLast('\\')
-    return safeName.takeIf { sftpNameProblem(it) == null } ?: "upload"
+    val safeName = SafFileHelper.sanitizeDisplayName(displayName ?: lastPathSegment)
+    return safeName?.takeIf { sftpNameProblem(it) == null } ?: "upload"
 }
 
 /** Why [name] can't be the name of a file, or null if it can. */
@@ -533,6 +581,7 @@ internal fun sftpNameProblem(name: String): String? = when {
     name.isBlank() -> "Enter a name"
     '/' in name || '\\' in name -> "A name can't contain / or \\"
     '\u0000' in name -> "A name can't contain NUL"
+    SafFileHelper.containsDisallowedNameChars(name) -> "A name can't contain control characters"
     name == "." || name == ".." -> "This name is reserved"
     else -> null
 }

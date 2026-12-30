@@ -71,12 +71,17 @@ internal class JschSftpChannel(
     }
 
     private fun connected(): ChannelSftp {
-        channel?.takeIf { it.isConnected }?.let { return it }
-        val opened = try {
-            lease.session.openChannel("sftp") as? ChannelSftp
-        } catch (e: JSchException) {
-            throw IOException(e.message, e)
-        } ?: throw IOException("Couldn't open an SFTP channel")
+        if (isClosed) throw IOException("The SFTP session is closed")
+        channel?.takeIf { it.isConnected }?.let { existing ->
+            if (isClosed) throw IOException("The SFTP session is closed")
+            return existing
+        }
+        val opened = lease.openChannel("sftp") as? ChannelSftp
+            ?: throw IOException("Couldn't open an SFTP channel")
+        if (isClosed) {
+            opened.disconnect()
+            throw IOException("The SFTP session is closed")
+        }
         try {
             opened.connect(connectTimeoutMs)
         } catch (e: JSchException) {
@@ -93,8 +98,9 @@ internal class JschSftpChannel(
     }
 
     private fun discard() {
-        channel?.disconnect()
+        val current = channel
         channel = null
+        current?.disconnect()
     }
 
     private inline fun <T> call(path: String, operation: (ChannelSftp) -> T): T {

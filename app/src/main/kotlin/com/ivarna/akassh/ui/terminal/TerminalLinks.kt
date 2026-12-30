@@ -10,12 +10,20 @@ package com.ivarna.akassh.ui.terminal
  */
 object TerminalLinks {
 
-    private val CANDIDATE = Regex("""(?i)(?:https?://|www\.)[^\s<>"'`|\u2500-\u257F]+""")
+    /**
+     * Upper bound on accepted web URI length (normalized with `https://`). Well below Android's
+     * ~1 MB Binder transaction limit so opening or displaying a link cannot crash or stall the UI.
+     */
+    internal const val MAX_URI_LENGTH = 8_192
+
+    private val CANDIDATE = Regex("""(?i)(?:https?://|www\.)[^\s\p{Z}\p{Cc}\p{Cf}<>"'`|\u2500-\u257F]+""")
     private val TRAILING_PUNCTUATION = ".,;:!?"
-    private val CLOSERS = mapOf(')' to '(', ']' to '[', '}' to '{')
 
     /** First link in [text] (e.g. the word under a tap), or null. */
-    fun urlIn(text: String): String? = findAll(text).firstOrNull()
+    fun urlIn(text: String): String? =
+        CANDIDATE.findAll(text)
+            .mapNotNull { clean(it.value) }
+            .firstOrNull()
 
     /** Every distinct link in [text], in order of first appearance. */
     fun findAll(text: String): List<String> =
@@ -23,6 +31,23 @@ object TerminalLinks {
             .mapNotNull { clean(it.value) }
             .distinct()
             .toList()
+
+    /** Up to [limit] most recent distinct links in [text], newest first. */
+    fun findRecent(text: String, limit: Int): List<String> {
+        if (limit <= 0) return emptyList()
+        val recent = LinkedHashSet<String>(minOf(limit + 1, 256))
+        for (match in CANDIDATE.findAll(text)) {
+            val url = clean(match.value) ?: continue
+            recent.remove(url)
+            recent.add(url)
+            if (recent.size > limit) {
+                val oldest = recent.iterator()
+                oldest.next()
+                oldest.remove()
+            }
+        }
+        return recent.toList().asReversed()
+    }
 
     /**
      * The URI to hand to the browser: bare `www.` links get `https://`, and the scheme is
@@ -35,17 +60,60 @@ object TerminalLinks {
         else -> url
     }
 
+    /**
+     * True if [text] contains any ASCII/Unicode whitespace (`\p{Z}`), control (`\p{Cc}`), or
+     * format/BiDi (`\p{Cf}`, including supplementary tags) code point disallowed in web URIs.
+     */
+    internal fun hasDisallowedUriCodePoint(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp <= 0x20 || cp == 0x7F ||
+                Character.isISOControl(cp) ||
+                Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                Character.getType(cp) == Character.FORMAT.toInt()
+            ) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
     internal fun clean(candidate: String): String? {
-        var s = candidate
-        while (s.isNotEmpty()) {
-            val last = s.last()
-            val opener = CLOSERS[last]
-            s = when {
-                last in TRAILING_PUNCTUATION -> s.dropLast(1)
-                opener != null && s.count { it == last } > s.count { it == opener } -> s.dropLast(1)
+        var end = candidate.length
+        var parens = 0
+        var brackets = 0
+        var braces = 0
+        for (i in 0 until end) {
+            when (candidate[i]) {
+                '(' -> parens++
+                ')' -> parens--
+                '[' -> brackets++
+                ']' -> brackets--
+                '{' -> braces++
+                '}' -> braces--
+            }
+        }
+        while (end > 0) {
+            when (candidate[end - 1]) {
+                in TRAILING_PUNCTUATION -> end--
+                ')' -> if (parens < 0) { parens++; end-- } else break
+                ']' -> if (brackets < 0) { brackets++; end-- } else break
+                '}' -> if (braces < 0) { braces++; end-- } else break
                 else -> break
             }
         }
+        if (end == 0) return null
+        val maxRawLength = if (candidate.startsWith("www.", ignoreCase = true)) {
+            MAX_URI_LENGTH - "https://".length
+        } else {
+            MAX_URI_LENGTH
+        }
+        if (end > maxRawLength) return null
+        val s = if (end == candidate.length) candidate else candidate.substring(0, end)
+        if (hasDisallowedUriCodePoint(s)) return null
         return s.takeIf(::hasHost)
     }
 

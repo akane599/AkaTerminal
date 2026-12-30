@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -37,11 +38,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.service.AppExit
+import com.ivarna.akassh.core.service.ConnectionService
 import com.ivarna.akassh.core.service.LaunchTargets
 import com.ivarna.akassh.core.terminal.OpenSessionResult
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
@@ -53,6 +57,7 @@ import com.ivarna.akassh.ui.screens.HostsScreen
 import com.ivarna.akassh.ui.screens.KeysScreen
 import com.ivarna.akassh.ui.screens.KnownHostsScreen
 import com.ivarna.akassh.ui.screens.SettingsScreen
+import com.ivarna.akassh.ui.screens.SftpOverwriteDialog
 import com.ivarna.akassh.ui.screens.SftpScreen
 import com.ivarna.akassh.ui.screens.TerminalScreen
 import com.ivarna.akassh.ui.screens.TerminalSettingsScreen
@@ -62,7 +67,11 @@ import com.ivarna.akassh.ui.screens.authenticateWithDeviceCredential
 import com.ivarna.akassh.ui.theme.AkaSshTheme
 import com.ivarna.akassh.ui.theme.AkaTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 internal enum class AppScreen {
@@ -118,6 +127,23 @@ class MainActivity : FragmentActivity() {
                     unlockErrorFlow = unlockErrorFlow,
                     onRequestUnlock = { triggerUnlock(auto = false) },
                     onAppLockChanged = ::updateSecureFlag,
+                    onAuthenticateDisableAppLock = { onSuccess, onError ->
+                        authenticateWithDeviceCredential(
+                            activity = this,
+                            title = "Disable app lock",
+                            subtitle = "Confirm your identity to turn off lock and screenshot protection",
+                            onSuccess = {
+                                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                                    !AppRuntime.vaultAccessGate.isVaultAccessible()
+                                ) {
+                                    onError("")
+                                    return@authenticateWithDeviceCredential
+                                }
+                                onSuccess()
+                            },
+                            onError = onError,
+                        )
+                    },
                 )
             }
         }
@@ -162,7 +188,12 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun routeLaunchIntent(intent: Intent?) {
-        val page = LaunchTargets.pageFor(intent?.getStringExtra(LaunchTargets.EXTRA_TARGET_PAGE))
+        val target = try {
+            intent?.getStringExtra(LaunchTargets.EXTRA_TARGET_PAGE)
+        } catch (_: RuntimeException) {
+            null
+        }
+        val page = LaunchTargets.pageFor(target)
         externalNavigation.value = when (page) {
             LaunchTargets.Page.TERMINAL -> AppScreen.TERMINAL
             LaunchTargets.Page.HOSTS -> AppScreen.HOSTS
@@ -189,6 +220,9 @@ class MainActivity : FragmentActivity() {
             onSuccess = {
                 biometricPromptInFlight = false
                 unlockErrorFlow.value = null
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    return@authenticateWithDeviceCredential
+                }
                 autoLock.onAuthenticated()
                 lifecycleScope.launch { vault.unlock() }
             },
@@ -214,6 +248,7 @@ private fun AkaSshRoot(
     unlockErrorFlow: MutableStateFlow<String?>,
     onRequestUnlock: () -> Unit,
     onAppLockChanged: () -> Unit,
+    onAuthenticateDisableAppLock: (onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit,
 ) {
     val vault = AppRuntime.vault
     val sessions = AppRuntime.sessions
@@ -226,8 +261,12 @@ private fun AkaSshRoot(
     val isUnlockDue by AppRuntime.vaultAutoLock.isUnlockDue.collectAsState()
     val unlockError by unlockErrorFlow.collectAsState()
     val pendingPrompt by interactionBridge.pendingPrompt.collectAsState()
-    val openSessions by sessions.sessions.collectAsState()
+    val pendingOverwrite by sftpTransfers.overwritePrompt.collectAsState()
+    val activeSessionCount by remember(sessions) {
+        sessions.sessions.map { it.size }.distinctUntilChanged()
+    }.collectAsState(initial = sessions.sessionCount)
     val activeTunnels by tunnels.activeTunnels.collectAsState()
+    val wakeLockHeld by TerminalWakeLock.held.collectAsState()
     val externalScreen by externalNavigation.collectAsState()
     val currentSftpQuickHost by sftpQuickHost.collectAsState()
     val scope = rememberCoroutineScope()
@@ -351,40 +390,28 @@ private fun AkaSshRoot(
                             hosts = data.hosts,
                             keys = data.keys,
                             tunnels = data.tunnels,
-                            activeSessionCount = openSessions.size,
+                            activeSessionCount = activeSessionCount,
                             onConnectHost = { host -> openSessionAndGo(host) },
                             onQuickConnect = { quick -> openSessionAndGo(quick) },
                             onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },
                             onOpenActiveTerminal = { currentScreen = AppScreen.TERMINAL },
-                            onSaveHost = { host ->
-                                scope.launch {
-                                    runCatching { vault.upsertHost(host) }
-                                        .onFailure { toast(it.message ?: "Couldn't save host") }
-                                }
-                            },
+                            onSaveHost = { host -> vault.upsertHost(host) },
                             onSaveAndConnect = { host ->
-                                scope.launch {
-                                    // Saved first: the session looks the host up in the vault.
-                                    runCatching { vault.upsertHost(host) }
-                                        .onSuccess { openSessionAndGo(host) }
-                                        .onFailure { toast(it.message ?: "Couldn't save host") }
-                                }
+                                // Saved first: the session looks the host up in the vault.
+                                vault.upsertHost(host)
+                                openSessionAndGo(host)
                             },
                             onDeleteHost = { hostId ->
-                                scope.launch {
-                                    tunnels.stopTunnelsForHost(hostId)
-                                    runCatching { vault.deleteHost(hostId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete host") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete host",
+                                    onError = { toast(it) },
+                                ) {
+                                    deleteHostAndStopTunnels(vault, hostId) { tunnels.stopTunnelsForHost(it) }
                                 }
                             },
                             onImportConfig = { importedHosts, importedTunnels ->
-                                scope.launch {
-                                    runCatching { vault.importHostsAndTunnels(importedHosts, importedTunnels) }
-                                        .onSuccess {
-                                            toast("Imported ${importedHosts.size} host(s)")
-                                        }
-                                        .onFailure { toast(it.message ?: "Import failed") }
-                                }
+                                vault.importHostsAndTunnels(importedHosts, importedTunnels)
+                                toast("Imported ${importedHosts.size} host(s)")
                             },
                             modifier = tabModifier,
                         )
@@ -408,17 +435,13 @@ private fun AkaSshRoot(
                                 scope.launch { tunnels.stopTunnel(ruleId) }
                             },
                             onStopAll = { AppRuntime.stopAllTunnels() },
-                            onSaveRule = { rule ->
-                                scope.launch {
-                                    runCatching { vault.upsertTunnel(rule) }
-                                        .onFailure { toast(it.message ?: "Couldn't save tunnel") }
-                                }
-                            },
+                            onSaveRule = { rule -> vault.upsertTunnel(rule) },
                             onDeleteRule = { ruleId ->
-                                scope.launch {
-                                    tunnels.stopTunnel(ruleId)
-                                    runCatching { vault.deleteTunnel(ruleId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete tunnel") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete tunnel",
+                                    onError = { toast(it) },
+                                ) {
+                                    deleteTunnelAndStop(vault, ruleId) { tunnels.stopTunnel(it) }
                                 }
                             },
                             modifier = tabModifier,
@@ -428,9 +451,11 @@ private fun AkaSshRoot(
                             keys = data.keys,
                             onUpsertKey = { record -> vault.upsertKey(record) },
                             onDeleteKey = { keyId ->
-                                scope.launch {
-                                    runCatching { vault.deleteKey(keyId) }
-                                        .onFailure { toast(it.message ?: "Couldn't delete key") }
+                                scope.launchVaultMutation(
+                                    fallbackError = "Couldn't delete key",
+                                    onError = { toast(it) },
+                                ) {
+                                    vault.deleteKey(keyId)
                                 }
                             },
                             modifier = tabModifier,
@@ -442,6 +467,7 @@ private fun AkaSshRoot(
                             onOpenKnownHosts = { currentScreen = AppScreen.SETTINGS_KNOWN_HOSTS },
                             onBatteryPolicyChanged = { AppRuntime.powerMonitor.reapplyPreferences() },
                             onAppLockChanged = onAppLockChanged,
+                            onAuthenticateDisableAppLock = onAuthenticateDisableAppLock,
                             onBack = null,
                             modifier = tabModifier,
                         )
@@ -453,6 +479,8 @@ private fun AkaSshRoot(
                 when (currentScreen) {
                     AppScreen.TERMINAL -> TerminalScreen(
                         sessionRegistry = sessions,
+                        wakeLockHeld = wakeLockHeld,
+                        onToggleWakeLock = { ConnectionService.toggleWakeLock(activity) },
                         onOpenHosts = { currentScreen = AppScreen.HOSTS },
                         onOpenSftp = { host -> openSftpFor(host, AppScreen.TERMINAL) },
                         onOpenTunnels = { currentScreen = AppScreen.TUNNELS },
@@ -469,11 +497,12 @@ private fun AkaSshRoot(
                             SftpScreen(
                                 host = resolvedHost,
                                 sftpRepository = sftp,
-                                vault = vault,
+                                hostLookup = vault,
                                 interaction = interactionBridge,
                                 connectOptions = AppRuntime::connectOptions,
-                                onBack = { closeSftp() },
                                 transferManager = sftpTransfers,
+                                onBack = { closeSftp() },
+                                vaultAccessGate = AppRuntime.vaultAccessGate,
                                 isCovered = isCovered,
                             )
                         }
@@ -481,14 +510,17 @@ private fun AkaSshRoot(
 
                     AppScreen.SETTINGS_TERMINAL -> TerminalSettingsScreen(
                         onBack = { currentScreen = AppScreen.SETTINGS },
+                        vaultAccessGate = AppRuntime.vaultAccessGate,
                     )
 
                     AppScreen.SETTINGS_KNOWN_HOSTS -> KnownHostsScreen(
                         entries = data.knownHosts,
                         onRemove = { hostKeyId, algorithm ->
-                            scope.launch {
-                                runCatching { vault.remove(hostKeyId, algorithm) }
-                                    .onFailure { toast(it.message ?: "Couldn't remove host key") }
+                            scope.launchVaultMutation(
+                                fallbackError = "Couldn't remove host key",
+                                onError = { toast(it) },
+                            ) {
+                                vault.remove(hostKeyId, algorithm)
                             }
                         },
                         onClearAll = {
@@ -506,6 +538,16 @@ private fun AkaSshRoot(
             // Global TOFU / MITM / Password / Passphrase / 2FA prompt host above every screen. Not while
             // locked or covered: whoever holds the phone could trust a host key.
             SshPromptHost(prompt = pendingPrompt)
+            // Global SFTP overwrite confirmation above every screen so navigating away from SftpScreen
+            // while preparing never orphans the prompt or obscures which host it targets.
+            pendingOverwrite?.let { prompt ->
+                SftpOverwriteDialog(
+                    prompt = prompt,
+                    onReplace = { sftpTransfers.respondToOverwrite(replace = true) },
+                    onSkip = { sftpTransfers.respondToOverwrite(replace = false) },
+                    onCancel = { sftpTransfers.cancelTransfer() },
+                )
+            }
         }
     }
 }
@@ -577,15 +619,49 @@ internal fun clearSftpQuickHostIfLocked(
     }
 }
 
-internal suspend fun clearAllKnownHosts(
-    vault: VaultRepository,
-    onError: (String) -> Unit,
+internal suspend inline fun runVaultMutation(
+    fallbackError: String,
+    crossinline onError: (String) -> Unit,
+    crossinline block: suspend () -> Unit,
 ) {
     try {
-        vault.clearKnownHosts()
+        block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        onError(e.message ?: "Couldn't clear known hosts")
+        onError(e.message?.takeIf { it.isNotBlank() } ?: fallbackError)
     }
+}
+
+internal inline fun CoroutineScope.launchVaultMutation(
+    fallbackError: String,
+    crossinline onError: (String) -> Unit,
+    crossinline block: suspend () -> Unit,
+): Job = launch {
+    runVaultMutation(fallbackError, onError, block)
+}
+
+internal suspend fun deleteHostAndStopTunnels(
+    vault: VaultRepository,
+    hostId: String,
+    stopTunnelsForHost: suspend (String) -> Unit,
+) {
+    vault.deleteHost(hostId)
+    stopTunnelsForHost(hostId)
+}
+
+internal suspend fun deleteTunnelAndStop(
+    vault: VaultRepository,
+    ruleId: String,
+    stopTunnel: suspend (String) -> Unit,
+) {
+    vault.deleteTunnel(ruleId)
+    stopTunnel(ruleId)
+}
+
+internal suspend fun clearAllKnownHosts(
+    vault: VaultRepository,
+    onError: (String) -> Unit,
+) = runVaultMutation("Couldn't clear known hosts", onError) {
+    vault.clearKnownHosts()
 }

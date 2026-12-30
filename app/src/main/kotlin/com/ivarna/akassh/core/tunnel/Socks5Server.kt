@@ -18,6 +18,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** A TCP connection made from the far end of the tunnel. */
 interface DirectTcpStream : Closeable {
@@ -68,16 +69,24 @@ class Socks5Server internal constructor(
 
     val boundPort: Int = serverSocket.localPort
 
-    // Every client blocks two threads for as long as it is connected. A limited view of the IO
-    // dispatcher brings its own threads, so a busy browser can't starve the rest of the app.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2 * maxClients + 1))
+    // Every client blocks two threads for as long as it is connected. All Socks5Server instances
+    // share one bounded IO view so concurrent -D tunnels cannot multiply thread usage or starve
+    // the rest of the app.
+    private val scope = CoroutineScope(SupervisorJob() + sharedDispatcher)
 
     /** Guards itself and [isClosed]. */
     private val clients = HashSet<Client>()
     private var isClosed = false
 
     init {
-        scope.launch { acceptClients() }
+        val releaseServer = acquireSharedServer()
+        scope.launch {
+            try {
+                acceptClients()
+            } finally {
+                releaseServer()
+            }
+        }.invokeOnCompletion { releaseServer() }
     }
 
     /** Stops listening and drops every connection. */
@@ -102,8 +111,14 @@ class Socks5Server internal constructor(
                 continue
             }
             val client = Client(socket)
-            val isAccepted = synchronized(clients) { !isClosed && clients.size < maxClients && clients.add(client) }
-            if (!isAccepted) {
+            val releaseShared = synchronized(clients) {
+                if (!isClosed && clients.size < maxClients) {
+                    tryAcquireSharedClient()?.also { clients.add(client) }
+                } else {
+                    null
+                }
+            }
+            if (releaseShared == null) {
                 client.close()
                 continue
             }
@@ -115,14 +130,16 @@ class Socks5Server internal constructor(
                 } finally {
                     client.close()
                     synchronized(clients) { clients.remove(client) }
+                    releaseShared()
                 }
-            }
+            }.invokeOnCompletion { releaseShared() }
         }
     }
 
     private suspend fun serve(client: Client) {
         val socket = client.socket
         socket.tcpNoDelay = true
+        socket.keepAlive = true
         // Not buffered: a client may send its first data right behind the request.
         val rawInput = socket.getInputStream()
         val deadlineNanos = System.nanoTime() + handshakeTimeoutMs.toLong() * 1_000_000L
@@ -256,10 +273,39 @@ class Socks5Server internal constructor(
 
     private companion object {
         const val BACKLOG = 50
-        const val MAX_CLIENTS = 128
+        const val MAX_CLIENTS = 64
+        const val MAX_SHARED_THREADS = 2 * MAX_CLIENTS + 1
         const val BUFFER_BYTES = 8 * 1024
         const val HANDSHAKE_TIMEOUT_MS = 15_000
         const val ACCEPT_RETRY_MS = 200L
+
+        private val sharedDispatcher = Dispatchers.IO.limitedParallelism(MAX_SHARED_THREADS)
+        private val sharedPoolLock = Any()
+        private var sharedServers = 0
+        private var sharedClients = 0
+
+        private fun acquireSharedServer(): () -> Unit {
+            synchronized(sharedPoolLock) { sharedServers++ }
+            val released = AtomicBoolean(false)
+            return {
+                if (released.compareAndSet(false, true)) {
+                    synchronized(sharedPoolLock) { sharedServers-- }
+                }
+            }
+        }
+
+        private fun tryAcquireSharedClient(): (() -> Unit)? {
+            synchronized(sharedPoolLock) {
+                if (sharedServers + 2 * (sharedClients + 1) > MAX_SHARED_THREADS) return null
+                sharedClients++
+            }
+            val released = AtomicBoolean(false)
+            return {
+                if (released.compareAndSet(false, true)) {
+                    synchronized(sharedPoolLock) { sharedClients-- }
+                }
+            }
+        }
 
         const val VERSION = 5
         const val NO_AUTHENTICATION: Byte = 0

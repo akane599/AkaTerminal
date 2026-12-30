@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * A terminal session: a {@link TerminalTransport} (an SSH channel, a Mosh connection) coupled to a
@@ -30,6 +31,10 @@ public final class TerminalSession extends TerminalOutput {
 
     private static final int QUEUE_SIZE = 16384;
     private static final int CHUNK_SIZE = 4096;
+    /** Bytes fed to {@link TerminalEmulator#append} between main-thread budget checks. */
+    static final int DRAIN_SLICE_BYTES = 1024;
+    /** Per-message main-thread time budget before yielding to the looper (8 ms). */
+    static final long DEFAULT_DRAIN_BUDGET_NS = 8_000_000L;
     /** With this much input waiting the connection is stalled, and more typing is dropped. */
     private static final int INPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -53,6 +58,9 @@ public final class TerminalSession extends TerminalOutput {
     private final byte[] mUtf8InputBuffer = new byte[5];
     /** Main thread only. As large as the queue, so one message always empties it. */
     private final byte[] mReceiveBuffer = new byte[QUEUE_SIZE];
+    /** Main thread only. Current unread range within {@link #mReceiveBuffer}. */
+    private int mReceiveOffset;
+    private int mReceiveLength;
 
     /** Callback which gets notified when a session finishes or changes title. */
     TerminalSessionClient mClient;
@@ -60,6 +68,8 @@ public final class TerminalSession extends TerminalOutput {
     private final TerminalTransport mTransport;
     private final Integer mTranscriptRows;
     private final MainThread mMainThreadHandler;
+    private final LongSupplier mNanoTime;
+    private final long mDrainBudgetNs;
 
     /** Whether the transport was started (it is not until the size is known). */
     private volatile boolean mStarted;
@@ -82,15 +92,23 @@ public final class TerminalSession extends TerminalOutput {
     private PtySizeCoalescer mPtySize;
 
     public TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client) {
-        this(transport, transcriptRows, client, null);
+        this(transport, transcriptRows, client, null, System::nanoTime, DEFAULT_DRAIN_BUDGET_NS);
     }
 
     /** For tests: {@code mainThread} stands in for the main looper (null uses the looper). */
     TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client, MainThread mainThread) {
+        this(transport, transcriptRows, client, mainThread, System::nanoTime, DEFAULT_DRAIN_BUDGET_NS);
+    }
+
+    /** For tests: overrides the clock and per-message main-thread drain budget. */
+    TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client,
+                    MainThread mainThread, LongSupplier nanoTime, long drainBudgetNs) {
         this.mTransport = transport;
         this.mTranscriptRows = transcriptRows;
         this.mClient = client;
         this.mMainThreadHandler = mainThread != null ? mainThread : new MainThreadHandler();
+        this.mNanoTime = nanoTime != null ? nanoTime : System::nanoTime;
+        this.mDrainBudgetNs = drainBudgetNs;
     }
 
     /**
@@ -304,6 +322,8 @@ public final class TerminalSession extends TerminalOutput {
     void cleanupResources(int exitStatus) {
         mExitStatus = exitStatus;
         mRunning = false;
+        mReceiveOffset = 0;
+        mReceiveLength = 0;
 
         if (mPtySize != null) mPtySize.cancel();
 
@@ -358,26 +378,74 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Runs on the main thread for every message sent through {@link #mMainThreadHandler}. */
     void handleMessage(int what, int exitCode, String reason) {
-        boolean received = drainOutput();
+        if (!mRunning) return;
         if (what == MSG_PROCESS_EXITED) {
-            // Output queued by another thread whose own message is still behind this one.
-            while (received) received = drainOutput();
+            boolean morePending = drainOutput(true);
+            if (morePending) {
+                mMainThreadHandler.send(MSG_PROCESS_EXITED, exitCode, reason);
+                return;
+            }
             cleanupResources(exitCode);
             if (mEmulator != null) {
+                mEmulator.abortPendingEscapeForStatusMessage();
                 byte[] message = exitMessage(exitCode, reason).getBytes(StandardCharsets.UTF_8);
                 mEmulator.append(message, message.length);
                 notifyScreenUpdate();
             }
             mClient.onSessionFinished(this);
+        } else {
+            boolean morePending = drainOutput(false);
+            if (morePending) {
+                mMainThreadHandler.send(MSG_NEW_INPUT, 0, null);
+            }
         }
     }
 
-    private boolean drainOutput() {
-        int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
-        if (bytesRead <= 0) return false;
-        mEmulator.append(mReceiveBuffer, bytesRead);
-        notifyScreenUpdate();
-        return true;
+    /**
+     * Drains queued remote output into the emulator within {@link #mDrainBudgetNs}.
+     *
+     * @param drainUntilQueueEmpty when true (exit path), keeps reading from the queue until empty
+     *                             or the time budget is exceeded.
+     * @return true if unread output remains and the caller must yield and re-post.
+     */
+    private boolean drainOutput(boolean drainUntilQueueEmpty) {
+        final long startNs = mNanoTime.getAsLong();
+        boolean appendedAny = false;
+        boolean budgetExceeded = false;
+
+        do {
+            if (mReceiveOffset >= mReceiveLength) {
+                int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
+                if (bytesRead <= 0) {
+                    mReceiveOffset = 0;
+                    mReceiveLength = 0;
+                    break;
+                }
+                mReceiveOffset = 0;
+                mReceiveLength = bytesRead;
+            }
+
+            if (mEmulator == null) {
+                mReceiveOffset = 0;
+                mReceiveLength = 0;
+                break;
+            }
+
+            while (mReceiveOffset < mReceiveLength) {
+                int slice = Math.min(DRAIN_SLICE_BYTES, mReceiveLength - mReceiveOffset);
+                mEmulator.append(mReceiveBuffer, mReceiveOffset, slice);
+                mReceiveOffset += slice;
+                appendedAny = true;
+                if (mDrainBudgetNs > 0 && (mNanoTime.getAsLong() - startNs) >= mDrainBudgetNs) {
+                    budgetExceeded = true;
+                    break;
+                }
+            }
+        } while (drainUntilQueueEmpty && !budgetExceeded);
+
+        if (appendedAny) notifyScreenUpdate();
+        if (mReceiveOffset < mReceiveLength) return true;
+        return drainUntilQueueEmpty && budgetExceeded;
     }
 
     private static final int MAX_EXIT_REASON_LENGTH = 512;

@@ -4,7 +4,11 @@ import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.KnownHostsStore
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.ServerSocketFactory
 import com.jcraft.jsch.Session
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,7 +25,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -151,7 +157,7 @@ class SshConnectionManager internal constructor(
         var lease: SshSessionLease? = null
         var connected = hops.size
         while (connected > 0) {
-            lease = reuse(hops[connected - 1])
+            lease = reuse(hops[connected - 1], started)
             if (lease != null) break
             connected--
         }
@@ -239,6 +245,19 @@ class SshConnectionManager internal constructor(
         }
         if (finished == null) {
             runCatching { connection.link.abort() }
+            runCatching { connection.parent?.close() }
+        }
+    }
+
+    private suspend fun disconnectBounded(link: SshLink) {
+        val disconnectJob = scope.launch { runCatching { link.disconnect() } }
+        if (disconnectJob.isCompleted) return
+        val finished = withTimeoutOrNull(closeTimeoutMs) {
+            disconnectJob.join()
+            true
+        }
+        if (finished == null) {
+            runCatching { link.abort() }
         }
     }
 
@@ -254,13 +273,13 @@ class SshConnectionManager internal constructor(
         var parent = via
         try {
             return withConnectLock(hop.poolKey) {
-                reuse(hop) ?: run {
+                reuse(hop, started) ?: run {
                     val link = dialer.dial(dialProfile, lookup, interaction, options, via)
                     // Nothing below suspends, so a cancellation can't lose the connection.
                     val connection = PooledConnection(hop, link, via)
                     val lease = register(connection, started)
                     if (lease == null) {
-                        scope.launch { runCatching { link.disconnect() } }
+                        scope.launch { disconnectBounded(link) }
                         throw IOException("The connection was closed")
                     }
                     parent = null
@@ -290,7 +309,8 @@ class SshConnectionManager internal constructor(
     }
 
     /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
-    private fun reuse(hop: Hop): SshSessionLease? = synchronized(stateLock) {
+    private fun reuse(hop: Hop, started: Snapshot): SshSessionLease? = synchronized(stateLock) {
+        if (closeCount != started.closeCount) throw IOException("The connection was closed")
         val connection = hop.poolKey?.let { pool[it] } ?: return null
         // The route differs once the host, or a jump host before it, was edited. Leases that are
         // out keep the old connection until they close.
@@ -332,7 +352,7 @@ class SshConnectionManager internal constructor(
             val poolKey = connection.hop.poolKey
             if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
         }
-        scope.launch { connection.tearDown() }
+        scope.launch { tearDownBounded(connection) }
     }
 
     private fun applyKeepAlivePolicy(connection: PooledConnection, policyCount: Int, seconds: Int) {
@@ -375,7 +395,7 @@ class SshConnectionManager internal constructor(
     private suspend fun exec(lease: SshSessionLease, command: String, timeoutMs: Long): SshExecResult {
         val stdout = BoundedOutput(MAX_EXEC_OUTPUT_BYTES)
         val stderr = BoundedOutput(MAX_EXEC_OUTPUT_BYTES)
-        val channel = lease.session.openChannel("exec") as? ChannelExec
+        val channel = lease.openChannel("exec") as? ChannelExec
             ?: throw IOException("Couldn't open a command channel")
         try {
             channel.setCommand(command)
@@ -438,7 +458,6 @@ class SshConnectionManager internal constructor(
     ) : SshSessionLease {
         private val isReleased = AtomicBoolean()
 
-        override val session: Session get() = connection.link.session
         override val resolvedRemoteAddress: String get() = connection.link.remoteAddress
         override val isConnected: Boolean get() = !isReleased.get() && connection.link.isConnected
 
@@ -446,8 +465,97 @@ class SshConnectionManager internal constructor(
             if (!isReleased.get()) synchronized(connection.keepAliveLock) { setKeepAlive(connection, seconds) }
         }
 
+        override fun openChannel(type: String): Channel {
+            val session = requireLiveSession()
+            val channel = try {
+                session.openChannel(type)
+            } catch (e: JSchException) {
+                throw IOException(e.message ?: "Couldn't open $type channel", e)
+            } ?: throw IOException("Couldn't open $type channel")
+            if (isReleased.get()) {
+                runCatching { channel.disconnect() }
+                throw IOException(CLOSED_LEASE_ERROR)
+            }
+            return channel
+        }
+
+        override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream {
+            val channel = openChannel("direct-tcpip") as? ChannelDirectTCPIP
+                ?: throw IOException("The SSH connection is closed")
+            val stream = JschDirectTcpStream(channel, host, port, connectTimeoutMs)
+            if (isReleased.get()) {
+                runCatching { stream.close() }
+                throw IOException(CLOSED_LEASE_ERROR)
+            }
+            return stream
+        }
+
+        override fun setPortForwardingL(
+            bindAddress: String,
+            lport: Int,
+            host: String,
+            rport: Int,
+            serverSocketFactory: ServerSocketFactory?,
+            connectTimeoutMs: Int,
+        ): Int {
+            val session = requireLiveSession()
+            val boundPort = try {
+                if (serverSocketFactory != null || connectTimeoutMs > 0) {
+                    session.setPortForwardingL(bindAddress, lport, host, rport, serverSocketFactory, connectTimeoutMs)
+                } else {
+                    session.setPortForwardingL(bindAddress, lport, host, rport)
+                }
+            } catch (e: JSchException) {
+                throw IOException(e.message ?: "Couldn't set local port forward", e)
+            }
+            if (isReleased.get()) {
+                runCatching { session.delPortForwardingL(bindAddress, boundPort) }
+                throw IOException(CLOSED_LEASE_ERROR)
+            }
+            return boundPort
+        }
+
+        override fun delPortForwardingL(bindAddress: String, lport: Int) {
+            val session = requireLiveSession()
+            try {
+                session.delPortForwardingL(bindAddress, lport)
+            } catch (e: JSchException) {
+                throw IOException(e.message ?: "Couldn't remove local port forward", e)
+            }
+        }
+
+        override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) {
+            val session = requireLiveSession()
+            try {
+                session.setPortForwardingR(bindAddress, rport, host, lport)
+            } catch (e: JSchException) {
+                throw IOException(e.message ?: "Couldn't set remote port forward", e)
+            } finally {
+                // JSch interrupts the waiting thread when the reply arrives, and this one goes back to a pool.
+                Thread.interrupted()
+            }
+            if (isReleased.get()) {
+                runCatching { session.delPortForwardingR(bindAddress, rport) }
+                throw IOException(CLOSED_LEASE_ERROR)
+            }
+        }
+
+        override fun delPortForwardingR(bindAddress: String?, rport: Int) {
+            val session = requireLiveSession()
+            try {
+                session.delPortForwardingR(bindAddress, rport)
+            } catch (e: JSchException) {
+                throw IOException(e.message ?: "Couldn't remove remote port forward", e)
+            }
+        }
+
         override fun close() {
             if (isReleased.compareAndSet(false, true)) release(connection)
+        }
+
+        private fun requireLiveSession(): Session = synchronized(stateLock) {
+            if (isReleased.get()) throw IOException(CLOSED_LEASE_ERROR)
+            connection.link.session
         }
     }
 
@@ -456,6 +564,56 @@ class SshConnectionManager internal constructor(
         const val EXEC_POLL_MS = 20L
         const val PROBE_TIMEOUT_MS = 10_000L
         const val CLOSE_TIMEOUT_MS = 2_000L
+        const val CLOSED_LEASE_ERROR = "SSH lease is closed"
+    }
+}
+
+private class JschDirectTcpStream(
+    private val channel: ChannelDirectTCPIP,
+    host: String,
+    port: Int,
+    connectTimeoutMs: Int,
+) : SshDirectStream {
+
+    private val pipe = BytePipe(PIPE_BYTES)
+
+    override val inputStream: InputStream get() = pipe.source
+    override val outputStream: OutputStream
+
+    init {
+        channel.setHost(host)
+        channel.setPort(port)
+        channel.setOutputStream(pipe.sink)
+        val failure = try {
+            channel.connect(connectTimeoutMs)
+            null
+        } catch (e: JSchException) {
+            e
+        }
+        // connect() keeps some of its errors to itself. Closed without an error is fine, though: a
+        // short answer can be complete by now, and is waiting in the pipe.
+        if (failure != null || !(channel.isConnected || channel.isClosed)) {
+            val wasRefused = channel.exitStatus >= 0
+            close()
+            // For a refused channel, the exit status holds the server's reason.
+            throw if (wasRefused) {
+                ConnectException("The SSH server couldn't connect to $host:$port").apply { initCause(failure) }
+            } else {
+                SocketTimeoutException("No answer from the SSH server for $host:$port").apply { initCause(failure) }
+            }
+        }
+        // Only now: its packets have the size that was agreed on while connecting.
+        outputStream = channel.outputStream
+    }
+
+    override fun close() {
+        // First, as JSch's reader may be blocked on a full pipe, and with it the whole session.
+        pipe.close()
+        channel.disconnect()
+    }
+
+    private companion object {
+        const val PIPE_BYTES = 32 * 1024
     }
 }
 

@@ -213,7 +213,12 @@ class VaultRepository(
         tempFile().delete()
         if (!vaultFile.exists()) return VaultState.Unlocked(VaultData())
         return try {
-            val plaintext = cipher.decrypt(vaultFile.readBytes()).decodeToString()
+            val plaintextBytes = cipher.decrypt(vaultFile.readBytes())
+            val plaintext = try {
+                plaintextBytes.decodeToString()
+            } finally {
+                plaintextBytes.fill(0)
+            }
             val header = versionJson.decodeFromString<VaultVersionHeader>(plaintext)
             if (header.version > VaultData.CURRENT_VERSION) {
                 VaultState.Error("The vault was written by a newer version of the app")
@@ -231,18 +236,25 @@ class VaultRepository(
     }
 
     private fun persist(data: VaultData) {
-        val encrypted = cipher.encrypt(json.encodeToString(data).encodeToByteArray())
-        val temp = tempFile()
-        temp.parentFile?.let { Files.createDirectories(it.toPath()) }
+        val plaintextBytes = json.encodeToString(data).encodeToByteArray()
         try {
-            FileOutputStream(temp).use { out ->
-                out.write(encrypted)
-                out.fd.sync()
+            val encrypted = cipher.encrypt(plaintextBytes)
+            // When cipher returns a distinct buffer (all real ciphers), wipe plaintext before disk I/O.
+            if (encrypted !== plaintextBytes) plaintextBytes.fill(0)
+            val temp = tempFile()
+            temp.parentFile?.let { Files.createDirectories(it.toPath()) }
+            try {
+                FileOutputStream(temp).use { out ->
+                    out.write(encrypted)
+                    out.fd.sync()
+                }
+                replaceVaultFile(temp.toPath(), vaultFile.toPath())
+            } finally {
+                // Already gone after a move.
+                temp.delete()
             }
-            replaceVaultFile(temp.toPath(), vaultFile.toPath())
         } finally {
-            // Already gone after a move.
-            temp.delete()
+            plaintextBytes.fill(0)
         }
     }
 

@@ -30,7 +30,8 @@ internal object MoshCompressor {
         val inflater = Inflater(false)
         try {
             inflater.setInput(data)
-            val out = ByteArrayOutputStream(data.size * 2 + 64)
+            val initialCapacity = minOf(data.size.toLong() * 2L + 64L, MAX_BYTES.toLong()).toInt()
+            val out = ByteArrayOutputStream(initialCapacity)
             val buffer = ByteArray(BUFFER_BYTES)
             while (!inflater.finished()) {
                 val count = inflater.inflate(buffer)

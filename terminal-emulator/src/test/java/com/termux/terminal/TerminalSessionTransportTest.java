@@ -343,6 +343,126 @@ public class TerminalSessionTransportTest {
         assertEquals(1, transport.writes);
     }
 
+    @Test
+    public void drainOutput_yieldsWhenTimeBudgetExceeded_andResumesWithoutDataLoss() {
+        FakeTransport t = new FakeTransport();
+        FakeMainThread mt = new FakeMainThread();
+        RecordingClient c = new RecordingClient();
+        // Fake clock advances 5 ms per query against an 8 ms budget -> yields every 2 slices (2 KiB).
+        long[] fakeClockNs = new long[]{0L};
+        TerminalSession budgeted = new TerminalSession(
+            t, 200, c, mt,
+            () -> fakeClockNs[0] += 5_000_000L,
+            TerminalSession.DEFAULT_DRAIN_BUDGET_NS
+        );
+        try {
+            budgeted.updateSize(80, 20);
+            // Place a 4-byte UTF-8 emoji straddling the 1024-byte DRAIN_SLICE_BYTES boundary.
+            String prefix = "A".repeat(TerminalSession.DRAIN_SLICE_BYTES - 2);
+            String emoji = "\uD83D\uDE00";
+            String middle = "B".repeat(TerminalSession.DRAIN_SLICE_BYTES * 3);
+            String tail = "\r\nEND-OK";
+            t.receive(prefix + emoji + middle + tail);
+
+            // Process only ONE queued message: must yield after 2 KiB and re-post MSG_NEW_INPUT.
+            assertTrue("First message must exist", mt.runOneMessage(budgeted));
+            assertFalse("First message should yield before reaching tail",
+                budgeted.getEmulator().getScreen().getTranscriptText().contains("END-OK"));
+            assertTrue("Budgeted drain must re-post continuation message", mt.pendingCount() > 0);
+            assertEquals(1, c.textChanges);
+
+            // Draining remaining continuation messages delivers all bytes intact including split emoji.
+            mt.runMessages(budgeted);
+            String joined = budgeted.getEmulator().getScreen().getTranscriptTextWithFullLinesJoined();
+            assertTrue("Split UTF-8 emoji must survive slice boundary", joined.contains("AA" + emoji + "BB"));
+            assertTrue("Tail must arrive after yielding", joined.endsWith("END-OK"));
+            assertTrue("Multiple turns should notify client", c.textChanges >= 2);
+
+            // Exit path with buffered data exceeding budget also yields before finishing once.
+            t.receive("\r\n" + "Z".repeat(TerminalSession.DRAIN_SLICE_BYTES * 3) + "\r\nLAST");
+            t.listener.onClosed(0, null);
+            assertTrue(mt.runOneMessage(budgeted));
+            assertTrue("Session should remain running while exit drain yields", budgeted.isRunning());
+            mt.runMessages(budgeted);
+            assertFalse(budgeted.isRunning());
+            assertEquals(1, c.finished);
+            String finalText = budgeted.getEmulator().getScreen().getTranscriptText();
+            assertTrue(finalText.contains("LAST\n[Session ended]"));
+        } finally {
+            budgeted.finishIfRunning();
+        }
+    }
+
+    @Test
+    public void bug009_exitBanner_rendersCleanlyAfterIncompleteEscapeUtf8OrLineDrawing() {
+        // 1. Unclosed OSC must not swallow the disconnect banner or update the title.
+        TerminalSession oscSession = runExitAfterBytes(
+            bytes("\u001b]0;unclosed"), -1, "Connection reset"
+        );
+        assertNull("Unclosed OSC must not commit title", oscSession.getTitle());
+        assertEquals("[Disconnected: Connection reset]",
+            oscSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 2. Unclosed APC must not swallow the session-ended banner.
+        TerminalSession apcSession = runExitAfterBytes(
+            bytes("ok\u001b_payload"), 0, null
+        );
+        assertEquals("ok\n[Session ended]",
+            apcSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 3. Unclosed DCS must not swallow the session-ended banner.
+        TerminalSession dcsSession = runExitAfterBytes(
+            bytes("ok\u001bP+q"), 0, null
+        );
+        assertEquals("ok\n[Session ended]",
+            dcsSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 4. Trailing lone ESC must not turn "[Session ended]" or "[Disconnected..." into CSI S / CSI D.
+        TerminalSession escEndSession = runExitAfterBytes(
+            bytes("hello\u001b"), 0, null
+        );
+        assertEquals("hello\n[Session ended]",
+            escEndSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        TerminalSession escDropSession = runExitAfterBytes(
+            bytes("hello\u001b"), -1, "Reset"
+        );
+        assertEquals("hello\n[Disconnected: Reset]",
+            escDropSession.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 5. Active DEC Special Graphics (G0 or shifted-out G1) must not garble the banner.
+        TerminalSession ldgG0Session = runExitAfterBytes(
+            bytes("\u001b(0"), 0, null
+        );
+        assertEquals("[Session ended]",
+            ldgG0Session.getEmulator().getScreen().getTranscriptText().trim());
+
+        TerminalSession ldgG1Session = runExitAfterBytes(
+            bytes("\u001b)0\u000e"), 0, null
+        );
+        assertEquals("[Session ended]",
+            ldgG1Session.getEmulator().getScreen().getTranscriptText().trim());
+
+        // 6. Truncated multi-byte UTF-8 sequence must not emit a stray U+FFFD before the banner.
+        TerminalSession utf8Session = runExitAfterBytes(
+            new byte[]{'h', 'i', (byte) 0xC2}, 0, null
+        );
+        assertEquals("hi\n[Session ended]",
+            utf8Session.getEmulator().getScreen().getTranscriptText().trim());
+    }
+
+    private static TerminalSession runExitAfterBytes(byte[] output, int exitCode, String reason) {
+        FakeTransport t = new FakeTransport();
+        FakeMainThread mt = new FakeMainThread();
+        RecordingClient c = new RecordingClient();
+        TerminalSession s = new TerminalSession(t, 100, c, mt);
+        s.updateSize(80, 6);
+        t.listener.onOutput(output, 0, output.length);
+        t.listener.onClosed(exitCode, reason);
+        mt.runMessages(s);
+        return s;
+    }
+
     private String screenText() {
         return session.getEmulator().getScreen().getTranscriptText().trim();
     }
@@ -447,6 +567,17 @@ public class TerminalSessionTransportTest {
         void runMessages(TerminalSession session) {
             Sent next;
             while ((next = messages.poll()) != null) session.handleMessage(next.what, next.exitCode, next.reason);
+        }
+
+        boolean runOneMessage(TerminalSession session) {
+            Sent next = messages.poll();
+            if (next == null) return false;
+            session.handleMessage(next.what, next.exitCode, next.reason);
+            return true;
+        }
+
+        int pendingCount() {
+            return messages.size();
         }
 
         void runDelayed() {

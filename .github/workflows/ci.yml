@@ -25,15 +25,24 @@ jobs:
         with:
           install-test-servers: 'true'
 
-      - name: Unit tests, lint, debug and release APKs
+      - name: Unit tests, androidTest compile, lint, debug and release APKs
         run: >-
           ./gradlew --continue --console=plain
           :app:testDebugUnitTest
+          :app:testReleaseUnitTest
           :terminal-emulator:testDebugUnitTest
+          :app:compileDebugAndroidTestKotlin
           :app:lintDebug
           :terminal-emulator:lintDebug
+          :terminal-view:lintDebug
           :app:assembleDebug
           :app:assembleRelease
+
+      - name: Verify release APK packaging, R8 DEX retention, and manifest
+        run: |
+          apk="app/build/outputs/apk/release/app-release-unsigned.apk"
+          [ -f "app/build/outputs/apk/release/app-release.apk" ] && apk="app/build/outputs/apk/release/app-release.apk"
+          python3 scripts/verify_release_apk.py "$apk"
 
       - name: Upload reports
         if: failure()
@@ -45,4 +54,5 @@ jobs:
             app/build/test-results/
             terminal-emulator/build/reports/
             terminal-emulator/build/test-results/
+            terminal-view/build/reports/
           retention-days: 14

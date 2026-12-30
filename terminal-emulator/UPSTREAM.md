@@ -1,8 +1,8 @@
 # Upstream Provenance & Local Patches (`:terminal-emulator`)
 
 This Android library module vendors the Java terminal emulation engine from
-Termux (`terminal-emulator`) and pairs it with the matching published
-`terminal-view` artifact pinned in [`gradle/libs.versions.toml`](../gradle/libs.versions.toml).
+Termux (`terminal-emulator`) and pairs it with the vendored `:terminal-view`
+module from the same upstream commit.
 
 ## Upstream Base
 
@@ -12,7 +12,7 @@ Termux (`terminal-emulator`) and pairs it with the matching published
 | Upstream subdirectory | `terminal-emulator/` |
 | Synced release tag | `v0.118.3` |
 | Exact commit SHA | `5b657c6adf4304e5198951ce815fe0205dcac29c` |
-| Matching `terminal-view` coordinate | `com.github.termux.termux-app:terminal-view:v0.118.3` |
+| Matching `terminal-view` module | Vendored locally in [`:terminal-view`](../terminal-view/UPSTREAM.md) at the same commit SHA |
 | License | GPL-3.0-only (GNU General Public License v3.0) |
 
 ## Removed Upstream Files (Pure-Java Transport Architecture)
@@ -83,6 +83,17 @@ omitted so `:terminal-emulator` remains a pure-Java library with no native code:
 | `BUG-013` | `TerminalEmulator.java` | Clears `mEffect`, `mUnderlineColor`, `mLastEmittedCodePoint`, and `mArgsSubParamsBitSet` in `reset()`. |
 | `CONC-001` | `TerminalEmulator.java` | Marks `mCurrentDecSetFlags` `volatile` for safe cross-thread `paste()` reads of bracketed-paste mode. |
 | `TEST-002` | `TerminalEmulatorSecurityTest.java` | Adds paste sanitization, OSC 52, malformed escape/UTF-8, and resize regression tests. |
+| `BUG-010` (2026-12-30) | `TerminalRow.java`, `TerminalBuffer.java` | Resets `mLineWrap = false` in `TerminalRow.clear(...)` and clears `mLineWrap` in `TerminalBuffer.blockSet(...)` when blanking to the right edge so recycled/erased rows do not glue unrelated lines on copy, reflow, or word lookup. |
+| `BUG-011` (2026-12-30) | `TerminalEmulator.java` | Fixes `XTSAVE` (`CSI ? Pm s`) to copy the actual current bit state from `mCurrentDecSetFlags` instead of unconditionally setting `mSavedDecSetFlags |= internalBit`. |
+| `SEC-015` / `PERF-007` (2026-12-30) | `TerminalRow.java`, `TerminalEmulator.java`, `TerminalSession.java` | Eliminates `O(C^2)` rescanning in `TerminalRow.setChar(...)`, `findStartOfColumn(...)`, and `copyInterval(...)` via a lazily allocated column-start index and single-splice slice copying (preserving wide-char boundary splitting, combining marks, and same-row overlaps); coalesces horizontal-margin `CSI Ps S` (`SU`) into one `blockCopy` + `blockClear`; bounds `CSI Ps b` (`REP`) to graphic code points (`>= 0x20`, width `> 0`) and remaining columns on the current line with coalesced `IRM` shifting; and time-budgets `TerminalSession.drainOutput(...)` (8 ms per main-thread turn, yielding and re-posting when exceeded). |
+| `BUG-008` (2026-12-30) | `TerminalRow.java` | Structurally resolved by `TerminalRow.setChar(...)`'s `mColumnStart` span replacement (`SEC-015`/`PERF-007`): writing a width-2 character replaces the full UTF-16 span of both `columnToSet` and `columnToSet + 1` (including trailing combining/zero-width marks) while keeping `mColumnStart` and `mSpaceUsed` consistent; covered by dedicated E2E, combining-budget, supplementary, and edge-column regression tests. |
+| `BUG-009` (2026-12-30) | `TerminalEmulator.java`, `TerminalSession.java` | Adds `TerminalEmulator.abortPendingEscapeForStatusMessage()` and calls it before appending the local exit banner in `TerminalSession.handleMessage(...)` so incomplete OSC/APC/DCS/ESC/UTF-8 sequences or active DEC line-drawing mode cannot swallow or mangle `[Session ended]` / `[Disconnected: ...]`. |
+| `BUG-012` (2026-12-30) | `TerminalEmulator.java` | Fixes `DECSED` (`CSI ? 0 J` / `CSI ? 1 J`) to compute per-row column bounds so rows below/above the cursor are selectively erased linearly across the full width instead of a column-bounded rectangle. |
+| `BUG-013` (2026-12-30) | `TerminalEmulator.java` | Subtracts active `DECOM` (`DECSET_BIT_ORIGIN_MODE`) top/left margins from absolute `mCursorRow`/`mCursorCol` before calling `setCursorPosition(...)` in `CNL` (`CSI E`), `CPL` (`CSI F`), `VPR` (`CSI e`), and `HPA` (``CSI ` ``) so margins are not double-added. |
+| `BUG-014` (2026-12-30) | `TerminalEmulator.java` | Routes truncated multi-byte UTF-8 replacement (`U+FFFD`) in `processByte(...)` through `processCodePoint(...)` instead of `emitCodePoint(...)` so malformed UTF-8 inside CSI/OSC/APC/DCS does not leak onto the screen, and fixes overlong 3-/4-byte bounds (`<= 0x7FF`, `<= 0xFFFF`). |
+| `BUG-015` (2026-12-30) | `TerminalEmulator.java` | Fixes `OSC 10`/`11`/`12` chained `;` parameter stepping (removing in-body `++charIndex`) and formats `?` replies using the actual queried OSC code (`10`/`11`/`12`) instead of the initial `value`. |
+| `BUG-016` (2026-12-30) | `TerminalEmulator.java` | Keeps `ESC_APC_ESCAPE` active on consecutive `ESC` bytes in `doApcEscape(...)` so APC payloads ending in `ESC ESC \` terminate cleanly instead of hanging terminal output. |
+| `BUG-017` (2026-12-30) | `TerminalEmulator.java` | Allows `mArgIndex` in `parseArg(...)` to reach `mArgs.length` (guarding `mArgsSubParamsBitSet` with `mArgIndex < mArgs.length` and avoiding mutation in `logError(...)`) so 33rd+ CSI parameters are discarded cleanly instead of merging digits into `mArgs[31]`. |
 
 ## Re-Syncing with Future Upstream Releases
 

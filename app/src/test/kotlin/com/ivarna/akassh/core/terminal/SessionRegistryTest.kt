@@ -675,6 +675,83 @@ class SessionRegistryTest {
         assertNull("Disconnected Mosh tab must drop moshTransport reference", tab(id).moshTransport)
     }
 
+    @Test
+    fun `covered vault blocks open, reconnect, auto-reconnect, onFinished reconnect, and auto-start tunnels`() {
+        var covered = false
+        val coveredSshStates = mutableListOf<(SshTransportState) -> Unit>()
+        val coveredSshProfiles = mutableListOf<HostProfile>()
+        val coveredTunnels = mutableListOf<String>()
+        val coveredRegistry = SessionRegistry(
+            vault = vault,
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            createSsh = { profile, onState ->
+                coveredSshStates += onState
+                coveredSshProfiles += profile
+                SshShellTransport(NoConnector, profile, vault, FakeInteraction())
+            },
+            createMosh = { _, power -> MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power) },
+            startTunnels = { _, rules -> coveredTunnels += rules.map { it.id } },
+            onCountChanged = {},
+            vaultAccessGate = { !covered && vault.state.value is com.ivarna.akassh.core.vault.VaultState.Unlocked },
+            isAppForeground = { true },
+        )
+
+        val secretHost = web.copy(
+            authMethod = AuthMethod.PASSWORD,
+            password = "vault-secret-password",
+            startupCommand = "uname -a",
+        )
+        runBlocking { vault.upsertHost(secretHost) }
+
+        val droppedId = (coveredRegistry.openSession(ctx, secretHost) as OpenSessionResult.Opened).sessionId
+        val connectingId = (coveredRegistry.openSession(ctx, secretHost) as OpenSessionResult.Opened).sessionId
+        val pendingFinishId = (coveredRegistry.openSession(ctx, secretHost) as OpenSessionResult.Opened).sessionId
+        assertEquals(3, coveredSshProfiles.size)
+
+        // Mark pendingFinishId as reconnectWhenFinished while uncovered, then cover before finish arrives.
+        coveredSshStates[2](SshTransportState.Connected)
+        coveredSshStates[2](SshTransportState.Disconnected("Gone"))
+        coveredRegistry.onForegroundReturn(ctx)
+        assertEquals(3, coveredSshProfiles.size)
+
+        // Drop droppedId completely.
+        coveredSshStates[0](SshTransportState.Connected)
+        coveredSshStates[0](SshTransportState.Disconnected("Lost"))
+        finish(coveredRegistry.sessions.value.single { it.id == droppedId }.session, -1)
+        coveredTunnels.clear()
+
+        // Cover the unlocked vault behind VaultLockScreen.
+        covered = true
+
+        // 1. openSession rejected while covered.
+        assertEquals(OpenSessionResult.VaultLocked, coveredRegistry.openSession(ctx, secretHost))
+
+        // 2. Manual reconnectSession blocked while covered.
+        coveredRegistry.reconnectSession(ctx, droppedId)
+        assertEquals(3, coveredSshProfiles.size)
+        assertEquals(
+            "Unlock the vault to reconnect",
+            coveredRegistry.sessions.value.single { it.id == droppedId }.statusNote,
+        )
+
+        // 3. Foreground auto-reconnect blocked while covered.
+        coveredRegistry.onForegroundReturn(ctx)
+        assertEquals(3, coveredSshProfiles.size)
+
+        // 4. Deferred onFinished reconnect blocked while covered.
+        finish(coveredRegistry.sessions.value.single { it.id == pendingFinishId }.session, -1)
+        assertEquals(3, coveredSshProfiles.size)
+
+        // 5. Completing connection while covered must NOT start autoStartWithSession tunnels.
+        coveredSshStates[1](SshTransportState.Connected)
+        assertEquals(emptyList<String>(), coveredTunnels)
+
+        // Once uncovered (user authenticated), foreground return reconnects the dropped sessions.
+        covered = false
+        coveredRegistry.onForegroundReturn(ctx)
+        assertEquals(5, coveredSshProfiles.size)
+    }
+
     private fun collectHostProfiles(root: Any?): List<HostProfile> {
         if (root == null) return emptyList()
         val found = mutableListOf<HostProfile>()

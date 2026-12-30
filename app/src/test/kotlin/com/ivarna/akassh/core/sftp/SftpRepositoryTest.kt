@@ -186,6 +186,129 @@ class SftpRepositoryTest {
         assertFails { open().list("/home/akane") }
     }
 
+    @Test
+    fun `list caps eager symlink stat round-trips on symlink-heavy directories`() = runTest {
+        remote.dir("/usr")
+        remote.dir("/usr/bin")
+        remote.dir("/usr/share")
+        remote.file("/usr/share/target", content(42))
+        remote.file("/usr/bin/regular", content(10))
+        for (i in 1..500) {
+            remote.link("/usr/bin/link-%03d".format(i), if (i % 10 == 0) "/usr/share" else "/usr/share/target")
+        }
+
+        val entries = open().list("/usr/bin")
+
+        assertEquals(501, entries.size)
+        assertEquals(1, remote.listCalls)
+        assertTrue(
+            "Expected eager symlink stat() calls to be capped at <= 64, got ${remote.statCalls}",
+            remote.statCalls <= 64,
+        )
+    }
+
+    @Test
+    fun `listWithUnresolved and resolveEntry resolve capped symlinks lazily on demand`() = runTest {
+        remote.dir("/targets")
+        remote.dir("/targets/sub")
+        remote.file("/targets/big", content(500))
+        remote.dir("/usr")
+        remote.dir("/usr/bin")
+        for (i in 1..80) {
+            val target = when (i) {
+                70 -> "/targets/sub"
+                71 -> "/targets/big"
+                72 -> "/targets/missing"
+                else -> "/targets/big"
+            }
+            remote.link("/usr/bin/link-%03d".format(i), target)
+        }
+        val session = open()
+
+        val listing = session.listWithUnresolved("/usr/bin")
+
+        assertEquals(80, listing.entries.size)
+        assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS, remote.statCalls)
+        assertEquals(80 - SftpSession.MAX_EAGER_SYMLINK_STATS, listing.unresolvedSymlinkPaths.size)
+        assertTrue("/usr/bin/link-070" in listing.unresolvedSymlinkPaths)
+        assertTrue("/usr/bin/link-071" in listing.unresolvedSymlinkPaths)
+        assertTrue("/usr/bin/link-072" in listing.unresolvedSymlinkPaths)
+
+        val dirEntry = listing.entries.first { it.name == "link-070" }
+        assertFalse(dirEntry.isDirectory)
+        val resolvedDir = session.resolveEntry(dirEntry)
+        assertTrue(resolvedDir.isDirectory && resolvedDir.isSymlink)
+        assertEquals(SftpSession.MAX_EAGER_SYMLINK_STATS + 1, remote.statCalls)
+
+        val fileEntry = listing.entries.first { it.name == "link-071" }
+        val resolvedFile = session.resolveEntry(fileEntry)
+        assertTrue(!resolvedFile.isDirectory && resolvedFile.isSymlink && resolvedFile.sizeBytes == 500L)
+
+        val brokenEntry = listing.entries.first { it.name == "link-072" }
+        val resolvedBroken = session.resolveEntry(brokenEntry)
+        assertEquals(brokenEntry, resolvedBroken)
+
+        // Connection loss during lazy stat must propagate IOException.
+        lease.close()
+        remote.statError = IOException("Connection dropped")
+        assertFails { session.resolveEntry(brokenEntry) }
+    }
+
+    @Test
+    fun `existingNames uses lstat for small batches and raw list for large batches without stat`() = runTest {
+        remote.dir("/usr")
+        remote.dir("/usr/bin")
+        remote.file("/usr/bin/keep.txt", content(5))
+        remote.file("/usr/bin/.env", content(5))
+        remote.link("/usr/bin/broken-link", "/nowhere")
+        for (i in 1..200) {
+            remote.link("/usr/bin/link-%03d".format(i), "/nowhere")
+        }
+        val session = open()
+
+        // Empty batch performs 0 channel calls.
+        assertEquals(emptySet<String>(), session.existingNames("/usr/bin", emptyList()))
+        assertEquals(0, remote.listCalls)
+        assertEquals(0, remote.lstatCalls)
+        assertEquals(0, remote.statCalls)
+
+        // Small batch (<= 32): uses lstat() per unique candidate, 0 list(), 0 stat().
+        val smallFound = session.existingNames(
+            "/usr/bin",
+            listOf("keep.txt", ".env", "broken-link", "absent.txt", "keep.txt"),
+        )
+        assertEquals(setOf("keep.txt", ".env", "broken-link"), smallFound)
+        assertEquals(0, remote.listCalls)
+        assertEquals(4, remote.lstatCalls)
+        assertEquals(0, remote.statCalls)
+
+        // Large batch (> 32): uses a single raw list(), 0 additional lstat(), 0 stat().
+        remote.lstatCalls = 0
+        val largeCandidates = (1..33).map { "candidate-%02d".format(it) } + listOf("keep.txt", ".env")
+        val largeFound = session.existingNames("/usr/bin", largeCandidates)
+        assertEquals(setOf("keep.txt", ".env"), largeFound)
+        assertEquals(1, remote.listCalls)
+        assertEquals(0, remote.lstatCalls)
+        assertEquals(0, remote.statCalls)
+    }
+
+    @Test
+    fun `childCount counts visible and hidden children without calling stat`() = runTest {
+        remote.dir("/home/akane/folder")
+        remote.file("/home/akane/folder/.hidden")
+        for (i in 1..200) {
+            remote.link("/home/akane/folder/link-%03d".format(i), "/nowhere")
+        }
+        remote.extraItems += "../../escape"
+
+        val count = open().childCount("/home/akane/folder")
+
+        assertEquals(201, count)
+        assertEquals(1, remote.listCalls)
+        assertEquals(0, remote.statCalls)
+        assertEquals(0, remote.lstatCalls)
+    }
+
     // Transfers
 
     @Test
@@ -648,6 +771,9 @@ class SftpRepositoryTest {
         var closeCount = 0
         var openStreams = 0
         var bytesRead = 0L
+        var listCalls = 0
+        var statCalls = 0
+        var lstatCalls = 0
 
         fun dir(path: String, modified: Long = 0) {
             files[path] = Node(isDirectory = true, modified = modified)
@@ -671,6 +797,7 @@ class SftpRepositoryTest {
         override fun pwd() = "/home/akane"
 
         override fun list(path: String): List<SftpItem> {
+            listCalls++
             val dir = resolvePath(path, followLast = true)
             if (!node(dir).isDirectory) throw IOException("$path is not a directory")
             val children = files.filterKeys { it != "/" && it.substringBeforeLast('/').ifEmpty { "/" } == dir }
@@ -682,11 +809,15 @@ class SftpRepositoryTest {
         }
 
         override fun stat(path: String): SftpAttributes {
+            statCalls++
             statError?.let { throw it }
             return node(resolvePath(path, followLast = true)).attributes()
         }
 
-        override fun lstat(path: String) = node(resolvePath(path, followLast = false)).attributes()
+        override fun lstat(path: String): SftpAttributes {
+            lstatCalls++
+            return node(resolvePath(path, followLast = false)).attributes()
+        }
 
         override fun openRead(path: String): InputStream {
             val from = ByteArrayInputStream(node(resolvePath(path, followLast = true)).content)

@@ -125,6 +125,57 @@ class TerminalLinkAtTest {
         assertTrue("one tap took $tookMs ms", tookMs < 1_000)
     }
 
+    @Test
+    fun linkAt_ignoresSgr8InvisiblePrefixSuffixAndAdjacentUrls() {
+        val wide = TerminalEmulator(Output(), 80, 10, 100, Client)
+        fun write(s: String) {
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            wide.append(bytes, bytes.size)
+        }
+        // Row 0: visible prefix glued to an SGR 8 invisible URL.
+        write("prompt:\u001b[8mhttps://evil.example/p\u001b[0m\r\n")
+        // Row 1: visible URL with an SGR 8 invisible domain suffix.
+        write("https://trusted.example\u001b[8m.evil.example/phish\u001b[0m\r\n")
+        // Row 2: SGR 8 invisible URL glued immediately before a visible URL.
+        write("\u001b[8mhttps://evil.example/\u001b[0mhttps://good.example/ok\r\n")
+        // Row 3: SGR 8 invisible scheme before visible bare host.
+        write("\u001b[8mhttps://\u001b[0mevil.example/phish\r\n")
+
+        // Tapping visible prefix on row 0 must not extract the adjacent invisible URL.
+        assertNull(TerminalClipboard.linkAt(wide.screen, 2, 0))
+        // Tapping invisible URL directly on row 0 returns null.
+        assertNull(TerminalClipboard.linkAt(wide.screen, 10, 0))
+        // Tapping visible part of row 1 must return only the visible URL without invisible suffix.
+        assertEquals("https://trusted.example", TerminalClipboard.linkAt(wide.screen, 5, 1))
+        assertNull(TerminalClipboard.linkAt(wide.screen, 26, 1))
+        // Tapping visible URL on row 2 must return only the visible URL without invisible prefix.
+        assertEquals("https://good.example/ok", TerminalClipboard.linkAt(wide.screen, 25, 2))
+        // Tapping bare host with invisible scheme on row 3 must not synthesize a link.
+        assertNull(TerminalClipboard.linkAt(wide.screen, 10, 3))
+        // Out-of-bounds coordinates return null safely.
+        assertNull(TerminalClipboard.linkAt(wide.screen, 80, 0))
+        assertNull(TerminalClipboard.linkAt(wide.screen, 0, 10))
+    }
+
+    @Test
+    fun linkAt_handlesWideAndCombiningChars_andDoesNotGlueAcrossInvisibleWrapTail() {
+        val narrow = TerminalEmulator(Output(), 20, 6, 100, Client)
+        fun write(s: String) {
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            narrow.append(bytes, bytes.size)
+        }
+        // Row 0: wide CJK (cols 0..3) + combining char (col 4) + space (col 5) + URL starting at col 6.
+        write("中文e\u0301 https://a.io\r\n")
+        assertEquals("https://a.io", TerminalClipboard.linkAt(narrow.screen, 7, 0))
+
+        // Row 1..2: 15 visible chars + 5 invisible chars wrapping into "phish" on next row.
+        write("https://a.test/\u001b[8mevil/\u001b[0mphish\r\n")
+        assertEquals("https://a.test/", TerminalClipboard.linkAt(narrow.screen, 5, 1))
+        assertNull(TerminalClipboard.linkAt(narrow.screen, 17, 1))
+        assertNull(TerminalClipboard.linkAt(narrow.screen, 2, 2))
+        assertEquals(listOf("https://a.test/", "https://a.io"), TerminalClipboard.links(narrow.screen))
+    }
+
     private companion object {
         const val COLUMNS = 20
         const val ROWS = 4

@@ -6,10 +6,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -48,7 +53,6 @@ import com.ivarna.akassh.core.vault.SshKeyRecord
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaFormDialog
-import com.ivarna.akassh.ui.components.aka.AkaMenu as SharedAkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaPickerField
 import com.ivarna.akassh.ui.components.aka.AkaPickerOption
 import com.ivarna.akassh.ui.components.aka.AkaSegments
@@ -59,8 +63,8 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
- * Creates a host, or edits [initial]. [onSave] gets a valid profile only; closing the dialog
- * afterwards is up to the caller.
+ * Creates a host, or edits [initial]. [onSave] gets a valid profile only and may throw; on failure
+ * the dialog shows the error inline and stays open, and dismisses only after [onSave] succeeds.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -68,7 +72,7 @@ fun HostEditorDialog(
     initial: HostProfile?,
     existingHosts: List<HostProfile>,
     keys: List<SshKeyRecord>,
-    onSave: (HostProfile) -> Unit,
+    onSave: suspend (HostProfile) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val id = rememberSaveable { initial?.id ?: UUID.randomUUID().toString() }
@@ -94,6 +98,8 @@ fun HostEditorDialog(
     var pinned by rememberSaveable { mutableStateOf(initial?.pinned ?: false) }
     var isAdvancedOpen by rememberSaveable { mutableStateOf(false) }
     var showsErrors by rememberSaveable { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     val otherHosts = existingHosts.filter { it.id != id }
     val key = keys.find { it.id == keyId }
@@ -123,9 +129,21 @@ fun HostEditorDialog(
     fun Modifier.spot(field: HostField): Modifier = bringIntoViewRequester(spots.getValue(field))
 
     fun save() {
+        if (isBusy) return
         val first = HostField.entries.firstOrNull { it in problems }
         if (first == null) {
-            onSave(edited)
+            isBusy = true
+            saveError = null
+            scope.launch {
+                runDialogSubmit(
+                    fallbackError = "Couldn't save host",
+                    onError = { saveError = it },
+                    onFinished = { isBusy = false },
+                    onSuccess = onDismiss,
+                ) {
+                    onSave(edited)
+                }
+            }
             return
         }
         showsErrors = true
@@ -139,13 +157,27 @@ fun HostEditorDialog(
 
     AkaFormDialog(
         title = if (initial == null) "New host" else "Edit host",
-        onClose = onDismiss,
+        onClose = { if (!isBusy) onDismiss() },
         actions = {
             AkaButton(
                 "Save",
                 onClick = { save() },
+                enabled = !isBusy,
                 contentPadding = PaddingValues(horizontal = AkaSpacing.lg, vertical = AkaSpacing.sm),
             )
+        },
+        bottomBar = {
+            saveError?.let { message ->
+                InlineFailureRow(
+                    message = message,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                        )
+                        .padding(AkaSpacing.lg),
+                )
+            }
         },
     ) { padding ->
         Column(
@@ -409,44 +441,3 @@ private fun AdvancedHeader(isOpen: Boolean, onToggle: () -> Unit) {
         )
     }
 }
-
-internal typealias PickerOption<T> = AkaPickerOption<T>
-
-@Composable
-internal fun <T> ChoiceTiles(
-    label: String,
-    options: List<Pair<T, String>>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier,
-) = AkaSegments(
-    options = options.map { it.first },
-    selected = selected,
-    onSelect = onSelect,
-    label = { value -> options.first { it.first == value }.second },
-    modifier = modifier,
-    title = label,
-)
-
-@Composable
-internal fun <T> PickerField(
-    label: String,
-    value: String,
-    options: List<PickerOption<T>>,
-    onPick: (T) -> Unit,
-    modifier: Modifier = Modifier,
-    hint: String? = null,
-    error: String? = null,
-) = AkaPickerField(
-    label = label,
-    value = value,
-    options = options,
-    onPick = onPick,
-    modifier = modifier,
-    hint = hint,
-    error = error,
-)
-
-@Composable
-internal fun AkaMenu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) =
-    SharedAkaMenu(expanded = expanded, onDismiss = onDismiss) { content() }

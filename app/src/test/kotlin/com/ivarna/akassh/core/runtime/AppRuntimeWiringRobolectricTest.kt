@@ -3,6 +3,7 @@ package com.ivarna.akassh.core.runtime
 import android.app.Application
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.ivarna.akassh.MainActivity
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
@@ -15,13 +16,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -37,13 +38,11 @@ import org.robolectric.shadows.ShadowLooper
 @Config(sdk = [34])
 class AppRuntimeWiringRobolectricTest {
 
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
+
     private val app: Application
         get() = ApplicationProvider.getApplicationContext()
-
-    @After
-    fun tearDown() {
-        AppRuntime.resetForTest()
-    }
 
     private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -190,5 +189,354 @@ class AppRuntimeWiringRobolectricTest {
         app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
         ShadowLooper.idleMainLooper()
         assertTrue(monitor.isEffectivelyForeground.value)
+    }
+
+    @Test
+    fun sessionRegistry_defaultForeground_failsClosedEvenWhenProcessLifecycleIsStarted() {
+        // Bring ProcessLifecycleOwner to STARTED while AppRuntime is uninitialized, then restore it.
+        val lifecycle = androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle as androidx.lifecycle.LifecycleRegistry
+        val previousState = lifecycle.currentState
+        if (!previousState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            lifecycle.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_START)
+        }
+        val tempFile = java.io.File(app.cacheDir, "arch001-vault-${System.nanoTime()}.enc")
+        try {
+            AppRuntime.resetForTest()
+
+            val plain = object : com.ivarna.akassh.core.vault.VaultCipher {
+                override fun encrypt(plaintext: ByteArray) = plaintext
+                override fun decrypt(ciphertext: ByteArray) = ciphertext
+            }
+            val vault = com.ivarna.akassh.core.vault.VaultRepository(
+                tempFile,
+                plain,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            )
+            val profile = com.ivarna.akassh.core.ssh.host("web")
+            runBlocking {
+                vault.unlock()
+                vault.upsertHost(profile)
+            }
+            val noConnector = object : com.ivarna.akassh.core.ssh.SshConnector {
+                override suspend fun acquire(
+                    profile: HostProfile,
+                    lookup: com.ivarna.akassh.core.vault.HostLookup,
+                    interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                    options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+                ): com.ivarna.akassh.core.ssh.SshSessionLease = error("Never started")
+
+                override suspend fun execCommand(
+                    profile: HostProfile,
+                    lookup: com.ivarna.akassh.core.vault.HostLookup,
+                    interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                    command: String,
+                    timeoutMs: Long,
+                    options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+                ): com.ivarna.akassh.core.ssh.SshExecResult = error("Never started")
+            }
+            val copied = mutableListOf<String>()
+            val registry = com.ivarna.akassh.core.terminal.SessionRegistry(
+                vault = vault,
+                scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
+                createSsh = { p, _ ->
+                    com.ivarna.akassh.core.ssh.SshShellTransport(noConnector, p, vault, com.ivarna.akassh.core.ssh.FakeInteraction())
+                },
+                createMosh = { _, power ->
+                    com.ivarna.akassh.core.mosh.MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
+                },
+                startTunnels = { _, _ -> },
+                onCountChanged = {},
+                copyText = { _, text -> copied += text },
+            )
+            val opened = registry.openSession(app, profile) as OpenSessionResult.Opened
+            registry.attachHost(
+                object : com.ivarna.akassh.core.terminal.TerminalHost {
+                    override fun show(session: com.termux.terminal.TerminalSession) = Unit
+                    override fun onScreenUpdated() = Unit
+                },
+            )
+            registry.sessions.value.single { it.id == opened.sessionId }.session.onCopyTextToClipboard("leaked")
+            assertEquals("Default SessionRegistry foreground predicate must fail closed", emptyList<String>(), copied)
+        } finally {
+            tempFile.delete()
+            if (!previousState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                lifecycle.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_STOP)
+            }
+        }
+    }
+
+    @Test
+    fun coveredByVaultLock_blocksAutoReconnectAndAutoStartTunnels_andResumesAfterAuthenticate() {
+        com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, true)
+        com.ivarna.akassh.core.utils.BatteryPreferences.setAutoReconnectForeground(app, true)
+        try {
+            runBlocking { AppRuntime.vault.unlock() }
+            ShadowLooper.idleMainLooper()
+            val profile = HostProfile(
+                id = "sec004-host",
+                name = "Sec004 Server",
+                hostname = "127.0.0.1",
+                port = 1,
+                username = "akane",
+                authMethod = com.ivarna.akassh.core.vault.AuthMethod.PASSWORD,
+                password = "vault-password",
+                startupCommand = "uname -a",
+            )
+            val opened = AppRuntime.sessions.openSession(app, profile) as OpenSessionResult.Opened
+            val initialSession = AppRuntime.sessions.sessions.value.single { it.id == opened.sessionId }.session
+
+            // Simulate a dropped SSH session (negative exit status -> auto-reconnectable).
+            com.termux.terminal.TerminalSession::class.java
+                .getDeclaredMethod("handleMessage", Int::class.java, Int::class.java, String::class.java)
+                .apply { isAccessible = true }
+                .invoke(initialSession, 4, -1, "")
+            ShadowLooper.idleMainLooper()
+            assertEquals(
+                com.ivarna.akassh.core.terminal.SessionConnectionState.DISCONNECTED,
+                AppRuntime.sessions.sessions.value.single { it.id == opened.sessionId }.connectionState,
+            )
+
+            // Active SFTP transfer keeps vault Unlocked behind VaultLockScreen (isUnlockDue == true).
+            AppRuntime.beginSftpTransfer()
+            AppRuntime.powerMonitor.setAppForeground(false)
+            AppRuntime.vaultAutoLock.onBackground()
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(35))
+            AppRuntime.vaultAutoLock.onForeground()
+            ShadowLooper.idleMainLooper()
+
+            assertTrue("Vault stays unlocked while active SFTP transfer runs", AppRuntime.vault.state.value is VaultState.Unlocked)
+            assertTrue("VaultLockScreen must cover the UI", AppRuntime.vaultAutoLock.isUnlockDue.value)
+
+            // Bringing the app to foreground while covered MUST NOT auto-reconnect or start tunnels.
+            AppRuntime.powerMonitor.setAppForeground(true)
+            ShadowLooper.idleMainLooper()
+
+            val whileCovered = AppRuntime.sessions.sessions.value.single { it.id == opened.sessionId }
+            assertEquals(
+                "Dropped session must not auto-reconnect while covered by VaultLockScreen",
+                com.ivarna.akassh.core.terminal.SessionConnectionState.DISCONNECTED,
+                whileCovered.connectionState,
+            )
+            assertEquals(0, whileCovered.autoReconnects)
+            assertSame(initialSession, whileCovered.session)
+            assertTrue(AppRuntime.tunnels.activeTunnels.value.isEmpty())
+
+            // Dead-session probe callback while covered must also not reconnect.
+            AppRuntime::class.java.getDeclaredMethod("onDeadSession").apply { isAccessible = true }.invoke(AppRuntime)
+            ShadowLooper.idleMainLooper()
+            assertEquals(0, AppRuntime.sessions.sessions.value.single { it.id == opened.sessionId }.autoReconnects)
+
+            // Once the user authenticates and clears isUnlockDue, deferred foreground reconnect runs.
+            AppRuntime.vaultAutoLock.onAuthenticated()
+            awaitCondition {
+                val afterAuth = AppRuntime.sessions.sessions.value.single { it.id == opened.sessionId }
+                afterAuth.autoReconnects == 1 && afterAuth.session !== initialSession
+            }
+
+            AppRuntime.endSftpTransfer()
+        } finally {
+            com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, false)
+        }
+    }
+
+    @Test
+    fun sftpTransfer_preOnStartAfterSleepGrace_isRejectedWithoutStartingSessionOrDeferringAutoLock() {
+        com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, true)
+        try {
+            runBlocking { AppRuntime.vault.unlock() }
+            ShadowLooper.idleMainLooper()
+
+            // Simulate SAF picker launch (onStop -> onBackground) followed by >= 30s sleep,
+            // where onActivityResult runs before MainActivity.onStart() calls onForeground() (API 26-30).
+            AppRuntime.vaultAutoLock.onBackground()
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(35))
+
+            var openSessionCalled = false
+            val started = AppRuntime.sftpTransfers.downloadToStream(
+                hostId = "web",
+                hostTitle = "web",
+                remotePath = "/remote/secret.txt",
+                openSession = {
+                    openSessionCalled = true
+                    error("Must not dial SSH after auto-lock grace expired")
+                },
+                openOutput = { java.io.ByteArrayOutputStream() },
+            )
+            assertFalse("Transfer callback after grace expiry must be rejected before onStart", started)
+            assertFalse("openSession must not run after grace expiry", openSessionCalled)
+            assertEquals(0, AppRuntime.activeSftpTransferCount)
+
+            // Subsequent onStart -> onForeground locks the vault immediately instead of deferring.
+            AppRuntime.vaultAutoLock.onForeground()
+            assertTrue(
+                "Vault must lock on foreground return when grace expired",
+                AppRuntime.vault.state.value is VaultState.Locked,
+            )
+        } finally {
+            com.ivarna.akassh.core.utils.BatteryPreferences.setBiometricLockEnabled(app, false)
+        }
+    }
+
+    @Test
+    fun resetForTest_cleansUpTunnelsSftpTransfersVaultWakeLockAndServiceState() = runBlocking {
+        AppRuntime.vault.unlock()
+        assertTrue(AppRuntime.vault.state.value is VaultState.Unlocked)
+
+        val tunnelReleased = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fakeConnector = object : com.ivarna.akassh.core.ssh.SshConnector {
+            override suspend fun acquire(
+                profile: HostProfile,
+                lookup: com.ivarna.akassh.core.vault.HostLookup,
+                interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+            ): com.ivarna.akassh.core.ssh.SshSessionLease = com.ivarna.akassh.core.ssh.FakeLease(profile)
+
+            override suspend fun execCommand(
+                profile: HostProfile,
+                lookup: com.ivarna.akassh.core.vault.HostLookup,
+                interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                command: String,
+                timeoutMs: Long,
+                options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+            ): com.ivarna.akassh.core.ssh.SshExecResult = error("Unused")
+        }
+        val fakeForwarder = object : com.ivarna.akassh.core.tunnel.TunnelForwarder {
+            override fun open(
+                lease: com.ivarna.akassh.core.ssh.SshSessionLease,
+                rule: com.ivarna.akassh.core.vault.PortForwardRule,
+                options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+            ) = com.ivarna.akassh.core.tunnel.OpenForward(boundPort = rule.localPort) {
+                tunnelReleased.set(true)
+            }
+        }
+        AppRuntime.replaceTunnelsForTest { onCountChanged, onTunnelStarted ->
+            com.ivarna.akassh.core.tunnel.TunnelManager(
+                connector = fakeConnector,
+                onActiveCountChanged = onCountChanged,
+                forwarder = fakeForwarder,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+                onTunnelStarted = onTunnelStarted,
+            )
+        }
+
+        val profile = HostProfile(
+            id = "reset-host",
+            name = "Reset Host",
+            hostname = "127.0.0.1",
+            username = "akane",
+        )
+        val rule = com.ivarna.akassh.core.vault.PortForwardRule(
+            id = "reset-rule",
+            name = "Reset Rule",
+            hostId = profile.id,
+            direction = com.ivarna.akassh.core.vault.ForwardDirection.LOCAL,
+            localPort = 18080,
+            remoteHost = "127.0.0.1",
+            remotePort = 80,
+        )
+        assertTrue(
+            AppRuntime.tunnels.startTunnel(
+                rule,
+                profile,
+                com.ivarna.akassh.core.ssh.FakeLookup(profile),
+                com.ivarna.akassh.core.ssh.FakeInteraction(),
+            ).isSuccess,
+        )
+        assertEquals(1, AppRuntime.tunnels.activeCount)
+
+        val transferGate = kotlinx.coroutines.CompletableDeferred<com.ivarna.akassh.core.sftp.SftpSession>()
+        val transferStarted = AppRuntime.sftpTransfers.downloadToStream(
+            hostId = profile.id,
+            hostTitle = profile.name,
+            remotePath = "/remote/file.bin",
+            openSession = { transferGate.await() },
+            openOutput = { java.io.ByteArrayOutputStream() },
+        )
+        assertTrue("Expected SFTP transfer to start", transferStarted)
+        assertNotNull(AppRuntime.sftpTransfers.transferState.value)
+
+        val oldVault = AppRuntime.vault
+        val oldSsh = AppRuntime.ssh
+        val oldTunnels = AppRuntime.tunnels
+        val oldTransfers = AppRuntime.sftpTransfers
+        val sshCloseCountField = com.ivarna.akassh.core.ssh.SshConnectionManager::class.java
+            .getDeclaredField("closeCount")
+            .apply { isAccessible = true }
+        val closeCountBefore = sshCloseCountField.getInt(oldSsh)
+
+        com.ivarna.akassh.core.terminal.TerminalWakeLock.acquire(app)
+        assertTrue(com.ivarna.akassh.core.terminal.TerminalWakeLock.held.value)
+
+        AppRuntime.resetForTest()
+
+        assertTrue("resetForTest must stop and release active tunnels", tunnelReleased.get())
+        assertEquals("resetForTest must leave 0 active tunnels", 0, oldTunnels.activeCount)
+        assertEquals("resetForTest must invoke ssh.closeAll()", closeCountBefore + 1, sshCloseCountField.getInt(oldSsh))
+        assertTrue(
+            "resetForTest must cancel in-flight SFTP transfer",
+            oldTransfers.transferState.value == null || oldTransfers.transferState.value?.isCancelling == true,
+        )
+        assertTrue("resetForTest must lock the previous vault", oldVault.state.value is VaultState.Locked)
+        assertFalse("resetForTest must release TerminalWakeLock", com.ivarna.akassh.core.terminal.TerminalWakeLock.held.value)
+        assertEquals(0, AppRuntime.activeSftpTransferCount)
+        assertNull(AppRuntime.sftpQuickHost.value)
+    }
+
+    @Test
+    fun appRuntimeResetRule_resetsRuntimeEvenWhenStatementThrows() {
+        runBlocking { AppRuntime.vault.unlock() }
+        val oldVault = AppRuntime.vault
+        AppRuntime.sftpQuickHost.value = HostProfile(
+            id = "rule-host",
+            name = "Rule Host",
+            hostname = "127.0.0.1",
+            username = "akane",
+        )
+        val rule = AppRuntimeResetRule()
+        val failingStatement = object : org.junit.runners.model.Statement() {
+            override fun evaluate() {
+                throw IllegalStateException("simulated test failure")
+            }
+        }
+        val caught = runCatching {
+            rule.apply(
+                failingStatement,
+                org.junit.runner.Description.createTestDescription(javaClass, "simulated"),
+            ).evaluate()
+        }.exceptionOrNull()
+        assertTrue(caught is IllegalStateException)
+        assertTrue("AppRuntimeResetRule must lock vault on failure", oldVault.state.value is VaultState.Locked)
+        assertNull("AppRuntimeResetRule must clear sftpQuickHost on failure", AppRuntime.sftpQuickHost.value)
+    }
+
+    @Test
+    fun initialize_withDifferentApplicationInstance_resetsStaleRuntimeInsteadOfLeaking() {
+        runBlocking { AppRuntime.vault.unlock() }
+        val quickHost = HostProfile(
+            id = "leak-host",
+            name = "Leak Host",
+            hostname = "127.0.0.1",
+            username = "akane",
+            password = "leaked-password",
+        )
+        AppRuntime.sftpQuickHost.value = quickHost
+        val firstVault = AppRuntime.vault
+        val firstSessions = AppRuntime.sessions
+
+        val secondApp = object : Application() {
+            init {
+                attachBaseContext(app.baseContext)
+            }
+
+            override fun getApplicationContext(): android.content.Context = this
+        }
+
+        // Simulate a subsequent Robolectric test whose Application.onCreate() runs without a prior resetForTest().
+        AppRuntime.initialize(secondApp, MainActivity::class.java)
+
+        assertTrue("initialize with new Application must replace stale vault", AppRuntime.vault !== firstVault)
+        assertTrue("initialize with new Application must replace stale sessions", AppRuntime.sessions !== firstSessions)
+        assertNull("initialize with new Application must clear leaked sftpQuickHost", AppRuntime.sftpQuickHost.value)
+        assertTrue("previous vault must be locked on re-initialization", firstVault.state.value is VaultState.Locked)
     }
 }

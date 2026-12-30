@@ -125,26 +125,26 @@ class SshConfigParserTest {
         assertEquals(listOf(23, 22, 22), import.hosts.map { it.port })
     }
 
-    @Test
+    @Test(timeout = 10_000L)
     fun alternatingWildcards_doNotBacktrackExponentially() {
-        val pattern = "*a".repeat(20) + "*b"
-        val target = "a".repeat(50)
-        val matchingTarget = "a".repeat(50) + "b"
-        val startNs = System.nanoTime()
-        val import = parse(
-            """
-            Host $pattern
-                User matched
-            Host $target
-                User direct
-            Host $matchingTarget
-                User direct
-            """,
-        )
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-        assertEquals("direct", import.host(target).username)
-        assertEquals("matched", import.host(matchingTarget).username)
-        assertTrue("Expected linear glob matching (< 500 ms), took ${elapsedMs}ms", elapsedMs < 500)
+        // Exponential backtracking requires O(2^repeats) steps (~10^18 for repeats = 60) and times out.
+        for ((repeats, targetLen) in listOf(20 to 50, 60 to 160)) {
+            val pattern = "*a".repeat(repeats) + "*b"
+            val target = "a".repeat(targetLen)
+            val matchingTarget = target + "b"
+            val import = parse(
+                """
+                Host $pattern
+                    User matched
+                Host $target
+                    User direct
+                Host $matchingTarget
+                    User direct
+                """,
+            )
+            assertEquals("repeats=$repeats non-matching", "direct", import.host(target).username)
+            assertEquals("repeats=$repeats matching", "matched", import.host(matchingTarget).username)
+        }
     }
 
     @Test
@@ -472,5 +472,164 @@ class SshConfigParserTest {
         assertEquals("HOSPITAL\\ACİL DR", import.host("klinik-domain").username)
         assertEquals("ACİL DR@bastion.example.com:2222", import.jumpOf("behind-jump")?.host?.endpointLabel)
         assertTrue(import.warnings.isEmpty())
+    }
+
+    @Test
+    fun expandHostName_percentHBombRejectedWithoutOom_sec017() {
+        val mediumAlias = "a".repeat(100)
+        val over255 = parse("Host $mediumAlias\n  HostName %h%h%h%h")
+        assertEquals(
+            "Expanded HostName > 255 chars must be rejected with INVALID_VALUE",
+            listOf(SshConfigWarning(2, "hostname", Reason.INVALID_VALUE)),
+            over255.warnings,
+        )
+        assertEquals(mediumAlias, over255.host(mediumAlias).hostname)
+
+        // 64 KiB %h amplification bomb that previously expanded to >1 GiB and threw OutOfMemoryError.
+        val hugeAlias = "a".repeat(32_768)
+        val bombConfig = "Host $hugeAlias\n  HostName ${"%h".repeat(16_384)}\n"
+        val startNs = System.nanoTime()
+        val bomb = SshConfigParser.parse(bombConfig)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("64 KiB %h bomb should be rejected quickly (< 500 ms), took ${elapsedMs}ms", elapsedMs < 500)
+        assertTrue("Huge invalid host alias must not leak into imported entries", bomb.entries.isEmpty())
+        assertTrue(
+            "Expected INVALID_VALUE warning for hostname",
+            SshConfigWarning(2, "hostname", Reason.INVALID_VALUE) in bomb.warnings,
+        )
+    }
+
+    @Test
+    fun endpoint_rejectsControlBiDiWhitespaceAndLeadingDashHostnames_sec017() {
+        val import = parse(
+            """
+            Host bidi-hn
+                HostName evil${"\u202E"}.example.com
+            Host ctrl-hn
+                HostName "bad${"\u0007"}host"
+            Host dash-hn
+                HostName -oProxyCommand=id
+            Host space-hn
+                HostName "two words"
+            Host "evil${"\u202E"}.example.com"
+            Host "-oProxyCommand=id"
+            Host ok-pct
+                HostName fe80::1%%wlan0
+            """,
+        )
+        assertEquals("bidi-hn", import.host("bidi-hn").hostname)
+        assertEquals("ctrl-hn", import.host("ctrl-hn").hostname)
+        assertEquals("dash-hn", import.host("dash-hn").hostname)
+        assertEquals("space-hn", import.host("space-hn").hostname)
+        assertEquals("fe80::1%wlan0", import.host("ok-pct").hostname)
+        assertEquals(
+            listOf("bidi-hn", "ctrl-hn", "dash-hn", "space-hn", "ok-pct"),
+            import.entries.map { it.alias },
+        )
+        assertTrue(SshConfigWarning(2, "hostname", Reason.INVALID_VALUE) in import.warnings)
+        assertTrue(SshConfigWarning(4, "hostname", Reason.INVALID_VALUE) in import.warnings)
+        assertTrue(SshConfigWarning(6, "hostname", Reason.INVALID_VALUE) in import.warnings)
+        assertTrue(SshConfigWarning(8, "hostname", Reason.INVALID_VALUE) in import.warnings)
+        assertTrue(SshConfigWarning(9, "host", Reason.INVALID_VALUE) in import.warnings)
+        assertTrue(SshConfigWarning(10, "host", Reason.INVALID_VALUE) in import.warnings)
+
+        assertNull(SshConfigParser.parseQuickConnect("evil\u202E.example.com"))
+        assertNull(SshConfigParser.parseQuickConnect("bad\u0007.example.com"))
+        assertNull(SshConfigParser.parseQuickConnect("a".repeat(256)))
+    }
+
+    @Test
+    fun parse_largeProxyJumpConfig_completesNearLinearly_perf003() {
+        fun buildConfig(count: Int): String = buildString {
+            appendLine("Host *")
+            appendLine("  ProxyJump bastion")
+            appendLine("Host bastion")
+            appendLine("  HostName bastion.example.com")
+            for (i in 0 until count) {
+                appendLine("Host h$i")
+            }
+        }
+
+        val mediumStartNs = System.nanoTime()
+        val medium = SshConfigParser.parse(buildConfig(500))
+        val mediumElapsedMs = (System.nanoTime() - mediumStartNs) / 1_000_000L
+        assertEquals(501, medium.entries.size)
+        assertTrue("Expected 500 ProxyJump hosts to parse in < 500 ms, took ${mediumElapsedMs}ms", mediumElapsedMs < 500)
+
+        val largeStartNs = System.nanoTime()
+        val large = SshConfigParser.parse(buildConfig(2_000))
+        val largeElapsedMs = (System.nanoTime() - largeStartNs) / 1_000_000L
+        assertEquals(2_001, large.entries.size)
+        val bastionId = large.host("bastion").id
+        assertNull(large.host("bastion").jumpHostId)
+        assertEquals(bastionId, large.host("h0").jumpHostId)
+        assertEquals(bastionId, large.host("h1999").jumpHostId)
+        assertTrue("Expected 2000 ProxyJump hosts to parse in < 500 ms, took ${largeElapsedMs}ms", largeElapsedMs < 500)
+
+        // Shared endpoint across many hosts must also stay near-linear (O(1) endpoint-set lookup).
+        val sharedConfig = buildString {
+            appendLine("Host *")
+            appendLine("  HostName shared.example.com")
+            appendLine("  ProxyJump shared.example.com")
+            for (i in 0 until 1_000) {
+                appendLine("Host s$i")
+            }
+        }
+        val sharedStartNs = System.nanoTime()
+        val shared = SshConfigParser.parse(sharedConfig)
+        val sharedElapsedMs = (System.nanoTime() - sharedStartNs) / 1_000_000L
+        assertEquals(1_000, shared.entries.size)
+        assertTrue("Expected 1000 shared-endpoint hosts to parse in < 500 ms, took ${sharedElapsedMs}ms", sharedElapsedMs < 500)
+    }
+
+    @Test
+    fun parse_honorsCooperativeCancellation_perf003() {
+        val config = buildString {
+            for (i in 0 until 500) {
+                appendLine("Host h$i")
+                appendLine("  HostName h$i.example.com")
+            }
+        }
+        var checks = 0
+        var cancelled = false
+        try {
+            SshConfigParser.parse(
+                config,
+                checkCancelled = {
+                    if (++checks >= 3) throw java.util.concurrent.CancellationException("cancelled")
+                },
+            )
+        } catch (_: java.util.concurrent.CancellationException) {
+            cancelled = true
+        }
+        assertTrue("Expected parse to abort promptly when checkCancelled throws", cancelled)
+        assertEquals(3, checks)
+    }
+
+    @Test
+    fun parseAndQuickConnect_rejectSupplementaryPlaneFormatCodePoints() {
+        val tagChar = "\uDB40\uDC01" // U+E0001 LANGUAGE TAG (Unicode Cf in Plane 14)
+        val parsed = SshConfigParser.parse(
+            """
+            Host good-alias
+              HostName good${tagChar}.example.com
+            Host bad${tagChar}alias
+              HostName 10.0.0.1
+            """.trimIndent(),
+        )
+        assertEquals(listOf("good-alias"), parsed.entries.map { it.alias })
+        assertEquals("good-alias", parsed.entries.single().host.hostname)
+        assertTrue(
+            "Expected INVALID_VALUE warning for supplementary Cf HostName: ${parsed.warnings}",
+            parsed.warnings.any { it.keyword == "hostname" && it.reason == SshConfigWarning.Reason.INVALID_VALUE },
+        )
+        assertTrue(
+            "parseQuickConnect must reject supplementary Cf hostname",
+            SshConfigParser.parseQuickConnect("user@host${tagChar}.example.com") == null,
+        )
+        assertTrue(
+            "isValidUsername must reject supplementary Cf",
+            !SshConfigParser.isValidUsername("user${tagChar}"),
+        )
     }
 }

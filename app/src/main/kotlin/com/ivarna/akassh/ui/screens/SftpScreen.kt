@@ -1,8 +1,8 @@
 package com.ivarna.akassh.ui.screens
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,10 +60,6 @@ import androidx.compose.material.icons.sharp.MoreVert
 import androidx.compose.material.icons.sharp.Refresh
 import androidx.compose.material.icons.sharp.Upload
 import androidx.compose.material.icons.sharp.Visibility
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -73,6 +69,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -98,6 +95,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -111,7 +109,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.sftp.RemoteFileEntry
 import com.ivarna.akassh.core.sftp.SftpOverwritePrompt
 import com.ivarna.akassh.core.sftp.SftpPaths
@@ -122,12 +119,20 @@ import com.ivarna.akassh.core.sftp.SftpTransferEvent
 import com.ivarna.akassh.core.sftp.SftpTransferManager
 import com.ivarna.akassh.core.sftp.SftpTransferState
 import com.ivarna.akassh.core.sftp.SftpUploadSource
+import com.ivarna.akassh.core.sftp.sftpNameProblem
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.utils.SafFileHelper
+import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
-import com.ivarna.akassh.core.vault.VaultRepository
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaConfirmDialog
+import com.ivarna.akassh.ui.components.aka.AkaDestructiveButton
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaFieldLabel
+import com.ivarna.akassh.ui.components.aka.AkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaRow
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -170,12 +175,13 @@ private val FILE_ROW_HEIGHT = 52.dp
 fun SftpScreen(
     host: HostProfile,
     sftpRepository: SftpRepository,
-    vault: VaultRepository,
+    hostLookup: HostLookup,
     interaction: SshInteraction,
     connectOptions: () -> SshConnectOptions,
+    transferManager: SftpTransferManager,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
+    vaultAccessGate: VaultAccessGate = VaultAccessGate { true },
     isCovered: Boolean = false,
 ) {
     // Another host starts from scratch, with the old one's browsing session closed.
@@ -188,7 +194,7 @@ fun SftpScreen(
             SftpBrowser(
                 context = context.applicationContext,
                 host = host,
-                openSession = { sftpRepository.open(host, vault, interaction, connectOptions()) },
+                openSession = { sftpRepository.open(host, hostLookup, interaction, connectOptions()) },
                 scope = scope,
                 initialPath = savedPath,
                 transferManager = transferManager,
@@ -216,7 +222,7 @@ fun SftpScreen(
             }
         }
         DisposableEffect(browser) { onDispose { browser.close() } }
-        SftpBrowserContent(browser, isCovered, onBack, modifier)
+        SftpBrowserContent(browser, vaultAccessGate, isCovered, onBack, modifier)
     }
 }
 
@@ -242,7 +248,7 @@ internal class SftpBrowser(
     private val openSession: suspend () -> SftpSession,
     private val scope: CoroutineScope,
     initialPath: String,
-    private val transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
+    private val transferManager: SftpTransferManager,
 ) {
     var phase by mutableStateOf<SftpPhase>(SftpPhase.Connecting)
         private set
@@ -275,8 +281,10 @@ internal class SftpBrowser(
 
     private val history = ArrayDeque<String>()
     private val listStates = HashMap<String, LazyListState>()
+    private var unresolvedSymlinks by mutableStateOf<Set<String>>(emptySet())
     private var session: SftpSession? = null
     private var loadJob: Job? = null
+    private var resolveJob: Job? = null
 
     /** Going back to a folder finds it scrolled as it was. */
     fun listState(path: String): LazyListState = listStates.getOrPut(path) { LazyListState() }
@@ -314,6 +322,7 @@ internal class SftpBrowser(
     fun open(target: String, remember: Boolean = true) {
         val current = session ?: return
         loadJob?.cancel()
+        resolveJob?.cancel()
         isLoading = true
         loadJob = scope.launch {
             try {
@@ -341,8 +350,30 @@ internal class SftpBrowser(
     }
 
     fun sortBy(order: SftpSort) {
+        if (sort == order) return
         sort = order
-        refresh()
+        entries = entries.sortedWith(SftpSession.comparator(order))
+    }
+
+    fun isUnresolvedSymlink(entry: RemoteFileEntry): Boolean =
+        entry.isSymlink && entry.path in unresolvedSymlinks
+
+    fun onEntryClick(entry: RemoteFileEntry, onSelect: (RemoteFileEntry) -> Unit) {
+        when {
+            entry.isDirectory -> open(entry.path)
+            isUnresolvedSymlink(entry) -> resolveSymlink(entry) { resolved ->
+                if (resolved.isDirectory) open(resolved.path) else onSelect(resolved)
+            }
+            else -> onSelect(entry)
+        }
+    }
+
+    fun onEntryMore(entry: RemoteFileEntry, onSelect: (RemoteFileEntry) -> Unit) {
+        if (isUnresolvedSymlink(entry)) {
+            resolveSymlink(entry, onSelect)
+        } else {
+            onSelect(entry)
+        }
     }
 
     fun toggleHidden() {
@@ -365,7 +396,7 @@ internal class SftpBrowser(
         val entry = request.entry
         perform("Deleting ${entry.name}…") { session ->
             if (entry.isDirectory && !entry.isSymlink && request.childCount == null) {
-                val count = session.list(entry.path, showHidden = true).size
+                val count = session.childCount(entry.path)
                 if (count > 0) {
                     pendingDelete = request.copy(childCount = count)
                     return@perform
@@ -434,14 +465,50 @@ internal class SftpBrowser(
     /** Cleans up only the browsing session and directory-listing job; in-flight transfers survive. */
     fun close() {
         loadJob?.cancel()
+        resolveJob?.cancel()
         session?.close()
         session = null
     }
 
     private suspend fun show(session: SftpSession, target: String) {
-        val listed = session.list(target, showHidden, sort)
-        entries = listed
+        val requestedSort = sort
+        val listing = session.listWithUnresolved(target, showHidden, requestedSort)
+        entries = if (sort == requestedSort) {
+            listing.entries
+        } else {
+            listing.entries.sortedWith(SftpSession.comparator(sort))
+        }
+        unresolvedSymlinks = listing.unresolvedSymlinkPaths
         path = SftpPaths.normalize(target)
+    }
+
+    private fun resolveSymlink(entry: RemoteFileEntry, onResolved: (RemoteFileEntry) -> Unit) {
+        val current = session ?: return
+        if (busy != null) return
+        val originPath = path
+        busy = "Inspecting ${entry.name}…"
+        resolveJob = scope.launch {
+            val resolved: RemoteFileEntry
+            try {
+                resolved = current.resolveEntry(entry)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onFailure(current, e)
+                return@launch
+            } finally {
+                if (resolveJob === currentCoroutineContext()[Job]) {
+                    busy = null
+                    resolveJob = null
+                }
+            }
+            if (session !== current || path != originPath || phase != SftpPhase.Ready) return@launch
+            unresolvedSymlinks = unresolvedSymlinks - entry.path
+            entries = entries
+                .map { if (it.path == entry.path) resolved else it }
+                .sortedWith(SftpSession.comparator(sort))
+            onResolved(resolved)
+        }
     }
 
     private fun perform(label: String, refreshAfter: Boolean = true, work: suspend (SftpSession) -> Unit) {
@@ -473,14 +540,7 @@ internal class SftpBrowser(
     }
 }
 
-internal fun sanitizeSftpUploadName(displayName: String?, lastPathSegment: String?): String =
-    com.ivarna.akassh.core.sftp.sanitizeSftpUploadName(displayName, lastPathSegment)
-
 private fun Throwable.readable(): String = message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
-
-/** Why [name] can't be the name of a file, or null if it can. */
-internal fun sftpNameProblem(name: String): String? =
-    com.ivarna.akassh.core.sftp.sftpNameProblem(name)
 
 private val SFTP_SIZE_UNITS = listOf("KB", "MB", "GB", "TB")
 
@@ -510,16 +570,102 @@ private fun sftpDetails(entry: RemoteFileEntry): String = listOfNotNull(
     if (entry.modifiedEpochSec > 0) sftpDateLabel(entry.modifiedEpochSec) else null,
 ).joinToString(" · ")
 
+internal fun canDispatchSafTransfer(isCovered: Boolean, vaultAccessGate: VaultAccessGate): Boolean =
+    !isCovered && vaultAccessGate.isVaultAccessible()
+
+internal data class SftpPreviewCopyResult(
+    val copiedText: String,
+    val wasTruncated: Boolean,
+)
+
+/**
+ * Copies [text] from [SftpPreviewDialog], capping the clipboard payload to
+ * [TerminalClipboard.SHARE_LIMIT_CHARS] so 512 KiB previews never exceed Android's 1 MiB Binder
+ * transaction buffer (`TransactionTooLargeException`).
+ */
+internal fun copySftpPreviewText(
+    context: Context,
+    text: String,
+    limit: Int = TerminalClipboard.SHARE_LIMIT_CHARS,
+    copyToClipboard: (Context, String, Int) -> Unit = TerminalClipboard::copy,
+    showTruncatedToast: (Context, String) -> Unit = { ctx, message ->
+        Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+    },
+): SftpPreviewCopyResult {
+    require(limit >= 0) { "limit must be non-negative" }
+    val wasTruncated = text.length > limit
+    val copiedText = if (wasTruncated) {
+        val end = if (limit > 0 && text[limit - 1].isHighSurrogate()) limit - 1 else limit
+        text.substring(0, end)
+    } else {
+        text
+    }
+    copyToClipboard(context, copiedText, R.string.terminal_copied)
+    if (wasTruncated) {
+        val formattedLimit = String.format(Locale.getDefault(), "%,d", limit)
+        showTruncatedToast(
+            context,
+            "Copied first $formattedLimit characters — download the file for the full text",
+        )
+    }
+    return SftpPreviewCopyResult(copiedText = copiedText, wasTruncated = wasTruncated)
+}
+
+internal fun sftpOverwritePromptTitle(prompt: SftpOverwritePrompt): String =
+    if (prompt.names.size == 1) {
+        "Replace ${prompt.names.first()}?"
+    } else {
+        "Replace ${prompt.names.size} files?"
+    }
+
+internal fun sftpOverwritePromptMessage(prompt: SftpOverwritePrompt): String {
+    val host = prompt.hostTitle.ifBlank { "the server" }
+    val dir = prompt.remoteDir.ifBlank { "/" }
+    val shown = prompt.names.take(5).joinToString()
+    val suffix = if (prompt.names.size > 5) " and ${prompt.names.size - 5} more." else "."
+    return "Already on $host ($dir): $shown$suffix"
+}
+
+/**
+ * Global upload overwrite confirmation rendered at root level so leaving [SftpScreen] while an
+ * upload is preparing never orphans the prompt or obscures which host and folder will be modified.
+ */
+@Composable
+internal fun SftpOverwriteDialog(
+    prompt: SftpOverwritePrompt,
+    onReplace: () -> Unit,
+    onSkip: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    key(prompt) {
+        AkaDialog(
+            title = sftpOverwritePromptTitle(prompt),
+            onDismiss = onCancel,
+            confirmButton = { AkaDestructiveButton("Replace", onClick = onReplace) },
+            dismissButton = {
+                AkaButton(
+                    text = if (prompt.canSkip) "Skip" else "Cancel",
+                    onClick = if (prompt.canSkip) onSkip else onCancel,
+                    kind = AkaButtonKind.SECONDARY,
+                )
+            },
+            dismissOnClickOutside = false,
+        ) {
+            Text(sftpOverwritePromptMessage(prompt))
+        }
+    }
+}
+
 @Composable
 private fun SftpBrowserContent(
     browser: SftpBrowser,
+    vaultAccessGate: VaultAccessGate,
     isCovered: Boolean,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val transfer by browser.transferState.collectAsState()
-    val overwrite by browser.overwritePrompt.collectAsState()
     var selected by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var renaming by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isNamingFolder by remember { mutableStateOf(false) }
@@ -530,18 +676,15 @@ private fun SftpBrowserContent(
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val path = downloadPath
         downloadPath = null
-        if (uri != null && path != null) browser.download(path, uri)
+        if (uri != null && path != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+            browser.download(path, uri)
+        }
     }
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val dir = uploadDir
         uploadDir = null
-        if (dir != null) browser.upload(uris, dir)
-    }
-    fun pick(launch: () -> Unit) {
-        try {
-            launch()
-        } catch (_: ActivityNotFoundException) {
-            browser.say("This device has no file picker")
+        if (dir != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+            browser.upload(uris, dir)
         }
     }
 
@@ -571,7 +714,10 @@ private fun SftpBrowserContent(
                     onNewFolder = { isNamingFolder = true },
                     onUpload = {
                         uploadDir = browser.path
-                        pick { uploadPicker.launch(arrayOf("*/*")) }
+                        SafFileHelper.launchSafPicker(
+                            launch = { uploadPicker.launch(arrayOf("*/*")) },
+                            onActivityNotFound = { browser.say("This device has no file picker") },
+                        )
                     },
                     onSort = { browser.sortBy(it) },
                     onToggleHidden = { browser.toggleHidden() },
@@ -632,7 +778,10 @@ private fun SftpBrowserContent(
             onOpen = { browser.open(entry.path) },
             onDownload = {
                 downloadPath = entry.path
-                pick { downloadPicker.launch(entry.name) }
+                SafFileHelper.launchSafPicker(
+                    launch = { downloadPicker.launch(entry.name) },
+                    onActivityNotFound = { browser.say("This device has no file picker") },
+                )
             },
             onPreview = { browser.openPreview(entry) },
             onRename = { renaming = entry },
@@ -681,24 +830,10 @@ private fun SftpBrowserContent(
             onDismiss = { browser.pendingDelete = null },
         )
     }
-    overwrite?.let { request ->
-        SftpConfirmDialog(
-            title = if (request.names.size == 1) "Replace ${request.names.first()}?" else "Replace ${request.names.size} files?",
-            text = "Already on the server: " + request.names.take(5).joinToString() +
-                if (request.names.size > 5) " and ${request.names.size - 5} more." else ".",
-            confirm = "Replace",
-            dismiss = if (request.canSkip) "Skip" else "Cancel",
-            onConfirm = { browser.respondToOverwrite(replace = true) },
-            onDecline = {
-                if (request.canSkip) browser.respondToOverwrite(replace = false) else browser.cancelTransfer()
-            },
-            onDismiss = { browser.cancelTransfer() },
-        )
-    }
     browser.preview?.let { preview ->
         SftpPreviewDialog(
             preview = preview,
-            onCopy = { TerminalClipboard.copy(context, preview.text, R.string.terminal_copied) },
+            onCopy = { copySftpPreviewText(context, preview.text) },
             onDismiss = { browser.preview = null },
         )
     }
@@ -748,9 +883,9 @@ private fun SftpTopBar(
             SftpBarButton(Icons.AutoMirrored.Sharp.Sort, "Sort and view", enabled && !isCovered) {
                 if (!isCovered) isMenuOpen = true
             }
-            DropdownMenu(
+            AkaMenu(
                 expanded = isSftpTopBarMenuExpanded(isMenuOpen, isCovered),
-                onDismissRequest = { isMenuOpen = false },
+                onDismiss = { isMenuOpen = false },
             ) {
                 val orders = listOf(
                     SftpSort.NAME to "Name",
@@ -1009,8 +1144,8 @@ private fun SftpFileList(browser: SftpBrowser, onSelect: (RemoteFileEntry) -> Un
                     isFolder = entry.isDirectory,
                     name = entry.name,
                     details = remember(entry) { sftpDetails(entry) },
-                    onClick = { if (entry.isDirectory) browser.open(entry.path) else onSelect(entry) },
-                    onMore = { onSelect(entry) },
+                    onClick = { browser.onEntryClick(entry, onSelect) },
+                    onMore = { browser.onEntryMore(entry, onSelect) },
                 )
             }
         }
@@ -1175,38 +1310,56 @@ private fun SftpNameDialog(
         val stem = initial.lastIndexOf('.').takeIf { it > 0 } ?: initial.length
         mutableStateOf(TextFieldValue(initial, TextRange(0, stem)))
     }
+    val colors = MaterialTheme.colorScheme
+    val inks = AkaTheme.inks
     val problem = sftpNameProblem(value.text)
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            OutlinedTextField(
-                value = value,
-                onValueChange = { value = it },
-                label = { Text("Name") },
-                singleLine = true,
-                // An empty field is no mistake yet.
-                isError = problem != null && value.text.isNotEmpty(),
-                supportingText = { if (problem != null && value.text.isNotEmpty()) Text(problem) },
-                keyboardOptions = KeyboardOptions(autoCorrect = false, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { if (problem == null) onConfirm(value.text) }),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(focus),
-            )
-        },
+    AkaDialog(
+        title = title,
+        onDismiss = onDismiss,
         confirmButton = {
             AkaButton(text = confirm, onClick = { onConfirm(value.text) }, enabled = problem == null)
         },
         dismissButton = {
             AkaButton(text = "Cancel", onClick = onDismiss, kind = AkaButtonKind.SECONDARY)
         },
-    )
+        dismissOnClickOutside = false,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs)) {
+            AkaFieldLabel("Name")
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                singleLine = true,
+                // An empty field is no mistake yet.
+                isError = problem != null && value.text.isNotEmpty(),
+                supportingText = if (problem != null && value.text.isNotEmpty()) {
+                    { Text(problem) }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(autoCorrect = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (problem == null) onConfirm(value.text) }),
+                shape = MaterialTheme.shapes.small,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = inks.tile,
+                    unfocusedContainerColor = inks.tile,
+                    errorContainerColor = inks.tile,
+                    focusedBorderColor = colors.secondary,
+                    unfocusedBorderColor = inks.controlLine,
+                    cursorColor = colors.secondary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focus)
+                    .semantics { contentDescription = "Name" },
+            )
+        }
+    }
 }
 
-/** For what can't be taken back. [onDecline] is the second button; [onDismiss] also Back and a tap outside. */
+/** For what can't be taken back. */
 @Composable
 private fun SftpConfirmDialog(
     title: String,
@@ -1215,24 +1368,15 @@ private fun SftpConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
     dismiss: String = "Cancel",
-    onDecline: () -> Unit = onDismiss,
 ) {
-    val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { Text(text) },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                shape = MaterialTheme.shapes.small,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
-                modifier = Modifier.heightIn(min = AkaSpacing.touch),
-            ) { Text(confirm) }
-        },
-        dismissButton = {
-            AkaButton(text = dismiss, onClick = onDecline, kind = AkaButtonKind.SECONDARY)
-        },
+    AkaConfirmDialog(
+        title = title,
+        text = text,
+        confirmLabel = confirm,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
+        dismissLabel = dismiss,
+        destructive = true,
     )
 }
 

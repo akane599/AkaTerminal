@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.ssh
 
+import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.vault.AuthMethod
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
@@ -7,14 +8,20 @@ import com.ivarna.akassh.core.vault.KeyAlgorithm
 import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.core.vault.SshKeyManager
 import com.ivarna.akassh.core.vault.SshKeyRecord
+import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
+import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.canonicalHostKeyId
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.ServerSocketFactory
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -38,7 +45,7 @@ class JschDialerSecurityTest {
 
     @Before
     fun setUp() {
-        assumeTrue(File(SSHD).canExecute())
+        RealServerTestGate.require(File(SSHD).canExecute(), "Missing executable $SSHD")
         userKey = SshKeyManager.generateKey("user", KeyAlgorithm.ED25519)
     }
 
@@ -128,7 +135,7 @@ class JschDialerSecurityTest {
                 dialer.dial(target, lookup, FakeInteraction(trust = false), SshConnectOptions(), via = bastionLease)
             }.exceptionOrNull()
             assertTrue("expected JSchException on rejected target host key, got $rejected", rejected is JSchException)
-            assertTrue("no leftover -L listener after failed dial", bastionLease.session.portForwardingL.isEmpty())
+            assertTrue("no leftover -L listener after failed dial", bastionLink.session.portForwardingL.isEmpty())
 
             // Accepted target must be recorded under the real target's canonicalHostKeyId, never an ephemeral port.
             val targetLink = dialer.dial(
@@ -143,7 +150,7 @@ class JschDialerSecurityTest {
             } finally {
                 targetLink.disconnect()
             }
-            assertTrue("no leftover -L listener after successful dial", bastionLease.session.portForwardingL.isEmpty())
+            assertTrue("no leftover -L listener after successful dial", bastionLink.session.portForwardingL.isEmpty())
             val expectedIds = setOf(
                 canonicalHostKeyId("127.0.0.1", bastionServer.port),
                 canonicalHostKeyId("127.0.0.1", targetServer.port),
@@ -215,7 +222,7 @@ class JschDialerSecurityTest {
             var forwardsDuringPrompt: List<String>? = null
             val targetInteraction = object : SshInteraction {
                 override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean {
-                    forwardsDuringPrompt = bastionLease.session.portForwardingL.toList()
+                    forwardsDuringPrompt = bastionLink.session.portForwardingL.toList()
                     return true
                 }
 
@@ -241,10 +248,45 @@ class JschDialerSecurityTest {
             )
             assertTrue(
                 "ProxyJump loopback forward must remain closed after connect",
-                bastionLease.session.portForwardingL.isEmpty(),
+                bastionLink.session.portForwardingL.isEmpty(),
             )
         } finally {
             bastionLease.close()
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun midSessionRekey_whileVaultLocked_keepsSessionAlive() = runBlocking {
+        val server = startSshd("rekey-locked", userKey.publicKeyOpenSsh, extraConfig = "RekeyLimit default 1")
+        val profile = profileFor("rekey-locked", server.port, userKey.id)
+        val lookup = mapLookup(listOf(profile), listOf(userKey))
+        val vault = VaultRepository(
+            File(temp.root, "rekey-vault.enc"),
+            SoftwareAesGcmVaultCipher(ByteArray(32) { 13 }),
+        ).also { it.unlock() }
+        val dialer = JschDialer(HostKeyVerifier(vault))
+
+        val link = dialer.dial(profile, lookup, FakeInteraction(trust = true), SshConnectOptions(), via = null)
+        try {
+            assertTrue(link.isConnected)
+            vault.lock()
+
+            // Trigger both client-initiated rekey and wait past server RekeyLimit default 1s.
+            link.session.rekey()
+            Thread.sleep(2_200)
+
+            assertTrue("session must remain connected after mid-session rekey while vault is locked", link.isConnected)
+            val exec = link.session.openChannel("exec") as ChannelExec
+            try {
+                exec.setCommand("true")
+                exec.connect(5_000)
+                awaitTrue { exec.isClosed }
+                assertEquals(0, exec.exitStatus)
+            } finally {
+                exec.disconnect()
+            }
+        } finally {
+            link.disconnect()
         }
     }
 
@@ -252,6 +294,7 @@ class JschDialerSecurityTest {
         label: String,
         authorizedPublicKey: String,
         hostKeyPem: String = SshKeyManager.generateKey("$label-host", KeyAlgorithm.ED25519).privateKeyPem,
+        extraConfig: String = "",
     ): TestSshd {
         val dir = temp.newFolder(label)
         val hostKeyFile = File(dir, "host_key").apply {
@@ -264,15 +307,16 @@ class JschDialerSecurityTest {
         val port = ServerSocket(0).use { it.localPort }
         val configFile = File(dir, "sshd_config").apply {
             writeText(
-                """
-                ListenAddress 127.0.0.1:$port
-                HostKey $hostKeyFile
-                AuthorizedKeysFile $authorizedFile
-                AllowTcpForwarding yes
-                PidFile none
-                StrictModes no
-                UsePAM no
-                """.trimIndent() + "\n",
+                buildString {
+                    appendLine("ListenAddress 127.0.0.1:$port")
+                    appendLine("HostKey $hostKeyFile")
+                    appendLine("AuthorizedKeysFile $authorizedFile")
+                    appendLine("AllowTcpForwarding yes")
+                    appendLine("PidFile none")
+                    appendLine("StrictModes no")
+                    appendLine("UsePAM no")
+                    if (extraConfig.isNotBlank()) appendLine(extraConfig)
+                },
             )
         }
         val logFile = File(dir, "sshd.log")
@@ -281,7 +325,10 @@ class JschDialerSecurityTest {
             .redirectOutput(logFile)
             .start()
         awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !process.isAlive }
-        assumeTrue("sshd doesn't run without root here (${logFile.readText()})", process.isAlive)
+        RealServerTestGate.require(
+            process.isAlive,
+            if (process.isAlive) "" else "sshd doesn't run without root here (${logFile.readText().trim()})",
+        )
         return TestSshd(port, process).also { servers += it }
     }
 
@@ -311,12 +358,49 @@ class JschDialerSecurityTest {
     }
 
     private fun leaseOf(profile: HostProfile, link: SshLink): SshSessionLease = object : SshSessionLease {
-        override val session = link.session
+        private val closed = AtomicBoolean()
         override val hostProfile = profile
         override val resolvedRemoteAddress = link.remoteAddress
-        override val isConnected get() = link.isConnected
+        override val isConnected get() = !closed.get() && link.isConnected
         override fun setKeepAliveSeconds(seconds: Int) = Unit
-        override fun close() = link.disconnect()
+        override fun openChannel(type: String): Channel {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            return link.session.openChannel(type)
+        }
+        override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            error("Unused in test")
+        }
+        override fun setPortForwardingL(
+            bindAddress: String,
+            lport: Int,
+            host: String,
+            rport: Int,
+            serverSocketFactory: ServerSocketFactory?,
+            connectTimeoutMs: Int,
+        ): Int {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            return if (serverSocketFactory != null || connectTimeoutMs > 0) {
+                link.session.setPortForwardingL(bindAddress, lport, host, rport, serverSocketFactory, connectTimeoutMs)
+            } else {
+                link.session.setPortForwardingL(bindAddress, lport, host, rport)
+            }
+        }
+        override fun delPortForwardingL(bindAddress: String, lport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.delPortForwardingL(bindAddress, lport)
+        }
+        override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.setPortForwardingR(bindAddress, rport, host, lport)
+        }
+        override fun delPortForwardingR(bindAddress: String?, rport: Int) {
+            if (closed.get()) throw IOException("SSH lease is closed")
+            link.session.delPortForwardingR(bindAddress, rport)
+        }
+        override fun close() {
+            if (closed.compareAndSet(false, true)) link.disconnect()
+        }
     }
 
     private fun awaitTrue(condition: () -> Boolean) {

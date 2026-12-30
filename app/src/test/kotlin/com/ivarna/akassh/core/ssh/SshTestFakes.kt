@@ -5,7 +5,9 @@ import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.KnownHostEntry
 import com.ivarna.akassh.core.vault.KnownHostsStore
 import com.ivarna.akassh.core.vault.SshKeyRecord
-import com.jcraft.jsch.Session
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ServerSocketFactory
+import java.io.IOException
 
 internal fun host(id: String, jump: String? = null, name: String = id, keepAlive: Int? = null) = HostProfile(
     id = id,
@@ -74,11 +76,47 @@ internal class FakeLease(override val hostProfile: HostProfile) : SshSessionLeas
     @Volatile
     var closeCount = 0
 
-    override val session: Session get() = error("No real session")
     override val resolvedRemoteAddress = "192.0.2.1"
     override val isConnected: Boolean get() = closeCount == 0
 
     override fun setKeepAliveSeconds(seconds: Int) = Unit
+
+    override fun openChannel(type: String): Channel {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
+
+    override fun openDirectTcpIp(host: String, port: Int, connectTimeoutMs: Int): SshDirectStream {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
+
+    override fun setPortForwardingL(
+        bindAddress: String,
+        lport: Int,
+        host: String,
+        rport: Int,
+        serverSocketFactory: ServerSocketFactory?,
+        connectTimeoutMs: Int,
+    ): Int {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
+
+    override fun delPortForwardingL(bindAddress: String, lport: Int) {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
+
+    override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
+
+    override fun delPortForwardingR(bindAddress: String?, rport: Int) {
+        if (closeCount > 0) throw IOException("SSH lease is closed")
+        error("No real session")
+    }
 
     @Synchronized
     override fun close() {

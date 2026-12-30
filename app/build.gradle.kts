@@ -1,4 +1,5 @@
 import org.gradle.api.tasks.bundling.AbstractArchiveTask
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 // F-Droid reproducible builds: disable baseline profiles using Groovy script
@@ -48,14 +49,50 @@ android {
     if (keystorePropertiesFile.exists()) {
         keystorePropertiesFile.inputStream().use(keystoreProperties::load)
     }
+    val requiredSigningKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    val missingSigningKeys = if (keystorePropertiesFile.exists()) {
+        requiredSigningKeys.filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+    } else {
+        emptyList()
+    }
+    val hasCompleteSigningConfig = keystorePropertiesFile.exists() && missingSigningKeys.isEmpty()
+
+    fun requireSigningProp(key: String): String =
+        keystoreProperties.getProperty(key)?.takeIf { it.isNotBlank() }
+            ?: throw GradleException("keystore.properties is missing required property '$key'")
+
+    if (missingSigningKeys.isNotEmpty()) {
+        val message =
+            "keystore.properties is missing required property '${missingSigningKeys.first()}' " +
+                "(missing: ${missingSigningKeys.joinToString(", ")})"
+        logger.warn("$message; release signing is unavailable for release packaging tasks")
+        val releaseSigningTasks = setOf(
+            "assembleRelease",
+            "bundleRelease",
+            "packageRelease",
+            "signReleaseBundle",
+            "validateSigningRelease",
+        )
+        if (gradle.startParameter.taskNames.any { it.substringAfterLast(':') in releaseSigningTasks }) {
+            throw GradleException(message)
+        }
+        gradle.taskGraph.whenReady {
+            val requestedReleaseSigning = allTasks.any { task ->
+                task.project == project && task.name in releaseSigningTasks
+            }
+            if (requestedReleaseSigning) {
+                throw GradleException(message)
+            }
+        }
+    }
 
     signingConfigs {
         create("release") {
-            if (keystorePropertiesFile.exists()) {
-                storeFile = file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
+            if (hasCompleteSigningConfig) {
+                storeFile = rootProject.file(requireSigningProp("storeFile"))
+                storePassword = requireSigningProp("storePassword")
+                keyAlias = requireSigningProp("keyAlias")
+                keyPassword = requireSigningProp("keyPassword")
             }
         }
     }
@@ -64,7 +101,7 @@ android {
         release {
             // F-Droid has no keystore.properties; an empty signingConfig
             // ("release" without storeFile) fails assemble. Sign only locally.
-            if (keystorePropertiesFile.exists()) {
+            if (hasCompleteSigningConfig) {
                 signingConfig = signingConfigs.getByName("release")
             }
             isMinifyEnabled = true
@@ -86,9 +123,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
     testOptions {
         unitTests {
@@ -115,6 +149,7 @@ android {
                 // BouncyCastle's tables for the Picnic signature and messages for X.509 reviews: 1.3 MB
                 // that nothing here loads.
                 "org/bouncycastle/pqc/crypto/picnic/**",
+                "org/bouncycastle/pqc/legacy/picnic/**",
                 "org/bouncycastle/x509/**",
                 // Baseline profiles are off for F-Droid reproducible builds.
                 "**.prof",
@@ -131,6 +166,12 @@ android {
 }
 
 // Reproducible builds configuration for F-Droid
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
@@ -163,11 +204,8 @@ dependencies {
     implementation(libs.jsch)
     implementation(libs.bouncycastle)
 
-    // Embedded terminal (termux-app GPLv3: the app stays open source; see LICENSE/README).
-    // The view is the published v0.118.0; the emulator is our patched :terminal-emulator source.
-    implementation(libs.termux.terminal.view) {
-        exclude(group = "com.github.termux.termux-app", module = "terminal-emulator")
-    }
+    // Embedded terminal (termux-app v0.118.3 GPLv3: vendored local modules; see LICENSE/README).
+    implementation(project(":terminal-view"))
     implementation(project(":terminal-emulator"))
 
     testImplementation(libs.junit)
@@ -175,6 +213,8 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core.ktx)
     testImplementation(libs.androidx.junit)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.ui.test.junit4)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.core.ktx)
     debugImplementation(libs.androidx.ui.tooling)

@@ -1,5 +1,6 @@
 package com.ivarna.akassh.core.mosh
 
+import com.ivarna.akassh.RealServerTestGate
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalTransport
@@ -7,7 +8,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.AssumptionViolatedException
 import org.junit.Before
 import org.junit.Test
@@ -192,7 +192,7 @@ class MoshRealServerIntegrationTest {
 
     internal companion object {
         const val MOSH_SERVER = "/usr/bin/mosh-server"
-        const val REQUIRE_REAL_SERVER_PROP = "akassh.requireRealServerTests"
+        const val REQUIRE_REAL_SERVER_PROP = RealServerTestGate.REQUIRE_REAL_SERVER_PROP
         const val TIMEOUT_MS = 20_000L
         const val LOSS_SEED = 1
 
@@ -201,15 +201,7 @@ class MoshRealServerIntegrationTest {
             message: String,
             ciEnv: String? = System.getenv("CI"),
             requireProp: String? = System.getProperty(REQUIRE_REAL_SERVER_PROP),
-        ) {
-            val required = ciEnv.equals("true", ignoreCase = true) ||
-                requireProp.equals("true", ignoreCase = true)
-            if (required) {
-                assertTrue(message, available)
-            } else {
-                assumeTrue(message, available)
-            }
-        }
+        ) = RealServerTestGate.require(available, message, ciEnv, requireProp)
     }
 }
 

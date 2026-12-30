@@ -97,4 +97,23 @@ class AppExitTest {
 
         finishDeferred.await()
     }
+
+    @Test
+    fun `beginExit runs first before teardown steps and isolates failures`() {
+        val calls = mutableListOf<String>()
+        val actions = object : AppExit.Actions {
+            override fun beginExit() {
+                calls += "beginExit"
+                throw IllegalStateException("simulated beginExit failure")
+            }
+            override fun releaseWakeLock() { calls += "wakelock" }
+            override fun stopTunnels() { calls += "tunnels" }
+            override fun closeSessions() { calls += "sessions" }
+            override fun closeConnections() { calls += "connections" }
+            override fun lockVault() { calls += "vault" }
+            override fun finishUi() { calls += "finish" }
+        }
+        AppExit.run(actions)
+        assertEquals(listOf("beginExit") + steps, calls)
+    }
 }

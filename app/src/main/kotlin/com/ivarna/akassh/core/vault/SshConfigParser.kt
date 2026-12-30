@@ -63,10 +63,11 @@ object SshConfigParser {
         text: String,
         defaultUsername: String = "",
         newId: () -> String = { UUID.randomUUID().toString() },
+        checkCancelled: () -> Unit = {},
     ): SshConfigImport {
         val warnings = LinkedHashSet<SshConfigWarning>()
-        val blocks = readBlocks(text, warnings)
-        return ConfigResolver(blocks, warnings, defaultUsername, newId).resolve()
+        val blocks = readBlocks(text, warnings, checkCancelled)
+        return ConfigResolver(blocks, warnings, defaultUsername, newId, checkCancelled).resolve()
     }
 
     /** Parses `[ssh://][user@]host[:port]`; IPv6 needs `[brackets]` when a port follows. Null if malformed. */
@@ -78,25 +79,47 @@ object SshConfigParser {
      * (newlines, tabs, etc.). Spaces and Unicode letters (e.g. `"ACİL DR"`) are allowed.
      */
     fun isValidUsername(username: String): Boolean =
-        username.isNotBlank() && username.none { it.isISOControl() || (it.isWhitespace() && it != ' ') }
+        username.isNotBlank() &&
+            !PortForwardValidation.containsUnsafeDisplayCodePoint(username) &&
+            username.none { it.isWhitespace() && it != ' ' }
 }
 
 private const val DEFAULT_PORT = 22
 private const val MAX_JUMP_HOPS = 16
-private const val LOOPBACK = "127.0.0.1"
-private const val ALL_INTERFACES = "0.0.0.0"
+private const val MAX_HOSTNAME_LENGTH = PortForwardValidation.MAX_ADDRESS_LENGTH
 private const val URI_SCHEME = "ssh://"
 
 private class Option(val line: Int, val keyword: String, val args: List<String>)
 
-private class Block(val patterns: List<String>) {
+private class Block(val index: Int, val line: Int, val patterns: List<String>) {
     val options = mutableListOf<Option>()
+    private val positive: List<String>
+    private val negated: List<String>
+    val isExactOnly: Boolean
+    val exactAliases: List<String>
+
+    init {
+        val pos = mutableListOf<String>()
+        val neg = mutableListOf<String>()
+        for (pattern in patterns) {
+            if (pattern.startsWith("!")) neg += pattern.drop(1) else pos += pattern
+        }
+        positive = pos
+        negated = neg
+        isExactOnly = positive.isNotEmpty() && positive.all { '*' !in it && '?' !in it }
+        exactAliases = if (isExactOnly) {
+            positive.distinct().filter { alias -> negated.none { globMatches(it, alias) } }
+        } else {
+            emptyList()
+        }
+    }
+
+    val hasPositivePatterns: Boolean
+        get() = positive.isNotEmpty()
 
     /** At least one pattern matches, and no `!negated` one does. */
-    fun matches(alias: String): Boolean {
-        val (negated, positive) = patterns.partition { it.startsWith("!") }
-        return positive.any { globMatches(it, alias) } && negated.none { globMatches(it.drop(1), alias) }
-    }
+    fun matches(alias: String): Boolean =
+        positive.any { globMatches(it, alias) } && negated.none { globMatches(it, alias) }
 }
 
 private fun globMatches(pattern: String, value: String): Boolean {
@@ -127,29 +150,39 @@ private fun globMatches(pattern: String, value: String): Boolean {
 
 private val OPTION_LINE = Regex("""([^\s="]+)(?:\s*=\s*|\s+)(.*)""")
 
-private fun readBlocks(text: String, warnings: MutableSet<SshConfigWarning>): List<Block> {
+private fun readBlocks(
+    text: String,
+    warnings: MutableSet<SshConfigWarning>,
+    checkCancelled: () -> Unit,
+): List<Block> {
     // Options above the first Host apply to every host.
-    val blocks = mutableListOf(Block(listOf("*")))
+    val blocks = mutableListOf(Block(index = 0, line = 1, patterns = listOf("*")))
     text.removePrefix("\uFEFF").lineSequence().forEachIndexed { index, raw ->
+        if (index and 63 == 0) checkCancelled()
+        val lineNumber = index + 1
         val line = raw.trim()
         if (line.isEmpty() || line.startsWith("#")) return@forEachIndexed
         val match = OPTION_LINE.matchEntire(line)
         val keyword = (match?.groupValues?.get(1) ?: line).lowercase()
         val args = match?.let { tokenize(it.groupValues[2]) }.orEmpty()
         fun warn(reason: SshConfigWarning.Reason) {
-            warnings += SshConfigWarning(index + 1, keyword, reason)
+            warnings += SshConfigWarning(lineNumber, keyword, reason)
         }
         if (args.isEmpty()) warn(SshConfigWarning.Reason.INVALID_VALUE)
         when (keyword) {
-            "host" -> blocks += Block(args)
+            "host" -> blocks += Block(index = blocks.size, line = lineNumber, patterns = args)
             "match" -> {
                 val matchesAll = args.singleOrNull().equals("all", ignoreCase = true)
                 if (!matchesAll && args.isNotEmpty()) warn(SshConfigWarning.Reason.UNSUPPORTED)
                 // Without patterns the block, and so its options, applies to nothing.
-                blocks += Block(if (matchesAll) listOf("*") else emptyList())
+                blocks += Block(
+                    index = blocks.size,
+                    line = lineNumber,
+                    patterns = if (matchesAll) listOf("*") else emptyList(),
+                )
             }
             "include" -> if (args.isNotEmpty()) warn(SshConfigWarning.Reason.UNSUPPORTED)
-            else -> if (args.isNotEmpty()) blocks.last().options += Option(index + 1, keyword, args)
+            else -> if (args.isNotEmpty()) blocks.last().options += Option(lineNumber, keyword, args)
         }
     }
     return blocks
@@ -188,14 +221,55 @@ private class ConfigResolver(
     private val warnings: MutableSet<SshConfigWarning>,
     private val defaultUsername: String,
     private val newId: () -> String,
+    private val checkCancelled: () -> Unit,
 ) {
     private data class Endpoint(val hostname: String, val port: Int, val username: String)
 
-    private val aliasIds: Map<String, String> = blocks
-        .flatMap { it.patterns }
-        .filterNot { it.isEmpty() || it.startsWith("!") || '*' in it || '?' in it }
-        .distinct()
-        .associateWith { newId() }
+    private val aliasLines: Map<String, Int> = linkedMapOf<String, Int>().apply {
+        for (block in blocks) {
+            for (pattern in block.patterns) {
+                if (pattern.isEmpty() || pattern.startsWith("!") || '*' in pattern || '?' in pattern) continue
+                putIfAbsent(pattern, block.line)
+            }
+        }
+    }
+
+    private val aliasIds: Map<String, String> = linkedMapOf<String, String>().apply {
+        for (alias in aliasLines.keys) put(alias, newId())
+    }
+
+    private val exactBlocksByAlias: Map<String, List<Block>>
+    private val wildcardBlocks: List<Block>
+
+    init {
+        val exact = HashMap<String, MutableList<Block>>()
+        val wildcards = mutableListOf<Block>()
+        for (block in blocks) {
+            if (block.options.isEmpty() || !block.hasPositivePatterns) continue
+            if (block.isExactOnly) {
+                for (alias in block.exactAliases) {
+                    exact.getOrPut(alias) { mutableListOf() }.add(block)
+                }
+            } else {
+                wildcards += block
+            }
+        }
+        exactBlocksByAlias = exact
+        wildcardBlocks = wildcards
+    }
+
+    private val optionsCache = HashMap<String, List<Option>>()
+    private val baseEndpointCache = HashMap<String, Endpoint?>()
+    private val aliasesByEndpoint: Map<Endpoint, LinkedHashSet<String>> by lazy {
+        val index = HashMap<Endpoint, LinkedHashSet<String>>()
+        for (alias in aliasIds.keys) {
+            checkCancelled()
+            if (!isValidAliasName(alias)) continue
+            val ep = baseEndpoint(alias) ?: continue
+            index.getOrPut(ep) { LinkedHashSet() }.add(alias)
+        }
+        index
+    }
 
     /** Jump hosts without an alias of their own, by the `ProxyJump` chain that leads to them. */
     private val unnamedJumpIds = mutableMapOf<String, String>()
@@ -205,11 +279,18 @@ private class ConfigResolver(
     private val jumpLines = mutableMapOf<String, Int>()
 
     fun resolve(): SshConfigImport {
-        val named = aliasIds.map { (alias, id) ->
+        val named = mutableListOf<ImportedConfigEntry>()
+        for ((alias, id) in aliasIds) {
+            checkCancelled()
             val options = optionsFor(alias)
-            ImportedConfigEntry(
+            val resolvedEndpoint = baseEndpoint(alias)
+            if (!isValidAliasName(alias) || resolvedEndpoint == null) {
+                warnings += SshConfigWarning(aliasLines[alias] ?: 0, "host", SshConfigWarning.Reason.INVALID_VALUE)
+                continue
+            }
+            named += ImportedConfigEntry(
                 alias = alias,
-                host = profile(id, name = alias, endpoint(alias), options, configuredJump(alias, options)),
+                host = profile(id, name = alias, resolvedEndpoint, options, configuredJump(alias, options)),
                 tunnels = options.mapNotNull { forwardRule(it, id, alias) },
                 identityFiles = identityFiles(options),
             )
@@ -217,7 +298,35 @@ private class ConfigResolver(
         return SshConfigImport(withoutLoops(named + unnamedJumps), warnings.toList())
     }
 
-    private fun optionsFor(alias: String): List<Option> = blocks.filter { it.matches(alias) }.flatMap { it.options }
+    private fun optionsFor(alias: String): List<Option> = optionsCache.getOrPut(alias) {
+        val exact = exactBlocksByAlias[alias].orEmpty()
+        if (exact.isEmpty() && wildcardBlocks.isEmpty()) return@getOrPut emptyList()
+        val result = mutableListOf<Option>()
+        var e = 0
+        var w = 0
+        while (e < exact.size || w < wildcardBlocks.size) {
+            val useExact = when {
+                e >= exact.size -> false
+                w >= wildcardBlocks.size -> true
+                else -> exact[e].index < wildcardBlocks[w].index
+            }
+            if (useExact) {
+                result += exact[e++].options
+            } else {
+                if (w and 63 == 0) checkCancelled()
+                val block = wildcardBlocks[w++]
+                if (block.matches(alias)) result += block.options
+            }
+        }
+        result
+    }
+
+    private fun baseEndpoint(alias: String): Endpoint? {
+        if (alias in baseEndpointCache) return baseEndpointCache[alias]
+        val resolved = computeEndpoint(alias, username = null, port = null)
+        baseEndpointCache[alias] = resolved
+        return resolved
+    }
 
     /** The first value [parse] accepts; the ones it rejects on the way are reported. */
     private fun <T : Any> List<Option>.first(keyword: String, parse: (String) -> T?): T? =
@@ -245,10 +354,20 @@ private class ConfigResolver(
         warnings += SshConfigWarning(option.line, option.keyword, reason)
     }
 
-    private fun endpoint(alias: String, username: String? = null, port: Int? = null): Endpoint {
+    private fun endpoint(alias: String, username: String? = null, port: Int? = null): Endpoint? =
+        if (username == null && port == null) {
+            baseEndpoint(alias)
+        } else {
+            computeEndpoint(alias, username, port)
+        }
+
+    private fun computeEndpoint(alias: String, username: String?, port: Int?): Endpoint? {
         val options = optionsFor(alias)
+        val hostname = options.first("hostname") { expandHostName(it, alias) }
+            ?: alias.takeIf(::isValidHostname)
+            ?: return null
         return Endpoint(
-            hostname = options.first("hostname") { expandHostName(it, alias).ifBlank { null } } ?: alias,
+            hostname = hostname,
             port = port ?: options.first("port", ::parsePort) ?: DEFAULT_PORT,
             username = username ?: options.firstJoined("user") {
                 it.trim().takeIf(SshConfigParser::isValidUsername)
@@ -321,15 +440,18 @@ private class ConfigResolver(
         var current: Jump? = jump
         var terminalId: String? = null
         while (current != null) {
+            checkCancelled()
             val target = parseTarget(current.hops.last()) ?: break
-            val wanted = endpoint(target.hostname, target.username, target.port)
+            val wanted = endpoint(target.hostname, target.username, target.port) ?: break
             val earlierHops = current.hops.dropLast(1)
             if (earlierHops.isEmpty()) {
-                val sameEndpoint = aliasIds.keys.filter { endpoint(it) == wanted }
-                val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
-                if (alias != null) {
-                    terminalId = aliasIds[alias]
-                    break
+                val sameEndpoint = aliasesByEndpoint[wanted]
+                if (sameEndpoint != null) {
+                    val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
+                    if (alias != null) {
+                        terminalId = aliasIds[alias]
+                        break
+                    }
                 }
             }
             val chain = current.hops.joinToString(",")
@@ -365,12 +487,34 @@ private class ConfigResolver(
     }
 
     private fun withoutLoops(entries: List<ImportedConfigEntry>): List<ImportedConfigEntry> {
-        val jumpIds = entries.associate { it.host.id to it.host.jumpHostId }
+        val jumpIds = HashMap<String, String?>(entries.size * 2)
+        for (entry in entries) jumpIds[entry.host.id] = entry.host.jumpHostId
+
+        // 1 = safe (not on any cycle), 2 = on a cycle.
+        val state = HashMap<String, Int>(entries.size * 2)
+        for (entry in entries) {
+            checkCancelled()
+            val startId = entry.host.id
+            if (startId in state) continue
+            val path = mutableListOf<String>()
+            val indexInPath = HashMap<String, Int>()
+            var cur: String? = startId
+            while (cur != null && cur !in state && cur !in indexInPath) {
+                indexInPath[cur] = path.size
+                path += cur
+                cur = jumpIds[cur]
+            }
+            val cycleStart = if (cur != null && cur !in state) indexInPath[cur] else null
+            if (cycleStart != null) {
+                for (i in 0 until cycleStart) state[path[i]] = 1
+                for (i in cycleStart until path.size) state[path[i]] = 2
+            } else {
+                for (id in path) state[id] = 1
+            }
+        }
+
         return entries.map { entry ->
-            val visited = mutableSetOf<String>()
-            var hop = entry.host.jumpHostId
-            while (hop != null && visited.add(hop)) hop = jumpIds[hop]
-            if (entry.host.id !in visited) return@map entry
+            if (state[entry.host.id] != 2) return@map entry
             val line = jumpLines[entry.host.id] ?: 0
             warnings += SshConfigWarning(line, "proxyjump", SshConfigWarning.Reason.PROXY_JUMP_LOOP)
             entry.copy(host = entry.host.copy(jumpHostId = null))
@@ -391,10 +535,17 @@ private class ConfigResolver(
             warn(option, SshConfigWarning.Reason.UNSUPPORTED)
             return null
         }
-        val listen = splitPort(option.args.first())
-        val destination = target?.let(::splitPort)
+        val listen = splitPort(
+            option.args.first(),
+            allowEphemeral = PortForwardValidation.allowsEphemeralListenPort(direction),
+        )
+        val destination = target?.let { splitPort(it, allowEphemeral = false) }
         val destinationHost = destination?.first.orEmpty()
-        if (listen == null || (direction != ForwardDirection.DYNAMIC && destinationHost.isEmpty())) {
+        val rawBind = listen?.first
+        val bindValid = rawBind == null || rawBind.isEmpty() || PortForwardValidation.isValidBindAddress(rawBind)
+        val destValid = direction == ForwardDirection.DYNAMIC ||
+            (destination != null && destinationHost.isNotEmpty() && PortForwardValidation.isValidTargetHost(destinationHost))
+        if (listen == null || !bindValid || !destValid) {
             warn(option, SshConfigWarning.Reason.INVALID_VALUE)
             return null
         }
@@ -406,8 +557,8 @@ private class ConfigResolver(
             hostId = hostId,
             direction = direction,
             bindAddress = when (bind) {
-                null -> LOOPBACK
-                "", "*" -> ALL_INTERFACES
+                null -> PortForwardValidation.DEFAULT_LOOPBACK
+                "", "*" -> PortForwardValidation.ALL_INTERFACES
                 else -> bind
             },
             localPort = listenPort,
@@ -423,12 +574,43 @@ private class ConfigResolver(
     }
 }
 
-private fun expandHostName(value: String, alias: String): String =
-    value.replace(Regex("%[%h]")) { if (it.value == "%h") alias else "%" }
+private fun expandHostName(value: String, alias: String): String? {
+    val out = StringBuilder(minOf(value.length, MAX_HOSTNAME_LENGTH))
+    var i = 0
+    while (i < value.length) {
+        if (value[i] == '%' && i + 1 < value.length) {
+            when (value[i + 1]) {
+                'h' -> {
+                    if (out.length + alias.length > MAX_HOSTNAME_LENGTH) return null
+                    out.append(alias)
+                    i += 2
+                    continue
+                }
+                '%' -> {
+                    if (out.length + 1 > MAX_HOSTNAME_LENGTH) return null
+                    out.append('%')
+                    i += 2
+                    continue
+                }
+            }
+        }
+        if (out.length + 1 > MAX_HOSTNAME_LENGTH) return null
+        out.append(value[i++])
+    }
+    return out.toString().takeIf(::isValidHostname)
+}
+
+private fun isValidAliasName(alias: String): Boolean =
+    alias.isNotBlank() &&
+        alias.length <= MAX_HOSTNAME_LENGTH &&
+        !PortForwardValidation.containsUnsafeDisplayCodePoint(alias) &&
+        alias.none { it.isWhitespace() && it != ' ' }
+
+private fun isValidHostname(hostname: String): Boolean = PortForwardValidation.isValidHostname(hostname)
 
 /** Only ASCII digits: [String.toIntOrNull] alone would take `+22` and other scripts' digits. */
-private fun parsePort(text: String): Int? =
-    text.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..65535 }
+private fun parsePort(text: String, allowEphemeral: Boolean = false): Int? =
+    PortForwardValidation.parsePort(text, allowEphemeral = allowEphemeral)
 
 /** OpenSSH time: `45`, `90s`, `1m30s`, `1h`. */
 private fun parseSeconds(text: String): Int? {
@@ -463,16 +645,16 @@ private fun parseSeconds(text: String): Int? {
 }
 
 /** Splits `port`, `host:port` or `[ipv6]:port`; the host is null when there is none. */
-private fun splitPort(value: String): Pair<String?, Int>? {
+private fun splitPort(value: String, allowEphemeral: Boolean = false): Pair<String?, Int>? {
     if (value.startsWith("[")) {
         val end = value.indexOf("]:")
         if (end < 0) return null
-        return parsePort(value.substring(end + 2))?.let { value.substring(1, end) to it }
+        return parsePort(value.substring(end + 2), allowEphemeral)?.let { value.substring(1, end) to it }
     }
     val colon = value.lastIndexOf(':')
     val host = if (colon < 0) null else value.substring(0, colon)
     if (host != null && ':' in host) return null
-    return parsePort(value.substring(colon + 1))?.let { host to it }
+    return parsePort(value.substring(colon + 1), allowEphemeral)?.let { host to it }
 }
 
 private class Target(val username: String?, val hostname: String, val port: Int?)
@@ -518,9 +700,9 @@ private fun parseTarget(input: String): Target? {
         port = null
     }
     val valid = when {
-        hostname.isEmpty() || hostname.startsWith("-") -> false
+        !isValidHostname(hostname) -> false
         address.startsWith("[") || isBareIpv6 -> ':' in hostname && IPV6.matches(hostname)
-        else -> hostname.none { it in "[]:" }
+        else -> true
     }
     return if (valid) Target(username, hostname, port) else null
 }

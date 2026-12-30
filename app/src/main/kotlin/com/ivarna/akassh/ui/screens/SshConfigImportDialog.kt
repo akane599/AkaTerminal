@@ -3,7 +3,6 @@ package com.ivarna.akassh.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -42,10 +42,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import com.ivarna.akassh.core.utils.SafFileHelper
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.ImportedConfigEntry
 import com.ivarna.akassh.core.vault.PortForwardRule
+import com.ivarna.akassh.core.vault.PortForwardValidation
 import com.ivarna.akassh.core.vault.SshConfigImport
 import com.ivarna.akassh.core.vault.SshConfigParser
 import com.ivarna.akassh.core.vault.SshConfigWarning
@@ -53,21 +56,22 @@ import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
 import com.ivarna.akassh.ui.components.aka.AkaFormDialog
 import com.ivarna.akassh.ui.components.aka.AkaTextField
-import com.ivarna.akassh.ui.components.aka.SafFileHelper
 import com.ivarna.akassh.ui.components.aka.akaTile
 import com.ivarna.akassh.ui.theme.AkaSpacing
 import com.ivarna.akassh.ui.theme.CodeStyle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
  * Reads an OpenSSH client config from a file or pasted text, then lets the user choose which hosts to
- * add. [onImport] gets only what was chosen; closing the dialog afterwards is up to the caller.
+ * add. [onImport] gets only what was chosen and may throw; on failure the dialog shows the error
+ * inline and stays open, and dismisses only after [onImport] succeeds.
  */
 @Composable
 fun SshConfigImportDialog(
-    onImport: (List<HostProfile>, List<PortForwardRule>) -> Unit,
+    onImport: suspend (List<HostProfile>, List<PortForwardRule>) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var found by remember { mutableStateOf<SshConfigImport?>(null) }
@@ -80,7 +84,12 @@ fun SshConfigImportDialog(
             onFound = { found = it },
             onDismiss = onDismiss,
         )
-        else -> ConfigPreview(import = import, onImport = onImport, onBack = { found = null })
+        else -> ConfigPreview(
+            import = import,
+            onImport = onImport,
+            onBack = { found = null },
+            onDismiss = onDismiss,
+        )
     }
 }
 
@@ -101,7 +110,11 @@ private fun ConfigSource(
         error = null
         scope.launch {
             val text = withContext(Dispatchers.IO) { read() }
-            val import = text?.let { withContext(Dispatchers.Default) { SshConfigParser.parse(it) } }
+            val import = text?.let {
+                withContext(Dispatchers.Default) {
+                    SshConfigParser.parse(it, checkCancelled = { ensureActive() })
+                }
+            }
             isBusy = false
             when {
                 import == null -> error = "This file can't be read as an SSH config."
@@ -176,39 +189,62 @@ private fun ConfigSource(
 @Composable
 private fun ConfigPreview(
     import: SshConfigImport,
-    onImport: (List<HostProfile>, List<PortForwardRule>) -> Unit,
+    onImport: suspend (List<HostProfile>, List<PortForwardRule>) -> Unit,
     onBack: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val entries = import.entries
     var picked by remember(import) { mutableStateOf(entries.map { it.host.id }.toSet()) }
     var defaultUsername by remember(import) { mutableStateOf("") }
     // Port forwards (especially -R or 0.0.0.0 from Host *) require explicit opt-in.
     var importTunnels by remember(import) { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
 
     val included = withJumpHosts(entries, picked)
     val chosen = entries.filter { it.host.id in included }
     val hosts = chosen.map { it.host.withDefaultUsername(defaultUsername) }
     val tunnelsToImport = selectImportedTunnels(chosen, importTunnels)
     val availableTunnelCount = chosen.sumOf { it.tunnels.size }
+    val aliasById = remember(entries) { entries.associate { it.host.id to it.alias } }
+    val warningSlice = remember(import.warnings) { selectDisplayedWarnings(import.warnings) }
+    val shownWarnings = warningSlice.shown
 
     AkaFormDialog(
         title = "Choose hosts",
-        onClose = onBack,
+        onClose = { if (!isBusy) onBack() },
         closeIcon = Icons.AutoMirrored.Sharp.ArrowBack,
         closeLabel = "Back",
         bottomBar = {
-            Box(
+            Column(
                 Modifier
                     .windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
                     )
                     .padding(AkaSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(AkaSpacing.sm),
             ) {
+                importError?.let { InlineFailureRow(it) }
                 AkaButton(
                     importButtonLabel(hosts.size, tunnelsToImport.size),
-                    onClick = { onImport(hosts, tunnelsToImport) },
+                    onClick = {
+                        if (isBusy) return@AkaButton
+                        isBusy = true
+                        importError = null
+                        scope.launch {
+                            runDialogSubmit(
+                                fallbackError = "Import failed",
+                                onError = { importError = it },
+                                onFinished = { isBusy = false },
+                                onSuccess = onDismiss,
+                            ) {
+                                onImport(hosts, tunnelsToImport)
+                            }
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = hosts.isNotEmpty() && hosts.all { SshConfigParser.isValidUsername(it.username) },
+                    enabled = !isBusy && hosts.isNotEmpty() && hosts.all { SshConfigParser.isValidUsername(it.username) },
                 )
             }
         },
@@ -301,30 +337,40 @@ private fun ConfigPreview(
                 EntryRow(
                     entry = entry,
                     endpoint = entry.host.withDefaultUsername(defaultUsername).endpointLabel.removePrefix("@"),
-                    jumpAlias = entries.find { it.host.id == entry.host.jumpHostId }?.alias,
+                    jumpAlias = entry.host.jumpHostId?.let(aliasById::get),
                     isChecked = hostId in included,
                     isRequired = hostId in included && hostId !in picked,
                     onCheckedChange = { picked = if (hostId in picked) picked - hostId else picked + hostId },
                 )
             }
             if (import.warnings.isNotEmpty()) {
-                item(key = "warnings") {
-                    Column(
+                item(key = "warnings-header") {
+                    Text(
+                        "Left out of the import",
                         modifier = Modifier.padding(top = AkaSpacing.md),
-                        verticalArrangement = Arrangement.spacedBy(AkaSpacing.xs),
-                    ) {
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+                itemsIndexed(
+                    items = shownWarnings,
+                    key = { index, warning -> "warning:$index:${warning.line}:${warning.reason}" },
+                ) { _, warning ->
+                    Text(
+                        formatWarning(warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (warningSlice.hiddenCount > 0) {
+                    item(key = "warnings-overflow") {
                         Text(
-                            "Left out of the import",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.tertiary,
+                            "+ ${countLabel(warningSlice.hiddenCount, "more warning")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        import.warnings.forEach {
-                            Text(
-                                it.describe(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                     }
                 }
             }
@@ -378,19 +424,44 @@ private fun EntryRow(
                     color = colors.secondary,
                 )
             }
-            entry.tunnels.forEach { rule ->
+            val tunnelSlice = remember(entry.tunnels) { selectDisplayedTunnels(entry.tunnels) }
+            tunnelSlice.shown.forEach { rule ->
                 val hasWarnings = tunnelWarnings(rule).isNotEmpty()
                 Text(
                     formatTunnelPreview(rule),
                     style = CodeStyle,
                     color = if (hasWarnings) colors.error else colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (tunnelSlice.hiddenCount > 0) {
+                val overflowLabel = if (tunnelSlice.hiddenRiskyCount > 0) {
+                    "+ ${countLabel(tunnelSlice.hiddenCount, "more tunnel")} " +
+                        "(${countLabel(tunnelSlice.hiddenRiskyCount, "reverse or exposed")})"
+                } else {
+                    "+ ${countLabel(tunnelSlice.hiddenCount, "more tunnel")}"
+                }
+                Text(
+                    overflowLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (tunnelSlice.hiddenRiskyCount > 0) colors.error else colors.onSurfaceVariant,
                 )
             }
             if (entry.identityFiles.isNotEmpty()) {
+                val shownKeys = entry.identityFiles.take(MAX_DISPLAYED_IDENTITY_FILES)
+                val hiddenKeys = entry.identityFiles.size - shownKeys.size
+                val keySummary = buildString {
+                    append("Key: ")
+                    append(shownKeys.joinToString())
+                    if (hiddenKeys > 0) append(" (+$hiddenKeys more)")
+                }
                 Text(
-                    "Key: ${entry.identityFiles.joinToString()}",
+                    keySummary,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -411,25 +482,56 @@ internal fun withJumpHosts(entries: List<ImportedConfigEntry>, picked: Set<Strin
 private fun HostProfile.withDefaultUsername(name: String): HostProfile =
     if (username.isBlank()) copy(username = name.trim()) else this
 
-private fun SshConfigWarning.describe(): String {
-    val problem = when (reason) {
+internal const val MAX_DISPLAYED_WARNINGS = 200
+internal const val MAX_WARNING_KEYWORD_LENGTH = 80
+internal const val MAX_DISPLAYED_TUNNELS_PER_HOST = 10
+internal const val MAX_DISPLAYED_IDENTITY_FILES = 5
+
+internal data class WarningPreviewSlice(
+    val shown: List<SshConfigWarning>,
+    val hiddenCount: Int,
+)
+
+internal data class TunnelPreviewSlice(
+    val shown: List<PortForwardRule>,
+    val hiddenCount: Int,
+    val hiddenRiskyCount: Int,
+)
+
+internal fun selectDisplayedWarnings(warnings: List<SshConfigWarning>): WarningPreviewSlice {
+    val shown = warnings.take(MAX_DISPLAYED_WARNINGS)
+    return WarningPreviewSlice(shown = shown, hiddenCount = (warnings.size - shown.size).coerceAtLeast(0))
+}
+
+internal fun selectDisplayedTunnels(tunnels: List<PortForwardRule>): TunnelPreviewSlice {
+    val shown = tunnels.take(MAX_DISPLAYED_TUNNELS_PER_HOST)
+    val hiddenCount = (tunnels.size - shown.size).coerceAtLeast(0)
+    var hiddenRiskyCount = 0
+    for (i in shown.size until tunnels.size) {
+        if (tunnelWarnings(tunnels[i]).isNotEmpty()) hiddenRiskyCount++
+    }
+    return TunnelPreviewSlice(shown = shown, hiddenCount = hiddenCount, hiddenRiskyCount = hiddenRiskyCount)
+}
+
+internal fun formatWarning(warning: SshConfigWarning): String {
+    val keyword = if (warning.keyword.length <= MAX_WARNING_KEYWORD_LENGTH) {
+        warning.keyword
+    } else {
+        warning.keyword.take(MAX_WARNING_KEYWORD_LENGTH - 1) + "\u2026"
+    }
+    val problem = when (warning.reason) {
         SshConfigWarning.Reason.UNSUPPORTED -> "$keyword isn't supported here"
         SshConfigWarning.Reason.INVALID_VALUE -> "$keyword has a value that can't be read"
         SshConfigWarning.Reason.PROXY_JUMP_LOOP -> "the jump hosts lead back to the host itself"
     }
-    return "Line $line: $problem"
+    return "Line ${warning.line}: $problem"
 }
 
 internal fun countLabel(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
 
-private val LOOPBACK_BIND_ADDRESSES = setOf("127.0.0.1", "localhost", "::1", "[::1]")
-
 /** True when [bindAddress] exposes the listener beyond loopback (e.g. `0.0.0.0`, `*`, `::`, LAN IP). */
-internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean {
-    val trimmed = bindAddress.trim().lowercase()
-    if (trimmed.isEmpty()) return direction == ForwardDirection.REMOTE
-    return trimmed !in LOOPBACK_BIND_ADDRESSES
-}
+internal fun isNonLoopbackBind(bindAddress: String, direction: ForwardDirection): Boolean =
+    PortForwardValidation.isNonLoopbackBind(bindAddress, direction)
 
 /** Security warnings for an imported port-forward rule; empty for plain loopback -L/-D rules. */
 internal fun tunnelWarnings(rule: PortForwardRule): List<String> = buildList {

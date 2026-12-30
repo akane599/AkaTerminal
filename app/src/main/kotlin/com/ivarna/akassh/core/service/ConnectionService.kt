@@ -161,6 +161,7 @@ class ConnectionService : Service() {
 
         internal fun resetHostForTest() {
             host = null
+            state.resetForTest()
         }
 
         internal fun buildLaunchIntent(
@@ -415,6 +416,12 @@ internal class ConnectionServiceState {
                 releaseWakeLock()
             }
         }
+    }
+
+    internal fun resetForTest() = synchronized(lock) {
+        isStarted = false
+        startSeq = 0L
+        pendingForegroundStart = false
     }
 
     internal val isStartedForTest: Boolean

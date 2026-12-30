@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,6 +43,8 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CornerSize
@@ -59,10 +62,8 @@ import androidx.compose.material.icons.sharp.Refresh
 import androidx.compose.material.icons.sharp.Settings
 import androidx.compose.material.icons.sharp.SwapHoriz
 import androidx.compose.material.icons.sharp.VpnKey
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,7 +71,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -116,17 +116,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.service.ConnectionService
 import com.ivarna.akassh.core.terminal.ManagedSession
 import com.ivarna.akassh.core.terminal.SessionConnectionState
 import com.ivarna.akassh.core.terminal.SessionRegistry
 import com.ivarna.akassh.core.terminal.TerminalFont
-import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.ui.components.AkaSwitch
 import com.ivarna.akassh.ui.components.aka.AkaButton
+import com.ivarna.akassh.ui.components.aka.AkaButtonKind
+import com.ivarna.akassh.ui.components.aka.AkaDialog
+import com.ivarna.akassh.ui.components.aka.AkaMenu
 import com.ivarna.akassh.ui.components.aka.AkaWordmark
 import com.ivarna.akassh.ui.components.aka.MarkState
 import com.ivarna.akassh.ui.components.aka.StatusMark
@@ -146,7 +147,10 @@ import com.ivarna.akassh.ui.theme.TerminalBackground
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /** Drawer sheet width cap, so the scrim stays visible (and tappable) on a phone. */
@@ -188,6 +192,8 @@ private val EDGE_OPEN_DISTANCE = 48.dp
 @Composable
 fun TerminalScreen(
     sessionRegistry: SessionRegistry,
+    wakeLockHeld: Boolean,
+    onToggleWakeLock: () -> Unit,
     onOpenHosts: () -> Unit,
     onOpenSftp: (HostProfile) -> Unit,
     onOpenTunnels: () -> Unit,
@@ -199,7 +205,6 @@ fun TerminalScreen(
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val sessions by sessionRegistry.sessions.collectAsState()
     val activeIndex by sessionRegistry.activeIndex.collectAsState()
-    val wakeLockHeld by TerminalWakeLock.held.collectAsState()
     // Null for a moment when the two flows change one after the other; only an empty list means "none".
     val active = sessions.getOrNull(activeIndex)
 
@@ -210,8 +215,20 @@ fun TerminalScreen(
     var accelerateKeys by remember { mutableStateOf(TerminalPreferences.isKeyRepeatAccelerated(context)) }
     var terminalViewRef by remember { mutableStateOf<TerminalView?>(null) }
     val style = remember { AppliedTerminalStyle() }
+    val fontGeneration by TerminalFont.generation.collectAsState()
+    var terminalTypeface by remember { mutableStateOf(TerminalFont.cached() ?: Typeface.MONOSPACE) }
+    LaunchedEffect(fontGeneration) {
+        val cached = TerminalFont.cached()
+        if (cached != null) {
+            terminalTypeface = cached
+        } else {
+            val appCtx = context.applicationContext
+            terminalTypeface = withContext(Dispatchers.IO) { TerminalFont.load(appCtx) }
+        }
+    }
     // Links listed by the clipboard menu's "Open a link…"; null = dialog closed.
     var linkChoices by remember { mutableStateOf<List<String>?>(null) }
+    var linksJob by remember { mutableStateOf<Job?>(null) }
     // Single link tapped in the terminal awaiting user confirmation; null = dialog closed.
     var pendingLink by remember { mutableStateOf<String?>(null) }
 
@@ -223,7 +240,7 @@ fun TerminalScreen(
                 fontSize = TerminalPreferences.getFontSize(context)
                 showExtraKeys = TerminalPreferences.isExtraKeysEnabled(context)
                 accelerateKeys = TerminalPreferences.isKeyRepeatAccelerated(context)
-                terminalViewRef?.let { style.apply(it, fontSize) }
+                terminalViewRef?.let { style.apply(it, fontSize, terminalTypeface) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -254,11 +271,21 @@ fun TerminalScreen(
     }
 
     fun showLinks(view: TerminalView?) {
-        val links = TerminalClipboard.links(view)
-        if (links.isEmpty()) {
+        val snapshot = TerminalClipboard.visibleTranscript(view)
+        if (snapshot.isNullOrEmpty()) {
             Toast.makeText(context, R.string.terminal_links_empty, Toast.LENGTH_SHORT).show()
-        } else {
-            linkChoices = links
+            return
+        }
+        linksJob?.cancel()
+        linksJob = scope.launch {
+            val links = withContext(Dispatchers.Default) {
+                TerminalClipboard.linksFromTranscript(snapshot)
+            }
+            if (links.isEmpty()) {
+                Toast.makeText(context, R.string.terminal_links_empty, Toast.LENGTH_SHORT).show()
+            } else {
+                linkChoices = links
+            }
         }
     }
 
@@ -296,7 +323,7 @@ fun TerminalScreen(
                     TerminalPreferences.setExtraKeysEnabled(context, showExtraKeys)
                     terminalViewRef?.let { refreshTerminalSize(it) }
                 },
-                onToggleWakeLock = { ConnectionService.toggleWakeLock(context) },
+                onToggleWakeLock = onToggleWakeLock,
                 onOpenHosts = { leave(onOpenHosts) },
                 onOpenTunnels = { leave(onOpenTunnels) },
                 onOpenKeys = { leave(onOpenKeys) },
@@ -340,7 +367,7 @@ fun TerminalScreen(
                     AndroidView(
                         factory = { ctx ->
                             TerminalView(ctx, null).apply {
-                                style.apply(this, fontSize)
+                                style.apply(this, fontSize, terminalTypeface)
                                 setTerminalViewClient(
                                     AkaTerminalViewClient(
                                         view = this,
@@ -349,7 +376,7 @@ fun TerminalScreen(
                                         onFontSize = { size ->
                                             fontSize = size
                                             TerminalPreferences.setFontSize(ctx, size)
-                                            style.apply(this, size)
+                                            style.apply(this, size, terminalTypeface)
                                         },
                                         onLinkTap = { url -> pendingLink = url },
                                     ),
@@ -359,7 +386,7 @@ fun TerminalScreen(
                             }
                         },
                         update = { view ->
-                            style.apply(view, fontSize)
+                            style.apply(view, fontSize, terminalTypeface)
                             // Only for a session the view doesn't show yet: attaching takes the focus.
                             if (activeTerminal != null && view.currentSession !== activeTerminal) {
                                 sessionRegistry.attachView(view)
@@ -413,7 +440,7 @@ fun TerminalScreen(
             links = links,
             onOpen = { url ->
                 linkChoices = null
-                TerminalClipboard.openLink(context, url)
+                pendingLink = url
             },
             onCopy = { url ->
                 linkChoices = null
@@ -445,7 +472,7 @@ private class AppliedTerminalStyle {
     private var textSize = 0
     private var typeface: Typeface? = null
 
-    fun apply(target: TerminalView, size: Int) {
+    fun apply(target: TerminalView, size: Int, font: Typeface) {
         val isNew = view !== target
         view = target
         // First, as it creates the renderer that the typeface is set on.
@@ -453,7 +480,6 @@ private class AppliedTerminalStyle {
             textSize = size
             target.setTextSize(size)
         }
-        val font = TerminalFont.load(target.context)
         if (isNew || font !== typeface) {
             typeface = font
             target.setTypeface(font)
@@ -1114,7 +1140,7 @@ private fun DrawerSessionRow(
                 )
             }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        AkaMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
             SessionMenuItem("Reconnect", Icons.Sharp.Refresh) {
                 menuOpen = false
                 onReconnect()
@@ -1176,7 +1202,7 @@ internal fun TerminalEmptyState(onOpenHosts: () -> Unit, modifier: Modifier = Mo
     }
 }
 
-/** Links found in the session's output, newest first: tap opens one in the browser, long-press copies it. */
+/** Links found in the session's output, newest first: tap confirms before opening, long-press copies. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TerminalLinksDialog(
@@ -1187,58 +1213,62 @@ internal fun TerminalLinksDialog(
 ) {
     val copyLabel = stringResource(R.string.terminal_link_copy)
     val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.terminal_links_title)) },
-        text = {
-            Column {
-                Text(
-                    text = stringResource(R.string.terminal_links_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = AkaSpacing.sm),
-                )
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    links.forEach { url ->
-                        val openLabel = stringResource(R.string.terminal_link_open, url)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = AkaSpacing.touch)
-                                .clip(MaterialTheme.shapes.small)
-                                .combinedClickable(
-                                    role = Role.Button,
-                                    onClickLabel = openLabel,
-                                    onLongClickLabel = copyLabel,
-                                    onLongClick = { onCopy(url) },
-                                    onClick = { onOpen(url) },
-                                )
-                                .padding(horizontal = AkaSpacing.sm, vertical = AkaSpacing.md),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Sharp.Link,
-                                contentDescription = null,
-                                tint = colors.secondary,
-                                modifier = Modifier.size(SMALL_ICON_SIZE),
-                            )
-                            Text(
-                                text = url,
-                                style = CodeStyle,
-                                color = colors.secondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(start = AkaSpacing.sm),
-                            )
-                        }
-                    }
+    AkaDialog(
+        title = stringResource(R.string.terminal_links_title),
+        onDismiss = onDismiss,
+        confirmButton = {
+            AkaButton(
+                text = stringResource(R.string.terminal_links_close),
+                onClick = onDismiss,
+                kind = AkaButtonKind.SECONDARY,
+            )
+        },
+    ) {
+        Text(
+            text = stringResource(R.string.terminal_links_hint),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant,
+        )
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp),
+        ) {
+            items(links, key = { it }) { url ->
+                val openLabel = stringResource(R.string.terminal_link_open, url)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = AkaSpacing.touch)
+                        .clip(MaterialTheme.shapes.small)
+                        .combinedClickable(
+                            role = Role.Button,
+                            onClickLabel = openLabel,
+                            onLongClickLabel = copyLabel,
+                            onLongClick = { onCopy(url) },
+                            onClick = { onOpen(url) },
+                        )
+                        .padding(horizontal = AkaSpacing.sm, vertical = AkaSpacing.md),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Sharp.Link,
+                        contentDescription = null,
+                        tint = colors.secondary,
+                        modifier = Modifier.size(SMALL_ICON_SIZE),
+                    )
+                    Text(
+                        text = url,
+                        style = CodeStyle,
+                        color = colors.secondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = AkaSpacing.sm),
+                    )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminal_links_close)) }
-        },
-    )
+        }
+    }
 }
 
 /** Confirms opening a URL tapped in the terminal, showing the full target before leaving the app. */
@@ -1250,26 +1280,34 @@ internal fun ConfirmOpenLinkDialog(
     onDismiss: () -> Unit,
 ) {
     val target = TerminalLinks.toUri(url)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Open link?") },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    text = target,
-                    style = CodeStyle,
-                    color = MaterialTheme.colorScheme.secondary,
+    val buttonPadding = PaddingValues(horizontal = AkaSpacing.md, vertical = AkaSpacing.sm)
+    AkaDialog(
+        title = "Open link?",
+        onDismiss = onDismiss,
+        confirmButton = {
+            AkaButton("Open", onClick = onOpen, contentPadding = buttonPadding)
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(AkaSpacing.sm)) {
+                AkaButton(
+                    text = stringResource(R.string.terminal_link_copy),
+                    onClick = onCopy,
+                    kind = AkaButtonKind.SECONDARY,
+                    contentPadding = buttonPadding,
+                )
+                AkaButton(
+                    text = "Cancel",
+                    onClick = onDismiss,
+                    kind = AkaButtonKind.SECONDARY,
+                    contentPadding = buttonPadding,
                 )
             }
         },
-        confirmButton = {
-            TextButton(onClick = onOpen) { Text("Open") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onCopy) { Text(stringResource(R.string.terminal_link_copy)) }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
-        },
-    )
+    ) {
+        Text(
+            text = target,
+            style = CodeStyle,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+    }
 }

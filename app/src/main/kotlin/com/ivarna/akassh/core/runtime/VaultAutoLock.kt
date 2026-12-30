@@ -27,7 +27,9 @@ class VaultAutoLock internal constructor(
     private val lockVault: () -> Unit,
     private val graceMs: Long = GRACE_MS,
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
+    private val isLockEnabled: () -> Boolean = { true },
 ) {
+    @Volatile
     private var leftAtMs: Long? = null
     private var timer: Job? = null
 
@@ -39,6 +41,16 @@ class VaultAutoLock internal constructor(
      */
     val isUnlockDue: StateFlow<Boolean> = _isUnlockDue.asStateFlow()
 
+    /**
+     * Thread-safe check: true when unlock is already due, or the app has been in the background for
+     * at least [graceMs] while app lock is enabled (even before [onForeground] or the timer fires).
+     */
+    fun isLockedOrGraceExpired(): Boolean {
+        if (_isUnlockDue.value) return true
+        val leftAt = leftAtMs ?: return false
+        return isLockEnabled() && (elapsedRealtimeMs() - leftAt) >= graceMs
+    }
+
     /** Call when the app leaves the screen, if the app lock is on. */
     fun onBackground() {
         leftAtMs = elapsedRealtimeMs()
@@ -48,7 +60,6 @@ class VaultAutoLock internal constructor(
     /** Call when the app is back, before it shows anything. */
     fun onForeground() {
         val leftAt = leftAtMs ?: return
-        leftAtMs = null
         timer?.cancel()
         // Asked here too, as the timer stands still while the device sleeps.
         val wasAwayTooLong = elapsedRealtimeMs() - leftAt >= graceMs
@@ -59,6 +70,11 @@ class VaultAutoLock internal constructor(
                 _isUnlockDue.value = true
                 lockAfterTransfers()
             }
+        }
+        // Clear only after lock() or _isUnlockDue = true has transitioned state so background threads
+        // calling isLockedOrGraceExpired() never see a transient fail-open window.
+        if (leftAtMs == leftAt) {
+            leftAtMs = null
         }
     }
 

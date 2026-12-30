@@ -54,10 +54,11 @@ object TerminalWakeLock {
         if (_held.value) release() else acquire(ctx)
     }
 
-    /** Drops the lock and puts the platform factory back, so a test's fake never leaks to the next. */
+    /** Releases any held lock, drops it, and puts the platform factory back so a test's fake never leaks. */
     @VisibleForTesting
     @Synchronized
     internal fun resetForTest() {
+        lock?.let { if (it.isHeld) runCatching { it.release() } }
         lock = null
         lockFactory = platformLockFactory
         _held.value = false
