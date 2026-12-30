@@ -12,6 +12,7 @@
     <string name="terminal_tab_close">Close</string>
     <string name="terminal_tab_close_others">Close other tabs</string>
     <string name="terminal_settings_accelerate_keys">Accelerate held keys</string>
+    <string name="terminal_settings_font_size_value">%1$d dp</string>
     <string name="terminal_settings_font">Font</string>
     <string name="terminal_settings_font_bundled">JetBrainsMono Nerd Font (built in)</string>
     <string name="terminal_settings_font_custom">%1$s (your file)</string>

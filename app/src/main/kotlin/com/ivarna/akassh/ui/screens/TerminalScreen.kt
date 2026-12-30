@@ -158,6 +158,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Drawer sheet width cap, so the scrim stays visible (and tappable) on a phone. */
 private val DRAWER_MAX_WIDTH = 300.dp
@@ -596,19 +597,27 @@ private class AppliedTerminalStyle {
     private var textSize = 0
     private var typeface: Typeface? = null
 
+    /** [size] is in dp. */
     fun apply(target: TerminalView, size: Int, font: Typeface) {
         val isNew = view !== target
         view = target
         // First, as it creates the renderer that the typeface is set on.
         if (isNew || size != textSize) {
             textSize = size
-            target.setTextSize(size)
+            target.setTextSize((size * target.resources.displayMetrics.density).roundToInt())
         }
         if (isNew || font !== typeface) {
             typeface = font
             target.setTypeface(font)
         }
     }
+}
+
+/** At least one step: a small size times a small pinch would round back to where it was. */
+internal fun pinchedFontSize(size: Int, scale: Float): Int {
+    val scaled = (size * scale).roundToInt()
+    return (if (scale > 1f) maxOf(scaled, size + 1) else minOf(scaled, size - 1))
+        .coerceIn(TerminalPreferences.FONT_MIN, TerminalPreferences.FONT_MAX)
 }
 
 /** Taps, pinch zoom, the paste shortcut and the latched modifiers of the extra keys. */
@@ -622,7 +631,7 @@ private class AkaTerminalViewClient(
 
     override fun onScale(scale: Float): Float {
         if (scale in 0.9f..1.1f) return scale
-        onFontSize((fontSize() * scale).toInt().coerceIn(TerminalPreferences.FONT_MIN, TerminalPreferences.FONT_MAX))
+        onFontSize(pinchedFontSize(fontSize(), scale))
         return 1.0f
     }
 

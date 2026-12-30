@@ -50,7 +50,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val FONT_STEP = 2
+private const val FONT_STEP = 1
 
 /** Many file managers call fonts application/octet-stream; the import checks what it gets. */
 private val FontMimeTypes = arrayOf(
@@ -121,7 +121,7 @@ private fun FontSizeTile() {
                 change(-FONT_STEP)
             }
             Text(
-                "$fontSize pt",
+                stringResource(R.string.terminal_settings_font_size_value, fontSize),
                 style = CodeStyle.copy(
                     fontSize = MaterialTheme.typography.headlineSmall.fontSize,
                     lineHeight = MaterialTheme.typography.headlineSmall.lineHeight,
