@@ -22,7 +22,9 @@ class BuildPackagingContractTest {
 
     private fun repoRoot(): File {
         val buildGradle = appBuildGradle().canonicalFile
-        return buildGradle.parentFile.parentFile
+        return requireNotNull(buildGradle.parentFile?.parentFile) {
+            "Could not resolve repo root from $buildGradle"
+        }
     }
 
     private fun sha256Hex(file: File): String {
@@ -192,6 +194,57 @@ class BuildPackagingContractTest {
         assertTrue(
             "third_party/fonts/README.md must record current font.ttf SHA-256 ($fontSha256)",
             readme.contains(fontSha256, ignoreCase = true),
+        )
+    }
+
+    @Test
+    fun ciAndBuildApkWorkflows_gateReleaseBuildsWithTestsLintAndApkVerification() {
+        val root = repoRoot()
+        val verifyScript = File(root, "scripts/verify_release_apk.py")
+        assertTrue("Missing release APK verification script at $verifyScript", verifyScript.isFile)
+        assertTrue("scripts/verify_release_apk.py must be executable", verifyScript.canExecute())
+
+        val ciWorkflow = File(root, ".github/workflows/ci.yml").readText()
+        assertTrue(
+            "ci.yml must run :app:testReleaseUnitTest",
+            ciWorkflow.contains(":app:testReleaseUnitTest"),
+        )
+        assertTrue(
+            "ci.yml must invoke scripts/verify_release_apk.py on the built release APK",
+            ciWorkflow.contains("scripts/verify_release_apk.py"),
+        )
+
+        val buildApkWorkflow = File(root, ".github/workflows/build-apk.yml").readText()
+        for (requiredGate in listOf(
+            ":app:testDebugUnitTest",
+            ":terminal-emulator:testDebugUnitTest",
+            ":app:lintDebug",
+            ":terminal-emulator:lintDebug",
+            "scripts/verify_release_apk.py",
+        )) {
+            assertTrue(
+                "build-apk.yml must enforce gate '$requiredGate'",
+                buildApkWorkflow.contains(requiredGate),
+            )
+        }
+    }
+
+    @Test
+    fun verifyReleaseApkScript_passesSelfTestSuite() {
+        val root = repoRoot()
+        val selfTestScript = File(root, "scripts/test_verify_release_apk.py")
+        assertTrue("Missing verifier self-test script at $selfTestScript", selfTestScript.isFile)
+
+        val process = ProcessBuilder("python3", "-B", selfTestScript.absolutePath)
+            .directory(root)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText()
+        val exitCode = process.waitFor()
+        assertEquals(
+            "scripts/test_verify_release_apk.py failed (exit=$exitCode):\n$output",
+            0,
+            exitCode,
         )
     }
 }

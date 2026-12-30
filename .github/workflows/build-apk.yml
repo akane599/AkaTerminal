@@ -31,6 +31,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: ./.github/actions/setup-build
+        with:
+          install-test-servers: 'true'
+
+      - name: Unit tests and lint
+        env:
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          tasks=(
+            :app:testDebugUnitTest
+            :terminal-emulator:testDebugUnitTest
+            :app:lintDebug
+            :terminal-emulator:lintDebug
+          )
+          [ "$VARIANT" != debug ] && tasks+=(:app:testReleaseUnitTest)
+          ./gradlew --console=plain "${tasks[@]}"
 
       - name: Release signing
         if: inputs.variant != 'debug'
@@ -70,6 +85,17 @@ jobs:
       - name: Remove signing material
         if: always()
         run: rm -f keystore.properties "$RUNNER_TEMP/release-keystore"
+
+      - name: Verify release APK packaging, R8 DEX retention, and manifest
+        if: inputs.variant != 'debug'
+        run: |
+          rel=app/build/outputs/apk/release
+          if [ -f "$rel/app-release.apk" ]; then
+            apk="$rel/app-release.apk"
+          else
+            apk="$rel/app-release-unsigned.apk"
+          fi
+          python3 scripts/verify_release_apk.py "$apk"
 
       - name: Collect APKs
         id: collect

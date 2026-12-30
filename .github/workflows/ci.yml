@@ -29,12 +29,19 @@ jobs:
         run: >-
           ./gradlew --continue --console=plain
           :app:testDebugUnitTest
+          :app:testReleaseUnitTest
           :terminal-emulator:testDebugUnitTest
           :app:compileDebugAndroidTestKotlin
           :app:lintDebug
           :terminal-emulator:lintDebug
           :app:assembleDebug
           :app:assembleRelease
+
+      - name: Verify release APK packaging, R8 DEX retention, and manifest
+        run: |
+          apk="app/build/outputs/apk/release/app-release-unsigned.apk"
+          [ -f "app/build/outputs/apk/release/app-release.apk" ] && apk="app/build/outputs/apk/release/app-release.apk"
+          python3 scripts/verify_release_apk.py "$apk"
 
       - name: Upload reports
         if: failure()
