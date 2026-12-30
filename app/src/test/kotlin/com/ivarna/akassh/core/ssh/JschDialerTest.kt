@@ -496,6 +496,36 @@ class JschDialerTest {
     }
 
     @Test
+    fun `being asked for the password means that the stored one was refused`() {
+        val interaction = FakeInteraction()
+        fun promptsFor(method: AuthMethod, password: String?) = AuthPrompts(
+            host("a").copy(authMethod = method, password = password),
+            object : SshInteraction by interaction {
+                override suspend fun promptPassword(hostLabel: String, username: String) = "typed"
+                override suspend fun promptKeyboardInteractive(
+                    hostLabel: String,
+                    username: String,
+                    name: String,
+                    instruction: String,
+                    fields: List<KeyboardInteractiveField>,
+                ) = fields.map { "typed" }
+            },
+        )
+        fun AuthPrompts.ask(text: String) = promptKeyboardInteractive(null, "", "", arrayOf(text), booleanArrayOf(false))
+
+        val stored = promptsFor(AuthMethod.PASSWORD, "stored")
+        stored.ask("Verification code: ")
+        assertFalse("a second factor follows a password that was right", stored.isStoredPasswordRefused)
+        // JSch answers this one itself as long as it has the stored password.
+        stored.ask("(me@host) Password: ")
+        assertTrue(stored.isStoredPasswordRefused)
+
+        assertTrue(promptsFor(AuthMethod.PASSWORD, "stored").also { it.promptPassword("") }.isStoredPasswordRefused)
+        assertFalse(promptsFor(AuthMethod.PASSWORD, null).also { it.promptPassword("") }.isStoredPasswordRefused)
+        assertFalse(promptsFor(AuthMethod.KEY, "stored").also { it.promptPassword("") }.isStoredPasswordRefused)
+    }
+
+    @Test
     fun `a server without further login methods has refused the login`() {
         assertTrue(isLoginRefused(disconnectBy(reasonCode = 14, "No more auth methods available")))
         assertFalse(isLoginRefused(disconnectBy(reasonCode = 11, "Shutting down")))

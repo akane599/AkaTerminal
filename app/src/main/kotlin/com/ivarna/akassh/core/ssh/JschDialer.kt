@@ -33,6 +33,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -258,8 +259,9 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         } catch (e: JSchException) {
             throw when {
                 prompts.isCancelled -> SshAuthCancelledException().apply { initCause(e) }
-                // JSch says "Auth fail" also when the connection broke during the login.
-                sockets.isBroken && e.message.orEmpty().startsWith("Auth fail") ->
+                // JSch says "Auth fail" also when the connection broke during the login. If the stored password was
+                // refused before that, it stays a refusal: a reconnect would send that password once more.
+                sockets.isBroken && !prompts.isStoredPasswordRefused && e.message.orEmpty().startsWith("Auth fail") ->
                     IOException("The connection was lost while logging in", e)
                 else -> e
             }
@@ -505,7 +507,16 @@ internal class AuthPrompts(
     var isCancelled = false
         private set
 
+    /** Whether the server has turned down the password stored with the host: JSch tries that one before it asks. */
+    @Volatile
+    var isStoredPasswordRefused = false
+        private set
+
+    private val hasStoredPassword: Boolean
+        get() = profile.authMethod == AuthMethod.PASSWORD && !profile.password.isNullOrEmpty()
+
     override fun promptPassword(message: String?): Boolean {
+        if (hasStoredPassword) isStoredPasswordRefused = true
         typedPassword = ask { interaction.promptPassword(profile.displayTitle, profile.username) }
         return typedPassword != null
     }
@@ -521,6 +532,12 @@ internal class AuthPrompts(
     ): Array<String>? {
         // A message without questions, which still has to be answered.
         if (prompt.isEmpty()) return emptyArray()
+        // Only what JSch would have answered with the stored password. Other questions are a second factor.
+        if (hasStoredPassword && prompt.size == 1 && !echo.getOrElse(0) { false } &&
+            "password:" in prompt[0].lowercase(Locale.ROOT)
+        ) {
+            isStoredPasswordRefused = true
+        }
         if (prompt.size > MAX_KBI_PROMPTS) {
             isCancelled = true
             return null

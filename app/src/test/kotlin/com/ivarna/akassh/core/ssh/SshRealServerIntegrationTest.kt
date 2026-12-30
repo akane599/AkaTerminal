@@ -279,8 +279,11 @@ class SshRealServerIntegrationTest {
             return runCatching { runBlocking { connections.acquire(profile, lookup, FakeInteraction(), options) } }
                 .exceptionOrNull().also { connections.closeAll() }
         }
-        assertEquals(null, failure())
-        val loginBytes = network.receivedBytes
+        // sshd sends more right after the login: the shortest one has none of it.
+        val loginBytes = (1..5).minOf {
+            assertEquals(null, failure())
+            network.receivedBytes
+        }
         val lost = mutableMapOf<String, Throwable?>()
         for (missing in listOf(1, 60, 100, 140, 1_000)) {
             network.byteLimit = loginBytes - missing
@@ -294,6 +297,20 @@ class SshRealServerIntegrationTest {
             assertTrue(what, error != null)
             assertFalse("$what: $error", isLoginRefused(checkNotNull(error)))
         }
+    }
+
+    /** Else the stored password, which the server has refused, would be sent again without being asked for. */
+    @Test(timeout = TIMEOUT_MS)
+    fun connectionLostAfterTheStoredPasswordWasRefused_isARefusal() {
+        profile = profile.copy(authMethod = AuthMethod.PASSWORD, keyId = null, password = "out of date")
+        val interaction = object : SshInteraction by FakeInteraction() {
+            override suspend fun promptPassword(hostLabel: String, username: String): String {
+                network.close()
+                return "the new one"
+            }
+        }
+        val error = runCatching { runBlocking { manager.acquire(profile, lookup, interaction) } }.exceptionOrNull()
+        assertTrue("$error", isLoginRefused(checkNotNull(error)))
     }
 
     private inner class WinchCounter : Closeable {
