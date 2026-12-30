@@ -7,15 +7,12 @@ import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.annotation.MainThread
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
 import com.ivarna.akassh.BuildConfig
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.mosh.MoshConnectionState
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.mosh.MoshStatus
-import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.ssh.SshShellTransport
 import com.ivarna.akassh.core.ssh.SshTransportState
 import com.ivarna.akassh.core.utils.BatteryPreferences
@@ -155,7 +152,7 @@ class SessionRegistry internal constructor(
     private val onCountChanged: (Context) -> Unit,
     private val onDisconnected: () -> Unit = {},
     private val copyText: (Context, String) -> Unit = ::copyToClipboard,
-    private val isAppForeground: () -> Boolean = ::isProcessInForeground,
+    private val isAppForeground: () -> Boolean = { false },
     private val isDebug: Boolean = BuildConfig.DEBUG,
     private val writeLog: (Int, String?, String?, Throwable?) -> Unit = ::logToAndroid,
 ) {
@@ -574,16 +571,6 @@ private class AndroidTerminalHost(private val view: TerminalView) : TerminalHost
     override fun onScreenUpdated() {
         view.onScreenUpdated()
     }
-}
-
-private fun isProcessInForeground(): Boolean {
-    val started = runCatching {
-        ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-    }.getOrDefault(false)
-    if (!started) return false
-    val coveredByLock = runCatching { AppRuntime.vaultAutoLock.isUnlockDue.value }.getOrDefault(false)
-    if (coveredByLock) return false
-    return runCatching { AppRuntime.powerMonitor.isEffectivelyForeground.value }.getOrDefault(true)
 }
 
 private const val OSC52_INVALID_LOG_PREFIX = "OSC Manipulate selection, invalid string"

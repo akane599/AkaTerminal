@@ -116,12 +116,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.service.ConnectionService
 import com.ivarna.akassh.core.terminal.ManagedSession
 import com.ivarna.akassh.core.terminal.SessionConnectionState
 import com.ivarna.akassh.core.terminal.SessionRegistry
 import com.ivarna.akassh.core.terminal.TerminalFont
-import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.HostProfile
@@ -188,6 +186,8 @@ private val EDGE_OPEN_DISTANCE = 48.dp
 @Composable
 fun TerminalScreen(
     sessionRegistry: SessionRegistry,
+    wakeLockHeld: Boolean,
+    onToggleWakeLock: () -> Unit,
     onOpenHosts: () -> Unit,
     onOpenSftp: (HostProfile) -> Unit,
     onOpenTunnels: () -> Unit,
@@ -199,7 +199,6 @@ fun TerminalScreen(
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val sessions by sessionRegistry.sessions.collectAsState()
     val activeIndex by sessionRegistry.activeIndex.collectAsState()
-    val wakeLockHeld by TerminalWakeLock.held.collectAsState()
     // Null for a moment when the two flows change one after the other; only an empty list means "none".
     val active = sessions.getOrNull(activeIndex)
 
@@ -296,7 +295,7 @@ fun TerminalScreen(
                     TerminalPreferences.setExtraKeysEnabled(context, showExtraKeys)
                     terminalViewRef?.let { refreshTerminalSize(it) }
                 },
-                onToggleWakeLock = { ConnectionService.toggleWakeLock(context) },
+                onToggleWakeLock = onToggleWakeLock,
                 onOpenHosts = { leave(onOpenHosts) },
                 onOpenTunnels = { leave(onOpenTunnels) },
                 onOpenKeys = { leave(onOpenKeys) },

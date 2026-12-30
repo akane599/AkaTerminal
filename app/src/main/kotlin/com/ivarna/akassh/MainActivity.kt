@@ -40,8 +40,10 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.service.AppExit
+import com.ivarna.akassh.core.service.ConnectionService
 import com.ivarna.akassh.core.service.LaunchTargets
 import com.ivarna.akassh.core.terminal.OpenSessionResult
+import com.ivarna.akassh.core.terminal.TerminalWakeLock
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
@@ -228,6 +230,7 @@ private fun AkaSshRoot(
     val pendingPrompt by interactionBridge.pendingPrompt.collectAsState()
     val openSessions by sessions.sessions.collectAsState()
     val activeTunnels by tunnels.activeTunnels.collectAsState()
+    val wakeLockHeld by TerminalWakeLock.held.collectAsState()
     val externalScreen by externalNavigation.collectAsState()
     val currentSftpQuickHost by sftpQuickHost.collectAsState()
     val scope = rememberCoroutineScope()
@@ -453,6 +456,8 @@ private fun AkaSshRoot(
                 when (currentScreen) {
                     AppScreen.TERMINAL -> TerminalScreen(
                         sessionRegistry = sessions,
+                        wakeLockHeld = wakeLockHeld,
+                        onToggleWakeLock = { ConnectionService.toggleWakeLock(activity) },
                         onOpenHosts = { currentScreen = AppScreen.HOSTS },
                         onOpenSftp = { host -> openSftpFor(host, AppScreen.TERMINAL) },
                         onOpenTunnels = { currentScreen = AppScreen.TUNNELS },
@@ -469,11 +474,11 @@ private fun AkaSshRoot(
                             SftpScreen(
                                 host = resolvedHost,
                                 sftpRepository = sftp,
-                                vault = vault,
+                                hostLookup = vault,
                                 interaction = interactionBridge,
                                 connectOptions = AppRuntime::connectOptions,
-                                onBack = { closeSftp() },
                                 transferManager = sftpTransfers,
+                                onBack = { closeSftp() },
                                 isCovered = isCovered,
                             )
                         }

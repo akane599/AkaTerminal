@@ -191,4 +191,69 @@ class AppRuntimeWiringRobolectricTest {
         ShadowLooper.idleMainLooper()
         assertTrue(monitor.isEffectivelyForeground.value)
     }
+
+    @Test
+    fun sessionRegistry_defaultForeground_failsClosedEvenWhenProcessLifecycleIsStarted() {
+        // Bring ProcessLifecycleOwner to STARTED while AppRuntime is uninitialized.
+        val lifecycle = androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle as androidx.lifecycle.LifecycleRegistry
+        lifecycle.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_START)
+        AppRuntime.resetForTest()
+
+        val tempFile = java.io.File(app.cacheDir, "arch001-vault-${System.nanoTime()}.enc")
+        val plain = object : com.ivarna.akassh.core.vault.VaultCipher {
+            override fun encrypt(plaintext: ByteArray) = plaintext
+            override fun decrypt(ciphertext: ByteArray) = ciphertext
+        }
+        val vault = com.ivarna.akassh.core.vault.VaultRepository(
+            tempFile,
+            plain,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+        )
+        val profile = com.ivarna.akassh.core.ssh.host("web")
+        runBlocking {
+            vault.unlock()
+            vault.upsertHost(profile)
+        }
+        val noConnector = object : com.ivarna.akassh.core.ssh.SshConnector {
+            override suspend fun acquire(
+                profile: HostProfile,
+                lookup: com.ivarna.akassh.core.vault.HostLookup,
+                interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+            ): com.ivarna.akassh.core.ssh.SshSessionLease = error("Never started")
+
+            override suspend fun execCommand(
+                profile: HostProfile,
+                lookup: com.ivarna.akassh.core.vault.HostLookup,
+                interaction: com.ivarna.akassh.core.ssh.SshInteraction,
+                command: String,
+                timeoutMs: Long,
+                options: com.ivarna.akassh.core.ssh.SshConnectOptions,
+            ): com.ivarna.akassh.core.ssh.SshExecResult = error("Never started")
+        }
+        val copied = mutableListOf<String>()
+        val registry = com.ivarna.akassh.core.terminal.SessionRegistry(
+            vault = vault,
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
+            createSsh = { p, _ ->
+                com.ivarna.akassh.core.ssh.SshShellTransport(noConnector, p, vault, com.ivarna.akassh.core.ssh.FakeInteraction())
+            },
+            createMosh = { _, power ->
+                com.ivarna.akassh.core.mosh.MoshSspTransport("127.0.0.1", 60001, "AAECAwQFBgcICQoLDA0ODw", power)
+            },
+            startTunnels = { _, _ -> },
+            onCountChanged = {},
+            copyText = { _, text -> copied += text },
+        )
+        val opened = registry.openSession(app, profile) as OpenSessionResult.Opened
+        registry.attachHost(
+            object : com.ivarna.akassh.core.terminal.TerminalHost {
+                override fun show(session: com.termux.terminal.TerminalSession) = Unit
+                override fun onScreenUpdated() = Unit
+            },
+        )
+        registry.sessions.value.single { it.id == opened.sessionId }.session.onCopyTextToClipboard("leaked")
+        assertEquals("Default SessionRegistry foreground predicate must fail closed", emptyList<String>(), copied)
+        tempFile.delete()
+    }
 }

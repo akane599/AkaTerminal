@@ -27,7 +27,9 @@ class VaultAutoLock internal constructor(
     private val lockVault: () -> Unit,
     private val graceMs: Long = GRACE_MS,
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
+    private val isLockEnabled: () -> Boolean = { true },
 ) {
+    @Volatile
     private var leftAtMs: Long? = null
     private var timer: Job? = null
 
@@ -38,6 +40,16 @@ class VaultAutoLock internal constructor(
      * before [onAuthenticated].
      */
     val isUnlockDue: StateFlow<Boolean> = _isUnlockDue.asStateFlow()
+
+    /**
+     * Thread-safe check: true when unlock is already due, or the app has been in the background for
+     * at least [graceMs] while app lock is enabled (even before [onForeground] or the timer fires).
+     */
+    fun isLockedOrGraceExpired(): Boolean {
+        if (_isUnlockDue.value) return true
+        val leftAt = leftAtMs ?: return false
+        return isLockEnabled() && (elapsedRealtimeMs() - leftAt) >= graceMs
+    }
 
     /** Call when the app leaves the screen, if the app lock is on. */
     fun onBackground() {

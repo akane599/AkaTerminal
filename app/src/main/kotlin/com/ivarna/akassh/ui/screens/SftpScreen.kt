@@ -111,7 +111,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ivarna.akassh.R
-import com.ivarna.akassh.core.runtime.AppRuntime
 import com.ivarna.akassh.core.sftp.RemoteFileEntry
 import com.ivarna.akassh.core.sftp.SftpOverwritePrompt
 import com.ivarna.akassh.core.sftp.SftpPaths
@@ -124,8 +123,8 @@ import com.ivarna.akassh.core.sftp.SftpTransferState
 import com.ivarna.akassh.core.sftp.SftpUploadSource
 import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
-import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.ui.components.aka.AkaButton
 import com.ivarna.akassh.ui.components.aka.AkaButtonKind
 import com.ivarna.akassh.ui.components.aka.AkaRow
@@ -170,12 +169,12 @@ private val FILE_ROW_HEIGHT = 52.dp
 fun SftpScreen(
     host: HostProfile,
     sftpRepository: SftpRepository,
-    vault: VaultRepository,
+    hostLookup: HostLookup,
     interaction: SshInteraction,
     connectOptions: () -> SshConnectOptions,
+    transferManager: SftpTransferManager,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
     isCovered: Boolean = false,
 ) {
     // Another host starts from scratch, with the old one's browsing session closed.
@@ -188,7 +187,7 @@ fun SftpScreen(
             SftpBrowser(
                 context = context.applicationContext,
                 host = host,
-                openSession = { sftpRepository.open(host, vault, interaction, connectOptions()) },
+                openSession = { sftpRepository.open(host, hostLookup, interaction, connectOptions()) },
                 scope = scope,
                 initialPath = savedPath,
                 transferManager = transferManager,
@@ -242,7 +241,7 @@ internal class SftpBrowser(
     private val openSession: suspend () -> SftpSession,
     private val scope: CoroutineScope,
     initialPath: String,
-    private val transferManager: SftpTransferManager = AppRuntime.sftpTransfers,
+    private val transferManager: SftpTransferManager,
 ) {
     var phase by mutableStateOf<SftpPhase>(SftpPhase.Connecting)
         private set

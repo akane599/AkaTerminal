@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import androidx.annotation.MainThread
+import androidx.annotation.VisibleForTesting
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.ivarna.akassh.core.mosh.MoshPowerState
 import com.ivarna.akassh.core.mosh.MoshSspTransport
 import com.ivarna.akassh.core.power.PowerAndNetworkMonitor
@@ -22,6 +25,7 @@ import com.ivarna.akassh.core.tunnel.TunnelManager
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.AndroidKeystoreVaultCipher
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.VaultAccessGate
 import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import kotlinx.coroutines.CoroutineScope
@@ -69,6 +73,7 @@ object AppRuntime {
 
     /** Parent of the automatic tunnel starts, each of which goes through several rules. */
     private var tunnelStarts = SupervisorJob(scope.coroutineContext.job)
+    @Volatile
     private var isInitialized = false
 
     @Volatile
@@ -78,6 +83,18 @@ object AppRuntime {
     private val activeSftpTransfers = MutableStateFlow(0)
 
     val activeSftpTransferCount: Int get() = activeSftpTransfers.value
+
+    /**
+     * Single policy seam answering whether the vault is unlocked, not covered by the lock screen,
+     * and within the auto-lock grace window. Fails closed before initialization or after reset.
+     */
+    val vaultAccessGate: VaultAccessGate = VaultAccessGate {
+        isInitialized &&
+            this::vault.isInitialized &&
+            this::vaultAutoLock.isInitialized &&
+            vault.state.value is VaultState.Unlocked &&
+            !vaultAutoLock.isLockedOrGraceExpired()
+    }
 
     /** Called by the Application; later calls do nothing beyond recording [launchActivity] if provided. */
     @MainThread
@@ -127,6 +144,7 @@ object AppRuntime {
             onCountChanged = ::syncService,
             // What ended the session may have ended the tunnels to the same host too.
             onDisconnected = { tunnels.refreshLiveness() },
+            isAppForeground = ::isAppEffectivelyForeground,
         )
         vaultAutoLock = VaultAutoLock(
             scope = scope + Dispatchers.Main,
@@ -137,6 +155,7 @@ object AppRuntime {
                 vault.lock()
                 sessions.onVaultLocked()
             },
+            isLockEnabled = { BatteryPreferences.isBiometricLockEnabled(appContext) },
         )
         powerMonitor = PowerAndNetworkMonitor(appContext, PowerListener)
         ConnectionService.registerHost(
@@ -225,14 +244,26 @@ object AppRuntime {
      * Keeps the process going until [endSftpTransfer], also without a session or tunnel. Every call needs
      * exactly one of those.
      */
-    fun beginSftpTransfer() {
+    @VisibleForTesting
+    internal fun beginSftpTransfer() {
         activeSftpTransfers.update { it + 1 }
         syncService(appContext)
     }
 
-    fun endSftpTransfer() {
+    @VisibleForTesting
+    internal fun endSftpTransfer() {
         activeSftpTransfers.update { (it - 1).coerceAtLeast(0) }
         syncService(appContext)
+    }
+
+    /** Fail-closed foreground check combining ProcessLifecycleOwner, vault access gate, and power monitor. */
+    private fun isAppEffectivelyForeground(): Boolean {
+        val started = runCatching {
+            ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }.getOrDefault(false)
+        if (!started) return false
+        if (!vaultAccessGate.isVaultAccessible()) return false
+        return isInitialized && this::powerMonitor.isInitialized && powerMonitor.isEffectivelyForeground.value
     }
 
     /** Called in the background, right after a connection was found dead and cut off. */
