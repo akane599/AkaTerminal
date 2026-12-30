@@ -88,7 +88,7 @@ internal fun MoshStatus.toSessionStatus(): SessionStatus {
 class ComposeDraft {
     var text: String = ""
 
-    /** What was last cleared, to be brought back; null when there is nothing to restore. */
+    /** What was last cleared or sent, to be brought back; null when there is nothing to restore. */
     var undo: String? = null
 }
 
@@ -315,6 +315,9 @@ class SessionRegistry internal constructor(
      * (bracketed paste when enabled by the remote program; ESC and C1 controls stripped).
      * When [pressEnter] is true, follows with a carriage return after [enterDelayMs] so remote
      * bracketed-paste consumers finish the paste before handling Enter.
+     *
+     * Returns false if nothing was sent, also while the tab is still connecting: text for a connection
+     * that then fails would be lost.
      */
     fun sendComposedInput(
         sessionId: String,
@@ -324,7 +327,7 @@ class SessionRegistry internal constructor(
     ): Boolean {
         if (text.isEmpty()) return false
         val managed = sessions.value.firstOrNull { it.id == sessionId } ?: return false
-        if (managed.isDisconnected) return false
+        if (managed.isDisconnected || managed.connectionState == SessionConnectionState.CONNECTING) return false
         val session = managed.session
         scope.launch(managed.pasteDispatcher) {
             try {

@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -145,5 +146,32 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
         compose.runOnUiThread { registry.switchSession(0) }
         compose.waitForIdle()
         field.assertTextContains("for the first")
+    }
+
+    @Test
+    fun sendWhileConnecting_keepsTheDraft() {
+        connectGate = CountDownLatch(1)
+        connectFails = true
+        open()
+        typeDraft("a long prompt")
+        compose.onNodeWithContentDescription("Send with Enter").performClick()
+        connectGate.countDown()
+        pumpUntil { tab.connectionState == SessionConnectionState.DISCONNECTED }
+        field.assertTextContains("a long prompt")
+
+        connectFails = false
+        compose.runOnUiThread { registry.reconnectSession(app, tab.id) }
+        pumpUntil { tab.connectionState == SessionConnectionState.CONNECTED }
+        compose.onNodeWithContentDescription("Send with Enter").performClick()
+        pumpUntil { shells.last().received == "a long prompt<CR>" }
+    }
+
+    @Test
+    fun sentText_canBeRestored() {
+        openConnected()
+        typeDraft("a long prompt")
+        compose.onNodeWithContentDescription("Send with Enter").performClick()
+        compose.onNodeWithContentDescription("Restore", substring = true).performClick()
+        field.assertTextContains("a long prompt")
     }
 }

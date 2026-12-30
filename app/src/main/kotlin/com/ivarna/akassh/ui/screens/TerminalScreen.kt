@@ -501,7 +501,8 @@ fun TerminalScreen(
                     fun send(pressEnter: Boolean) {
                         if (sessionRegistry.sendComposedInput(active.id, draft, pressEnter)) {
                             terminalViewRef?.scrollToBottom()
-                            setDraft(text = "", undo = null)
+                            // To be had back: a connection that is about to break loses what it accepted.
+                            setDraft(text = "", undo = draft)
                         }
                     }
                     TerminalComposeBar(
@@ -516,7 +517,8 @@ fun TerminalScreen(
                             sessionRegistry.setComposeBarOpen(false)
                             terminalViewRef?.requestFocus()
                         },
-                        enabled = !active.isDisconnected,
+                        enabled = !active.isDisconnected &&
+                            active.connectionState != SessionConnectionState.CONNECTING,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
