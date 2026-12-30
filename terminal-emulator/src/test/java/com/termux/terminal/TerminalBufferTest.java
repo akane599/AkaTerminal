@@ -116,4 +116,17 @@ public class TerminalBufferTest {
         assertEquals("> input", rows(e, 1, 1));
         assertCursor(e, 1, 7);
     }
+
+    @Test
+    public void reflow_cursorOnTheSecondCellOfAWideCharacter() {
+        int[][] columnsAndCursor = {{14, 4, 9}, {9, 4, 1}};
+        for (int[] c : columnsAndCursor) {
+            TerminalEmulator e = emulator(10, 5);
+            feedHistory(e, 8);
+            feed(e, "$ 123456\u4e2d");
+            assertCursor(e, 4, 9);
+            e.resize(c[0], 5);
+            assertCursor(e, c[1], c[2]);
+        }
+    }
 }

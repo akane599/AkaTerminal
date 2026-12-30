@@ -342,8 +342,9 @@ public final class TerminalBuffer {
                     setChar(outputColumn, currentOutputExternalRow, codePoint, styleAtCol);
 
                     if (displayWidth > 0) {
-                        if (oldCursorRow == externalOldRow && oldCursorColumn == currentOldCol) {
-                            newCursorColumn = currentOutputExternalColumn;
+                        if (!newCursorPlaced && oldCursorRow == externalOldRow
+                            && oldCursorColumn >= currentOldCol && oldCursorColumn < currentOldCol + displayWidth) {
+                            newCursorColumn = currentOutputExternalColumn + (oldCursorColumn - currentOldCol);
                             newCursorRow = currentOutputExternalRow;
                             newCursorPlaced = true;
                         }
