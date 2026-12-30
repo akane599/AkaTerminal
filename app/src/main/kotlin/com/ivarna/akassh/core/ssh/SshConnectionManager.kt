@@ -239,6 +239,19 @@ class SshConnectionManager internal constructor(
         }
         if (finished == null) {
             runCatching { connection.link.abort() }
+            runCatching { connection.parent?.close() }
+        }
+    }
+
+    private suspend fun disconnectBounded(link: SshLink) {
+        val disconnectJob = scope.launch { runCatching { link.disconnect() } }
+        if (disconnectJob.isCompleted) return
+        val finished = withTimeoutOrNull(closeTimeoutMs) {
+            disconnectJob.join()
+            true
+        }
+        if (finished == null) {
+            runCatching { link.abort() }
         }
     }
 
@@ -260,7 +273,7 @@ class SshConnectionManager internal constructor(
                     val connection = PooledConnection(hop, link, via)
                     val lease = register(connection, started)
                     if (lease == null) {
-                        scope.launch { runCatching { link.disconnect() } }
+                        scope.launch { disconnectBounded(link) }
                         throw IOException("The connection was closed")
                     }
                     parent = null
@@ -332,7 +345,7 @@ class SshConnectionManager internal constructor(
             val poolKey = connection.hop.poolKey
             if (poolKey != null && pool[poolKey] === connection) pool.remove(poolKey)
         }
-        scope.launch { connection.tearDown() }
+        scope.launch { tearDownBounded(connection) }
     }
 
     private fun applyKeepAlivePolicy(connection: PooledConnection, policyCount: Int, seconds: Int) {

@@ -255,6 +255,57 @@ class SshConnectionPoolTest {
         assertFalse(stalledLease.isConnected)
     }
 
+    @Test(timeout = 10_000)
+    fun release_stalledDisconnect_abortsWithinTimeout_andReleasesProxyJumpParent() = runTest {
+        val ioManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.IO, closeTimeoutMs = 150L)
+        val target = host("a", jump = "j")
+        val lookup = FakeLookup(target, host("j"))
+        val releaseStalled = CountDownLatch(1)
+        val targetAborted = CountDownLatch(1)
+        val bastionDisconnected = CountDownLatch(1)
+
+        val lease = ioManager.acquire(target, lookup, interaction)
+        val bastionLink = dialer.links[0]
+        val targetLink = dialer.links[1]
+        bastionLink.onBeforeDisconnect = { bastionDisconnected.countDown() }
+        targetLink.onBeforeDisconnect = { releaseStalled.await(5, TimeUnit.SECONDS) }
+        targetLink.onAbort = {
+            targetAborted.countDown()
+            releaseStalled.countDown()
+        }
+
+        lease.close()
+
+        assertTrue("stalled release() must abort target link after closeTimeoutMs", targetAborted.await(2, TimeUnit.SECONDS))
+        assertTrue("ProxyJump parent lease must be released once target teardown completes", bastionDisconnected.await(2, TimeUnit.SECONDS))
+
+        // Orphan link rejected by register() after closeAll() must also abort on stalled disconnect.
+        val dialer2 = FakeDialer()
+        val ioManager2 = SshConnectionManager(dialer2, ioDispatcher = Dispatchers.IO, closeTimeoutMs = 150L)
+        val dialStarted = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val orphanRelease = CountDownLatch(1)
+        val orphanAborted = CountDownLatch(1)
+        dialer2.beforeConnected = {
+            dialStarted.complete(Unit)
+            gate.await()
+        }
+        dialer2.onLinkCreated = { link ->
+            link.onBeforeDisconnect = { orphanRelease.await(5, TimeUnit.SECONDS) }
+            link.onAbort = {
+                orphanAborted.countDown()
+                orphanRelease.countDown()
+            }
+        }
+        val connecting = async(Dispatchers.IO) { runCatching { ioManager2.acquire(a, FakeLookup(a), interaction) } }
+        dialStarted.await()
+        ioManager2.closeAll()
+        gate.complete(Unit)
+
+        assertTrue(connecting.await().exceptionOrNull() is IOException)
+        assertTrue("stalled orphan link disconnect must abort after closeTimeoutMs", orphanAborted.await(2, TimeUnit.SECONDS))
+    }
+
     @Test
     fun keepAlive_followsTheAppAndTheHostOverride() = runTest {
         val eager = host("b", keepAlive = 10)
