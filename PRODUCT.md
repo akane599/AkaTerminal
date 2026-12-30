@@ -22,7 +22,7 @@ A single self-contained, zero-native-code Android app (pure Kotlin/Java, no NDK,
 - Background continuity: A non-exported `specialUse` foreground service keeps active SSH/Mosh/SFTP/tunnel connections alive with a persistent notification carrying **Hold wakelock** and **Exit** actions.
 
 ## Capabilities and Constraints
-- Pure-JVM two-module Gradle build (`:app` in Kotlin/Compose Material 3, `:terminal-emulator` in Java derived from `termux-app` v0.118.0); no NDK, CMake, or git submodules.
+- Pure-JVM two-module Gradle build (`:app` in Kotlin/Compose Material 3, `:terminal-emulator` in Java derived from `termux-app` v0.118.3); no NDK, CMake, or git submodules.
 - Local-only data model: credentials, keys, hosts, tunnels, and `known_hosts` live in `filesDir/vault/vault.enc` (AES-256-GCM, excluded from cloud backup and device-to-device transfer). No SQLite/Room database, no analytics, no remote backend.
 - SFTP, OpenSSH config import, key import, and custom font selection use Android's Storage Access Framework (SAF) without requesting broad external storage permissions.
 - Reproducible release builds for F-Droid (`com.ivarna.akassh.yml`, baseline profiles disabled, dependency metadata omitted).

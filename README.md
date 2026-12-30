@@ -25,7 +25,7 @@ By [akane599](https://github.com/akane599) · GPL-3.0-only · Android 8.0+ (`min
 AkaSSH is a two-module pure-JVM Gradle project with no NDK, no JNI/C++ code, no git submodules, and no SQLite/Room database:
 
 - **`:app` (`com.ivarna.akassh`)** — Kotlin + Jetpack Compose (Material 3 dark-only Akane-iro theme), `mwiede/jsch` + BouncyCastle (`bcprov-jdk18on`) for SSH/SFTP/Mosh cryptography, `kotlinx.serialization` for vault storage, and `AndroidKeyStore` + `androidx.biometric` for vault security.
-- **`:terminal-emulator` (`com.termux.terminal`)** — Vendored pure-Java `termux-app` v0.118.0 terminal emulator stripped of PTY/JNI code and adapted to AkaSSH's `TerminalTransport` interface, paired with `termux-app:terminal-view`.
+- **`:terminal-emulator` (`com.termux.terminal`)** — Vendored pure-Java `termux-app` v0.118.3 terminal emulator stripped of PTY/JNI code and adapted to AkaSSH's `TerminalTransport` interface, paired with `termux-app:terminal-view`.
 
 ## Build & Test
 
@@ -61,4 +61,4 @@ Report bugs or request features at [github.com/akane599/AkaSSH/issues](https://g
 
 GNU General Public License v3.0 (`GPL-3.0-only`). See [LICENSE](LICENSE).
 
-AkaSSH bundles [termux-app](https://github.com/termux/termux-app) v0.118.0 (GPLv3) for `TerminalEmulator` (`:terminal-emulator`) and `TerminalView`. UI and terminal typefaces (Archivo and JetBrains Mono) are licensed under the SIL Open Font License 1.1; see [third_party/fonts/README.md](third_party/fonts/README.md).
+AkaSSH bundles [termux-app](https://github.com/termux/termux-app) v0.118.3 (GPLv3) for `TerminalEmulator` (`:terminal-emulator`) and `TerminalView`. UI and terminal typefaces (Archivo and JetBrains Mono) are licensed under the SIL Open Font License 1.1; see [third_party/fonts/README.md](third_party/fonts/README.md).

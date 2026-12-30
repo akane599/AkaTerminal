@@ -27,10 +27,6 @@
     <string name="terminal_wakelock_hold">Hold wakelock</string>
     <string name="terminal_wakelock_release">Release wakelock</string>
     <string name="terminal_notification_title">AkaSSH</string>
-    <plurals name="terminal_notification_sessions">
-        <item quantity="one">%d terminal session running</item>
-        <item quantity="other">%d terminal sessions running</item>
-    </plurals>
     <string name="terminal_notification_exit">Exit</string>
     <string name="terminal_notification_channel">Terminal sessions</string>
     <string name="terminal_notification_channel_desc">Shows while terminal sessions stay alive in the background</string>
@@ -39,6 +35,5 @@
     <string name="terminal_drawer_wakelock_sub">Stays awake with the screen off</string>
 
     <!-- Drawer destinations (the terminal is the app's home). -->
-    <string name="terminal_drawer_files">Files</string>
     <string name="terminal_drawer_settings">Settings</string>
 </resources>

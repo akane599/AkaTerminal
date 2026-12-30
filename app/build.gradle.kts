@@ -1,4 +1,5 @@
 import org.gradle.api.tasks.bundling.AbstractArchiveTask
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 // F-Droid reproducible builds: disable baseline profiles using Groovy script
@@ -123,9 +124,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
     testOptions {
         unitTests {
             // android.util.Log etc. are stubs in JVM tests: return defaults instead of throwing
@@ -168,6 +166,12 @@ android {
 }
 
 // Reproducible builds configuration for F-Droid
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
@@ -201,7 +205,7 @@ dependencies {
     implementation(libs.bouncycastle)
 
     // Embedded terminal (termux-app GPLv3: the app stays open source; see LICENSE/README).
-    // The view is the published v0.118.0; the emulator is our patched :terminal-emulator source.
+    // The view is the published v0.118.3; the emulator is our patched :terminal-emulator source.
     implementation(libs.termux.terminal.view) {
         exclude(group = "com.github.termux.termux-app", module = "terminal-emulator")
     }

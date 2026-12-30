@@ -3,7 +3,7 @@
 ## v0.1.0 (`versionCode = 1`) Summary
 
 ### Features
-- **SSH & Mosh terminal:** Multi-tab terminal emulator (up to 12 tabs, 4,000-row scrollback) powered by vendored pure-Java `:terminal-emulator` (`termux-app` v0.118.0) and `TerminalView`, with two-row extra keys, configurable key repeat, OSC 52 copy (active tab only), clickable web links, and custom monospace font import.
+- **SSH & Mosh terminal:** Multi-tab terminal emulator (up to 12 tabs, 4,000-row scrollback) powered by vendored pure-Java `:terminal-emulator` (`termux-app` v0.118.3) and `TerminalView`, with two-row extra keys, configurable key repeat, OSC 52 copy (active tab only), clickable web links, and custom monospace font import.
 - **Pure-Kotlin Mosh SSP v2:** SSH `exec` bootstrap with AES-128-OCB3 UDP transport, roaming socket rebind on network handoff, and background power modes (`BACKGROUND_ECO`, `BACKGROUND_NAT_60S`, `BACKGROUND_ALWAYS`).
 - **Multi-hop & config import:** `ProxyJump` bastion chains, OpenSSH `~/.ssh/config` import via SAF or clipboard, and quick-connect target parsing.
 - **SFTP client:** SAF-based uploads/downloads, staged atomic overwrites (`0600`), 512 KB text preview, and symlink-safe recursive deletion.

@@ -5,17 +5,12 @@
     <string name="terminal_drawer_title">Sessions</string>
     <string name="terminal_drawer_empty">No open sessions</string>
     <string name="terminal_open_drawer">Sessions and options</string>
-    <string name="terminal_new_session">New session</string>
     <string name="terminal_extra_keys">Extra keys</string>
     <string name="terminal_tab_switch">Switch to %1$s</string>
     <string name="terminal_tab_menu">Tab options</string>
     <string name="terminal_tab_close_named">Close %1$s</string>
     <string name="terminal_tab_close">Close</string>
     <string name="terminal_tab_close_others">Close other tabs</string>
-    <string name="terminal_empty_title">Terminal</string>
-    <string name="terminal_empty_closed">No sessions open.</string>
-    <string name="terminal_error_tab_limit">Tab limit reached (%1$d)</string>
-    <string name="terminal_error_session_failed">Session failed to open</string>
     <string name="terminal_settings_accelerate_keys">Accelerate held keys</string>
     <string name="terminal_settings_font">Font</string>
     <string name="terminal_settings_font_bundled">JetBrainsMono Nerd Font (built in)</string>

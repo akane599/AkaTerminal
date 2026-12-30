@@ -7,8 +7,8 @@ AkaSSH (`com.ivarna.akassh`, `v0.1.0`, `versionCode = 1`) is a standalone, pure-
 - **Pure JVM:** No NDK, no JNI/C++, no git submodules, no product flavors (`debug` and `release` only), no DI framework, no Room/SQLite database, no analytics/HTTP backend.
 - **Modules (`settings.gradle.kts`):**
   - `:app` (`app/src/main/kotlin/com/ivarna/akassh/`) — Kotlin + Jetpack Compose (Material 3 dark-only Akane-iro theme), single activity `MainActivity`, foreground service `ConnectionService`.
-  - `:terminal-emulator` (`terminal-emulator/src/main/java/com/termux/terminal/`) — Vendored `termux-app` v0.118.0 pure-Java terminal emulator adapted to `TerminalTransport`.
-- **Key dependencies (`gradle/libs.versions.toml`):** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.85`, `com.github.termux.termux-app:terminal-view:v0.118.0` (JitPack scoped to that group only), `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, `androidx.biometric:1.1.0`.
+  - `:terminal-emulator` (`terminal-emulator/src/main/java/com/termux/terminal/`) — Vendored `termux-app` v0.118.3 pure-Java terminal emulator adapted to `TerminalTransport`.
+- **Key dependencies (`gradle/libs.versions.toml`):** `com.github.mwiede:jsch:2.28.9`, `org.bouncycastle:bcprov-jdk18on:1.86`, `com.github.termux.termux-app:terminal-view:v0.118.3` (JitPack scoped to that group only), `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, `androidx.biometric:1.1.0`.
 
 ## Architecture Map (`:app`)
 - `core/runtime/` — `AppRuntime` process-wide wiring, `SshInteractionBridge` (serialized UI prompt bridge), `VaultAutoLock` (30 s `elapsedRealtime` grace timer).
