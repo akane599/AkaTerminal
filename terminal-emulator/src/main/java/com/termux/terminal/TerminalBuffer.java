@@ -38,7 +38,7 @@ public final class TerminalBuffer {
     }
 
     public String getTranscriptText() {
-        return getSelectedText(0, -getActiveTranscriptRows(), mColumns, mScreenRows).trim();
+        return getVisibleRows(-getActiveTranscriptRows(), mScreenRows, false).trim();
     }
 
     public String getTranscriptTextWithoutJoinedLines() {
@@ -46,9 +46,28 @@ public final class TerminalBuffer {
     }
 
     public String getTranscriptTextWithFullLinesJoined() {
-        return getSelectedText(0, -getActiveTranscriptRows(), mColumns, mScreenRows, true, true).trim();
+        return getVisibleRows(-getActiveTranscriptRows(), mScreenRows, true).trim();
     }
 
+    /**
+     * AkaTerminal: the text of a selection for the user: what is copied, shared or read aloud. The characters of
+     * hidden cells (SGR 8), which the renderer doesn't draw, are spaces in it.
+     */
+    public String getVisibleText(int selX1, int selY1, int selX2, int selY2) {
+        return getText(selX1, selY1, selX2, selY2, true, false, true);
+    }
+
+    /**
+     * AkaTerminal: as {@link #getVisibleText}, for whole rows. Soft-wrapped rows are always joined.
+     *
+     * @param joinFullLines also joins rows that merely reach the right edge: a guess that finds URLs which the program
+     *                      broke itself, but that glues boxes, tables and commands together in copied text.
+     */
+    public String getVisibleRows(int firstRow, int lastRow, boolean joinFullLines) {
+        return getText(0, firstRow, mColumns, lastRow, true, joinFullLines, true);
+    }
+
+    /** Also has the text of hidden cells, so that its columns can be counted. Not for the user's eyes or clipboard. */
     public String getSelectedText(int selX1, int selY1, int selX2, int selY2) {
         return getSelectedText(selX1, selY1, selX2, selY2, true);
     }
@@ -58,6 +77,36 @@ public final class TerminalBuffer {
     }
 
     public String getSelectedText(int selX1, int selY1, int selX2, int selY2, boolean joinBackLines, boolean joinFullLines) {
+        return getText(selX1, selY1, selX2, selY2, joinBackLines, joinFullLines, false);
+    }
+
+    /** The row's chars, each char of a hidden cell replaced by a space, so that indices stay the same. */
+    private static char[] visibleChars(TerminalRow row) {
+        final char[] text = row.mText;
+        char[] visible = text;
+        final int used = row.getSpaceUsed();
+        int column = 0;
+        boolean hidden = false;
+        for (int i = 0; i < used; ) {
+            final int codePoint = Character.codePointAt(text, i);
+            final int end = i + Character.charCount(codePoint);
+            final int width = WcWidth.width(codePoint);
+            // A zero-width character belongs to the cell before it.
+            if (width > 0) {
+                hidden = (TextStyle.decodeEffect(row.getStyle(column)) & TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) != 0;
+                column += width;
+            }
+            if (hidden) {
+                if (visible == text) visible = text.clone();
+                Arrays.fill(visible, i, end, ' ');
+            }
+            i = end;
+        }
+        return visible;
+    }
+
+    private String getText(int selX1, int selY1, int selX2, int selY2, boolean joinBackLines, boolean joinFullLines,
+                           boolean onlyVisible) {
         final StringBuilder builder = new StringBuilder();
         final int columns = mColumns;
 
@@ -81,7 +130,7 @@ public final class TerminalBuffer {
                 // Selected the start of a wide character.
                 x2Index = lineObject.findStartOfColumn(x2 + 1);
             }
-            char[] line = lineObject.mText;
+            char[] line = onlyVisible ? visibleChars(lineObject) : lineObject.mText;
             int lastPrintingCharIndex = -1;
             int i;
             boolean rowLineWrap = getLineWrap(row);
@@ -105,6 +154,15 @@ public final class TerminalBuffer {
     }
 
     public String getWordAtLocation(int x, int y) {
+        return getWordAtLocation(x, y, new int[1]);
+    }
+
+    /**
+     * AkaTerminal: hidden cells (SGR 8) count as spaces.
+     *
+     * @param offsetInWord its first element becomes the index of the cell's first char in the returned word.
+     */
+    public String getWordAtLocation(int x, int y, int[] offsetInWord) {
         if (x < 0 || x >= mColumns || y < -getActiveTranscriptRows() || y >= mScreenRows) {
             return "";
         }
@@ -115,21 +173,21 @@ public final class TerminalBuffer {
         // it is negative in the transcript. Walk up to the transcript's first row, not screen
         // row 0 (upstream), or a wrapped line that starts in the transcript yields only its tail;
         // walk down to the screen's last row (upstream reached mScreenRows, one past it, which
-        // only worked because getSelectedText clamps). Each step looks only at the break between
+        // only worked because getText clamps). Each step looks only at the break between
         // two neighbouring rows (whether row r ends the line depends on row r alone): upstream
         // rebuilt the whole span on every step, which is quadratic once the walk can cross the
         // whole transcript, and a tap runs on the main thread.
         int y1 = y;
         int y2 = y;
-        while (y1 > -getActiveTranscriptRows() && !getSelectedText(0, y1 - 1, mColumns, y1, true, true).contains("\n")) {
+        while (y1 > -getActiveTranscriptRows() && !getVisibleRows(y1 - 1, y1, true).contains("\n")) {
             y1--;
         }
-        while (y2 < mScreenRows - 1 && !getSelectedText(0, y2, mColumns, y2 + 1, true, true).contains("\n")) {
+        while (y2 < mScreenRows - 1 && !getVisibleRows(y2, y2 + 1, true).contains("\n")) {
             y2++;
         }
 
         // Get the text for the whole wrapped line
-        String text = getSelectedText(0, y1, mColumns, y2, true, true);
+        String text = getVisibleRows(y1, y2, true);
         // Compute the Java char index of (x, y) in text, accounting for wide and combining chars.
         int textOffset = 0;
         for (int row = y1; row < y; row++) {
@@ -160,6 +218,7 @@ public final class TerminalBuffer {
           // The click was on a space, so there's no word to return
           return "";
         }
+        offsetInWord[0] = textOffset - (x1 + 1);
         return text.substring(x1 + 1, x2);
     }
 

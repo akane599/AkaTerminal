@@ -2704,7 +2704,7 @@ public final class TerminalEmulator {
     }
 
     public String getSelectedText(int x1, int y1, int x2, int y2) {
-        return mScreen.getSelectedText(x1, y1, x2, y2);
+        return mScreen.getVisibleText(x1, y1, x2, y2);
     }
 
     /** Get the terminal session's title (null if not set). */

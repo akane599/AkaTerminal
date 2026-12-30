@@ -206,4 +206,36 @@ public class TerminalBufferTest {
         // The end on the first cell of a wide character still selects the whole character.
         assertEquals("\u4e2d", e.getScreen().getSelectedText(0, 0, 0, 0));
     }
+
+    /** Wide, combining and surrogate characters, all of them hidden, between two visible words. */
+    private static final String HIDDEN = "\u001b[8m;\u4e2de\u0301\ud83d\ude00x\u001b[0m";
+
+    @Test
+    public void textForTheUser_leavesOutHiddenText() {
+        TerminalEmulator e = emulator(30, 4);
+        feed(e, "ls" + HIDDEN + "ok\r\nend" + HIDDEN + "\r\n");
+        String visible = "ls ok\nend";
+        assertEquals(visible, e.getScreen().getTranscriptText().replaceAll(" +ok", " ok"));
+        assertEquals(visible, e.getSelectedText(0, 0, 29, 1).replaceAll(" +ok", " ok"));
+        assertEquals(visible, e.getScreen().getVisibleRows(0, 1, false).replaceAll(" +ok", " ok"));
+        // What the selection handles measure their columns on.
+        assertEquals("ls;\u4e2de\u0301\ud83d\ude00xok", e.getScreen().getSelectedText(0, 0, 29, 0));
+    }
+
+    @Test
+    public void getWordAtLocation_afterHiddenText() {
+        TerminalEmulator e = emulator(30, 4);
+        feed(e, "ls" + HIDDEN + "a\u4e2dword\r\n");
+        int[] offset = new int[1];
+        // ls=0-1, hidden=2-8, a=9, wide=10-11, word=12-15
+        assertEquals("ls", e.getScreen().getWordAtLocation(1, 0, offset));
+        assertEquals(1, offset[0]);
+        for (int hidden = 2; hidden <= 8; hidden++) assertEquals("", e.getScreen().getWordAtLocation(hidden, 0, offset));
+        int[][] columnAndOffset = {{9, 0}, {10, 1}, {11, 1}, {12, 2}, {15, 5}};
+        for (int[] c : columnAndOffset) {
+            assertEquals("a\u4e2dword", e.getScreen().getWordAtLocation(c[0], 0, offset));
+            assertEquals("column " + c[0], c[1], offset[0]);
+        }
+        assertEquals("", e.getScreen().getWordAtLocation(16, 0, offset));
+    }
 }
