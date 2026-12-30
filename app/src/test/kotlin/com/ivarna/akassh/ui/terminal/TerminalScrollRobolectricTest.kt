@@ -198,6 +198,31 @@ class TerminalScrollRobolectricTest {
         }
     }
 
+    @Test
+    fun flingInTheAlternateBufferCoasts() {
+        val view = createViewInWindow("\u001b[?1049h")
+
+        flick(view)
+        val whileDragging = sentCount(view, "\u001b[A")
+        idle(3_000)
+
+        val afterRelease = sentCount(view, "\u001b[A") - whileDragging
+        assertTrue("the fling must go on after its first step, arrow keys: $afterRelease", afterRelease > 10)
+    }
+
+    @Test
+    fun flingStopsWhenTheAlternateBufferOpens() {
+        val view = createViewInWindow(lines(180))
+
+        flick(view)
+        idle(48)
+        assertTrue("the scrollback fling must be running", isFlinging(view))
+        receive("\u001b[?1049h")
+        idle(3_000)
+
+        assertEquals("arrow keys sent to the program that just opened", 0, sentCount(view, "\u001b[A"))
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */

@@ -217,6 +217,7 @@ public final class TerminalView extends View {
                 abortFling();
 
                 final boolean mouseTrackingAtStartOfFling = mEmulator.isMouseTrackingActive();
+                final boolean altBufferAtStartOfFling = mEmulator.isAlternateBufferActive();
                 final int stepPx = scrollStepPixels(mouseTrackingAtStartOfFling);
                 final int minPx;
                 final int maxPx;
@@ -249,7 +250,8 @@ public final class TerminalView extends View {
                     @Override
                     public void run() {
                         if (mFlingRunnable != this) return;
-                        if (mEmulator == null || mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()) {
+                        if (mEmulator == null || mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()
+                            || altBufferAtStartOfFling != mEmulator.isAlternateBufferActive()) {
                             abortFling();
                             return;
                         }
@@ -662,8 +664,11 @@ public final class TerminalView extends View {
                 sendMouseEventCode(event, up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON, true);
             } else if (mEmulator.isAlternateBufferActive()) {
                 // Send up and down key events for scrolling, which is what some terminals do to make scroll work in
-                // e.g. less, which shifts to the alt screen without mouse handling.
-                handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
+                // e.g. less, which shifts to the alt screen without mouse handling. Not through handleKeyCode(): that
+                // is for user input and aborts the fling this may be a step of.
+                String code = KeyHandler.getCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0,
+                    mEmulator.isCursorKeysApplicationMode(), mEmulator.isKeypadApplicationMode());
+                if (code != null) mTermSession.write(code);
             } else {
                 mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
                 notifyTopRowChangedIfNeeded();
