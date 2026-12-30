@@ -182,7 +182,12 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun routeLaunchIntent(intent: Intent?) {
-        val page = LaunchTargets.pageFor(intent?.getStringExtra(LaunchTargets.EXTRA_TARGET_PAGE))
+        val target = try {
+            intent?.getStringExtra(LaunchTargets.EXTRA_TARGET_PAGE)
+        } catch (_: RuntimeException) {
+            null
+        }
+        val page = LaunchTargets.pageFor(target)
         externalNavigation.value = when (page) {
             LaunchTargets.Page.TERMINAL -> AppScreen.TERMINAL
             LaunchTargets.Page.HOSTS -> AppScreen.HOSTS

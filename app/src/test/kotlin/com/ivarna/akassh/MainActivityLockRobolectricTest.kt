@@ -3,6 +3,8 @@ package com.ivarna.akassh
 import android.app.Application
 import android.content.Intent
 import android.content.res.Configuration
+import android.os.Bundle
+import android.os.Parcel
 import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
 import com.ivarna.akassh.core.runtime.AppRuntime
@@ -323,6 +325,67 @@ class MainActivityLockRobolectricTest {
             awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
         } finally {
             controller.destroy()
+            ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun hostileMalformedExtrasIntent(): Intent {
+        val parcel = Parcel.obtain()
+        return try {
+            val lengthPos = parcel.dataPosition()
+            parcel.writeInt(0) // placeholder for payload byte length
+            parcel.writeInt(0x4C444E42) // BaseBundle.BUNDLE_MAGIC
+            val startPos = parcel.dataPosition()
+            parcel.writeInt(1) // 1 entry
+            parcel.writeString("poison")
+            parcel.writeInt(99999) // unknown VAL_* type tag -> BadParcelableException on unparcel()
+            val endPos = parcel.dataPosition()
+            parcel.setDataPosition(lengthPos)
+            parcel.writeInt(endPos - startPos)
+            parcel.setDataPosition(0)
+
+            val poisonedBundle = Bundle.CREATOR.createFromParcel(parcel)
+            Intent(app, MainActivity::class.java).replaceExtras(poisonedBundle)
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    @Test
+    fun hostileParcelableExtra_onCreateAndOnNewIntent_doesNotCrash() {
+        BatteryPreferences.setBiometricLockEnabled(app, true)
+
+        // 1. Malformed parcel delivered on cold start (onCreate -> routeLaunchIntent).
+        val createController = Robolectric.buildActivity(MainActivity::class.java, hostileMalformedExtrasIntent()).create()
+        try {
+            assertNull(
+                "Malformed extras on onCreate must be ignored with null externalNavigation",
+                createController.get().externalNavigation.value,
+            )
+        } finally {
+            createController.destroy()
+            ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+        }
+
+        // 2. Malformed parcel delivered to a running singleTask MainActivity (onNewIntent -> routeLaunchIntent).
+        val runningController = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity = runningController.get()
+            runningController.newIntent(
+                Intent(app, MainActivity::class.java)
+                    .putExtra(LaunchTargets.EXTRA_TARGET_PAGE, LaunchTargets.PAGE_TERMINAL),
+            )
+            ShadowLooper.idleMainLooper()
+            assertEquals(AppScreen.TERMINAL, activity.externalNavigation.value)
+
+            runningController.newIntent(hostileMalformedExtrasIntent())
+            ShadowLooper.idleMainLooper()
+            assertNull(
+                "Malformed extras on onNewIntent must not crash and must clear externalNavigation",
+                activity.externalNavigation.value,
+            )
+        } finally {
+            runningController.destroy()
             ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
         }
     }
