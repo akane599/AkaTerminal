@@ -29,10 +29,21 @@ public class TerminalSessionTransportTest {
     private final FakeMainThread mainThread = new FakeMainThread();
     private final RecordingClient client = new RecordingClient();
     private final TerminalSession session = new TerminalSession(transport, 100, client, mainThread);
+    /** Set by {@link #startOnVirtualTime()}. */
+    private TerminalSession timedSession;
 
     @After
     public void stopWriterThread() {
         session.finishIfRunning();
+        if (timedSession != null) timedSession.finishIfRunning();
+    }
+
+    /** Starts a session whose clock only moves with {@link FakeMainThread#advance}, over the same fakes. */
+    private TerminalSession startOnVirtualTime() {
+        timedSession = new TerminalSession(transport, 100, client, mainThread,
+            () -> mainThread.nowMs * 1_000_000L, TerminalSession.DEFAULT_DRAIN_BUDGET_NS);
+        timedSession.updateSize(COLUMNS, ROWS);
+        return timedSession;
     }
 
     @Test
@@ -500,6 +511,105 @@ public class TerminalSessionTransportTest {
         mainThread.advance(1);
         assertEquals("Output may stay hidden for 100 ms, not longer", 1, client.textChanges);
         assertTrue(screenText().contains("hung-frame"));
+    }
+
+    @Test
+    public void unclosedBlock_endsAtTheTimeout() throws Exception {
+        session.updateSize(COLUMNS, ROWS);
+        transport.receive("\u001b[?2026hdying-frame ");
+        mainThread.runMessages(session);
+        mainThread.advance(100);
+        assertEquals(1, client.textChanges);
+        assertFalse(session.getEmulator().isSynchronizedOutputActive());
+
+        for (int i = 1; i <= 5; i++) {
+            transport.receive("k");
+            mainThread.runMessages(session);
+            assertEquals("Echo " + i + " must be painted at once", 1 + i, client.textChanges);
+        }
+        transport.receive("\u001b[?2026$p");
+        mainThread.runMessages(session);
+        assertEquals("\u001b[?2026;2$y", transport.awaitInput(11));
+
+        // The end marker still arrives when the program was only slow; the next block works as usual.
+        client.textChanges = 0;
+        transport.receive("\u001b[?2026l");
+        mainThread.runMessages(session);
+        assertEquals(1, client.textChanges);
+        transport.receive("\u001b[?2026hnext");
+        mainThread.runMessages(session);
+        assertEquals(1, client.textChanges);
+    }
+
+    @Test
+    public void refreshEndsAnOpenBlock() {
+        session.updateSize(COLUMNS, ROWS);
+        transport.receive("\u001b[?2026hstuck ");
+        mainThread.runMessages(session);
+
+        session.forceRefresh();
+
+        assertEquals(1, client.textChanges);
+        assertFalse(session.getEmulator().isSynchronizedOutputActive());
+        transport.receive("k");
+        mainThread.runMessages(session);
+        assertEquals("Echo after a refresh must be painted at once", 2, client.textChanges);
+    }
+
+    @Test
+    public void finishedFrameIsPainted_whenTheNextOneStartsInTheSameDrain() {
+        TerminalSession timed = startOnVirtualTime();
+        transport.receive("\u001b[?2026h\u001b[HAAAA\u001b[?2026l\u001b[?2026h\u001b[HBB");
+
+        assertTrue(mainThread.runOneMessage(timed));
+        assertEquals("The finished frame must be painted", 1, client.textChanges);
+        assertEquals("AAAA", screenText(timed));
+        assertTrue("The rest must follow in a later message", mainThread.pendingCount() > 0);
+
+        mainThread.runMessages(timed);
+        assertTrue(timed.getEmulator().isSynchronizedOutputActive());
+        assertEquals("The open frame must stay hidden", 1, client.textChanges);
+        mainThread.advance(100);
+        assertEquals(2, client.textChanges);
+    }
+
+    @Test
+    public void everySynchronizedBlockHasItsOwnDeadline() {
+        TerminalSession timed = startOnVirtualTime();
+        transport.receive("\u001b[?2026h\u001b[HAAAA");
+        mainThread.runMessages(timed);
+        mainThread.advance(60);
+
+        transport.receive("\u001b[?2026l\u001b[?2026h\u001b[HBB");
+        mainThread.runMessages(timed);
+        assertEquals(1, client.textChanges);
+
+        mainThread.advance(99);
+        assertEquals("The first block's timer must not cut the second one", 1, client.textChanges);
+        mainThread.advance(1);
+        assertEquals(2, client.textChanges);
+
+        // A remote reset ends a block as well.
+        mainThread.advance(20);
+        transport.receive("\u001b[?2026hCC\u001bc\u001b[?2026hDD");
+        assertTrue(mainThread.runOneMessage(timed));
+        assertEquals(3, client.textChanges);
+        assertEquals("", screenText(timed));
+    }
+
+    @Test
+    public void manyTinyFrames_yieldAtMostOncePerDisplayFrame() {
+        TerminalSession timed = startOnVirtualTime();
+        StringBuilder frames = new StringBuilder();
+        for (int i = 0; i < 200; i++) frames.append("\u001b[?2026h\u001b[H").append(1000 + i).append("\u001b[?2026l");
+        transport.receive(frames.toString());
+
+        int messages = 0;
+        while (mainThread.runOneMessage(timed)) messages++;
+
+        assertEquals("1199", screenText(timed));
+        assertTrue("Every yield can cost a display frame, got " + messages, messages <= 6);
+        assertEquals(2, client.textChanges);
     }
 
     @Test

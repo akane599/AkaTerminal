@@ -216,6 +216,9 @@ public final class TerminalEmulator {
     private volatile int mCurrentDecSetFlags;
     private int mSavedDecSetFlags;
 
+    /** How many synchronized output blocks (DECSET 2026) have ended so far. */
+    private int mSyncBlocksCompleted;
+
     /**
      * If insert mode (as opposed to replace mode) is active. In insert mode new characters are inserted, pushing
      * existing text to the right. Characters moved past the right margin are lost.
@@ -299,6 +302,7 @@ public final class TerminalEmulator {
         if (set) {
             mCurrentDecSetFlags |= internalBit;
         } else {
+            if (internalBit == DECSET_BIT_SYNCHRONIZED_OUTPUT && isSynchronizedOutputActive()) mSyncBlocksCompleted++;
             mCurrentDecSetFlags &= ~internalBit;
         }
     }
@@ -517,6 +521,15 @@ public final class TerminalEmulator {
         return isDecsetInternalBitSet(DECSET_BIT_SYNCHRONIZED_OUTPUT);
     }
 
+    int getSyncBlocksCompleted() {
+        return mSyncBlocksCompleted;
+    }
+
+    /** Ends a block whose end marker is overdue. The marker does no harm if it still arrives. */
+    void endSynchronizedOutput() {
+        setDecsetinternalBit(DECSET_BIT_SYNCHRONIZED_OUTPUT, false);
+    }
+
     private void setDefaultTabStops() {
         for (int i = 0; i < mColumns; i++)
             mTabStop[i] = (i & 7) == 0 && i != 0;
@@ -536,6 +549,20 @@ public final class TerminalEmulator {
         final int end = offset + length;
         for (int i = offset; i < end; i++)
             processByte(buffer[i]);
+    }
+
+    /**
+     * Like {@link #append(byte[], int, int)}, but stops behind the end of a synchronized output block.
+     *
+     * @return the number of bytes processed
+     */
+    int appendUntilSyncBlockEnd(byte[] buffer, int offset, int length) {
+        final int completed = mSyncBlocksCompleted;
+        final int end = offset + length;
+        int i = offset;
+        while (i < end && mSyncBlocksCompleted == completed)
+            processByte(buffer[i++]);
+        return i - offset;
     }
 
     private void processByte(byte byteToProcess) {
@@ -2600,6 +2627,7 @@ public final class TerminalEmulator {
 
         mSavedStateMain.mSavedCursorRow = mSavedStateMain.mSavedCursorCol = mSavedStateMain.mSavedEffect = mSavedStateMain.mSavedDecFlags = 0;
         mSavedStateAlt.mSavedCursorRow = mSavedStateAlt.mSavedCursorCol = mSavedStateAlt.mSavedEffect = mSavedStateAlt.mSavedDecFlags = 0;
+        endSynchronizedOutput();
         mCurrentDecSetFlags = 0;
         // Initial wrap-around is not accurate but makes terminal more useful, especially on a small screen:
         setDecsetinternalBit(DECSET_BIT_AUTOWRAP, true);

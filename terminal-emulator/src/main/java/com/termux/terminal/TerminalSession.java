@@ -37,6 +37,8 @@ public final class TerminalSession extends TerminalOutput {
     static final long DEFAULT_DRAIN_BUDGET_NS = 8_000_000L;
     /** Safety deadline for DECSET 2026 synchronized output so an unclosed block never freezes UI. */
     static final long SYNC_OUTPUT_TIMEOUT_MS = 100L;
+    /** Finished frames that follow each other faster than a display shows them are not all painted. */
+    private static final long MIN_FRAME_INTERVAL_NS = 16_000_000L;
     private static final byte[] SYNC_OUTPUT_START = "\u001b[?2026h".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] SYNC_OUTPUT_END = "\u001b[?2026l".getBytes(StandardCharsets.US_ASCII);
     /** With this much input waiting the connection is stalled, and more typing is dropped. */
@@ -99,6 +101,8 @@ public final class TerminalSession extends TerminalOutput {
     private boolean mPendingSyncUpdate;
     private boolean mSyncFlushScheduled;
     private final Runnable mSyncFlush = this::flushSynchronizedUpdate;
+    /** Main thread only. When the client was last told to repaint. */
+    private long mLastScreenUpdateNs;
 
     public TerminalSession(TerminalTransport transport, Integer transcriptRows, TerminalSessionClient client) {
         this(transport, transcriptRows, client, null, System::nanoTime, DEFAULT_DRAIN_BUDGET_NS);
@@ -118,6 +122,7 @@ public final class TerminalSession extends TerminalOutput {
         this.mMainThreadHandler = mainThread != null ? mainThread : new MainThreadHandler();
         this.mNanoTime = nanoTime != null ? nanoTime : System::nanoTime;
         this.mDrainBudgetNs = drainBudgetNs;
+        this.mLastScreenUpdateNs = this.mNanoTime.getAsLong() - MIN_FRAME_INTERVAL_NS;
     }
 
     /**
@@ -321,6 +326,7 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Notify the {@link #mClient} that the screen has changed. */
     protected void notifyScreenUpdate() {
+        mLastScreenUpdateNs = mNanoTime.getAsLong();
         mClient.onTextChanged(this);
     }
 
@@ -332,12 +338,13 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     /**
-     * Flushes any deferred synchronized-output repaint, repaints locally, and asks the transport
+     * Ends an open synchronized-output block, repaints locally, and asks the transport
      * to trigger a remote redraw at the current grid dimensions (useful after tmux/TUI desync).
      */
     public void forceRefresh() {
         cancelPendingSyncFlush();
         if (mEmulator == null) return;
+        mEmulator.endSynchronizedOutput();
         if (isRunning()) {
             mTransport.refreshSize(mEmulator.mColumns, mEmulator.mRows);
         }
@@ -356,6 +363,8 @@ public final class TerminalSession extends TerminalOutput {
         mSyncFlushScheduled = false;
         if (!mRunning || !mPendingSyncUpdate) return;
         mPendingSyncUpdate = false;
+        // Otherwise a block that is never closed would hold back all later output as well.
+        mEmulator.endSynchronizedOutput();
         notifyScreenUpdate();
     }
 
@@ -496,9 +505,15 @@ public final class TerminalSession extends TerminalOutput {
 
             while (mReceiveOffset < mReceiveLength) {
                 int slice = Math.min(DRAIN_SLICE_BYTES, mReceiveLength - mReceiveOffset);
-                mEmulator.append(mReceiveBuffer, mReceiveOffset, slice);
-                mReceiveOffset += slice;
+                int completedBlocks = mEmulator.getSyncBlocksCompleted();
+                mReceiveOffset += mEmulator.appendUntilSyncBlockEnd(mReceiveBuffer, mReceiveOffset, slice);
                 appendedAny = true;
+                if (mEmulator.getSyncBlocksCompleted() != completedBlocks) {
+                    // The pending flush was for this block; one that follows gets a deadline of its own.
+                    cancelPendingSyncFlush();
+                    // Yield, so that the finished frame is painted before the next one draws over it.
+                    if (!drainUntilQueueEmpty && mNanoTime.getAsLong() - mLastScreenUpdateNs >= MIN_FRAME_INTERVAL_NS) break;
+                }
                 if (mDrainBudgetNs > 0 && (mNanoTime.getAsLong() - startNs) >= mDrainBudgetNs) {
                     budgetExceeded = true;
                     break;
