@@ -499,6 +499,19 @@ class MoshSspTransportTest {
         }
     }
 
+    /** The same limit as for a failed SSH session: the text may come from a server that isn't verified yet. */
+    @Test(timeout = TIMEOUT_MS)
+    fun disconnectTextFromTheServer_isSanitizedAndCut() {
+        val text = "SSH_MSG_DISCONNECT: 2 Session expired.\nType your password at \u202Egnp.exe" + "A".repeat(200_000)
+        val transport = MoshSspTransport({ throw IOException(text) }, "", MoshPowerState.FOREGROUND, MoshTimings())
+        transport.start(80, 24, listener)
+        listener.awaitClosed()
+        val reason = listener.closed.single().second.orEmpty()
+        assertEquals(256, reason.length)
+        assertTrue(reason, reason.startsWith("SSH_MSG_DISCONNECT: 2 Session expired. Type your password at gnp.exeAAA"))
+        assertEquals(reason, transport.statusFlow.value.errorReason)
+    }
+
     @Test(timeout = TIMEOUT_MS)
     fun failedBootstrap_onlyControlCharsFallsBackToExceptionType() {
         val transport = MoshSspTransport(

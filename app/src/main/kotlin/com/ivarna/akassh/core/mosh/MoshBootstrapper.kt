@@ -4,6 +4,7 @@ import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnector
 import com.ivarna.akassh.core.ssh.SshExecResult
 import com.ivarna.akassh.core.ssh.SshInteraction
+import com.ivarna.akassh.core.ssh.sanitizeServerPromptText
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import java.io.IOException
@@ -124,26 +125,14 @@ object MoshBootstrapper {
     }
 }
 
-private const val MAX_MOSH_MESSAGE_LENGTH = 512
+private const val MAX_MOSH_MESSAGE_LENGTH = 256
 
 /**
- * Strips C0 (`0x00..0x1F`, replacing CR/LF/TAB with spaces), DEL (`0x7F`), and C1 (`0x80..0x9F`)
- * control characters and caps length so remote stderr/disconnect text cannot inject VT/OSC sequences.
- * BiDi controls go too: they could make the text read differently from what it is.
+ * Makes remote text safe to show, by the same rules as SSH messages: no control or BiDi characters, so
+ * that it can't inject VT/OSC sequences or read differently from what it is, and a limited length.
+ * Line breaks and tabs become spaces, which keeps the words apart.
  */
-internal fun sanitizeMoshMessage(raw: String, maxLength: Int = MAX_MOSH_MESSAGE_LENGTH): String {
-    val out = StringBuilder(minOf(raw.length, maxLength))
-    for (ch in raw) {
-        if (out.length >= maxLength) break
-        when {
-            ch == '\r' || ch == '\n' || ch == '\t' -> if (out.isNotEmpty()) out.append(' ')
-            ch.code == 0x20 -> if (out.isNotEmpty()) out.append(' ')
-            isBidiControl(ch.code) -> Unit
-            ch.code in 0x21..0x7E || ch.code > 0x9F -> out.append(ch)
-        }
-    }
-    return out.toString().trimEnd()
-}
+internal fun sanitizeMoshMessage(raw: String, maxLength: Int = MAX_MOSH_MESSAGE_LENGTH): String =
+    sanitizeServerPromptText(raw.trimStart().replace(lineBreakOrTab, " "), maxLength).trim()
 
-private fun isBidiControl(code: Int): Boolean =
-    code == 0x061C || code == 0x200E || code == 0x200F || code in 0x202A..0x202E || code in 0x2066..0x2069
+private val lineBreakOrTab = Regex("[\r\n\t]")
