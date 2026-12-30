@@ -100,6 +100,21 @@ class TerminalLinkAtTest {
         assertNull(linkAt(2, 0))
     }
 
+    @Test
+    fun secondOfTwoAdjacentLinks_isTheOneOpened() {
+        val wide = TerminalEmulator(Output(), 60, ROWS, 100, Client)
+        val bytes = "│https://one.example│https://two.example.│\r\n".toByteArray()
+        wide.append(bytes, bytes.size)
+        fun tap(column: Int) = TerminalClipboard.linkAt(wide.screen, column, 0)
+
+        assertEquals("https://one.example", tap(1))
+        assertEquals("https://one.example", tap(19))
+        assertEquals("https://two.example", tap(21))
+        assertEquals("https://two.example", tap(39))
+        // The borders and the full stop after the link belong to none.
+        for (column in listOf(0, 20, 40, 41)) assertNull("column $column", tap(column))
+    }
+
     /**
      * A tap runs on the main thread. Minified JSON or `cat` of a one-line file wraps across the
      * whole scrollback; rebuilding the span from the walk's row to the tap on every step made one

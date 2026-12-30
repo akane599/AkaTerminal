@@ -188,16 +188,15 @@ object TerminalClipboard {
     }.getOrNull()
 
     /**
-     * The link in the word at [column], [row] of [screen]; [row] is relative to the scroll, as
-     * TerminalView reports it (negative in the scrollback). The word spans every row of a
+     * The link at [column], [row] of [screen]; [row] is relative to the scroll, as
+     * TerminalView reports it (negative in the scrollback). The word it is in spans every row of a
      * soft-wrapped line, also rows that have scrolled into the scrollback, so a long URL broken
      * across rows opens whole whichever of its rows is tapped. Any SGR 8 invisible cell is treated
      * as a space separator so hidden text cannot trigger or alter a tapped link.
      */
     internal fun linkAt(screen: TerminalBuffer, column: Int, row: Int): String? {
-        val word = visibleWordAtLocation(screen, column, row)
-        if (word.isEmpty()) return null
-        return TerminalLinks.urlIn(word)
+        val (word, offset) = visibleWordAtLocation(screen, column, row) ?: return null
+        return TerminalLinks.urlAt(word, offset)
     }
 
     private fun isInvisibleStyle(style: Long): Boolean =
@@ -316,10 +315,11 @@ object TerminalClipboard {
         return ""
     }
 
-    internal fun visibleWordAtLocation(screen: TerminalBuffer, column: Int, row: Int): String {
+    /** The word at [column], [row] and the offset of that cell in it, or null where there is none. */
+    private fun visibleWordAtLocation(screen: TerminalBuffer, column: Int, row: Int): Pair<String, Int>? {
         val activeTranscript = screen.activeTranscriptRows
         val screenRows = screen.activeRows - activeTranscript
-        if (column < 0 || row < -activeTranscript || row >= screenRows) return ""
+        if (column < 0 || row < -activeTranscript || row >= screenRows) return null
 
         val targetLine = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row))
         var targetFound = false
@@ -333,7 +333,7 @@ object TerminalClipboard {
                 val width = WcWidth.width(cp)
                 if (width > 0) {
                     if (column in col until (col + width)) {
-                        if (isInvisibleStyle(targetLine.getStyle(col))) return ""
+                        if (isInvisibleStyle(targetLine.getStyle(col))) return null
                         targetFound = true
                         break
                     }
@@ -342,7 +342,7 @@ object TerminalClipboard {
                 i += Character.charCount(cp)
             }
         }
-        if (!targetFound) return ""
+        if (!targetFound) return null
 
         var y1 = row
         var y2 = row
@@ -379,11 +379,11 @@ object TerminalClipboard {
                 i += charCount
             }
         }
-        if (textOffset < 0 || textOffset >= builder.length) return ""
+        if (textOffset < 0 || textOffset >= builder.length) return null
         val x1 = builder.lastIndexOf(' ', textOffset)
         val x2 = builder.indexOf(' ', textOffset).let { if (it == -1) builder.length else it }
-        if (x1 == x2) return ""
-        return builder.substring(x1 + 1, x2)
+        if (x1 == x2) return null
+        return builder.substring(x1 + 1, x2) to textOffset - (x1 + 1)
     }
 
     internal const val MAX_URI_LENGTH = TerminalLinks.MAX_URI_LENGTH

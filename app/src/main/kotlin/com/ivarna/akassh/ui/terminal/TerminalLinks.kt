@@ -19,7 +19,13 @@ object TerminalLinks {
     private val CANDIDATE = Regex("""(?i)(?:https?://|www\.)[^\s\p{Z}\p{Cc}\p{Cf}<>"'`|\u2500-\u257F]+""")
     private val TRAILING_PUNCTUATION = ".,;:!?"
 
-    /** First link in [text] (e.g. the word under a tap), or null. */
+    /** The link that covers [offset] in [text], or null, also on the punctuation trimmed off a link. */
+    fun urlAt(text: String, offset: Int): String? {
+        val match = CANDIDATE.findAll(text).firstOrNull { offset in it.range } ?: return null
+        return clean(match.value)?.takeIf { offset < match.range.first + it.length }
+    }
+
+    /** First link in [text], or null. */
     fun urlIn(text: String): String? =
         CANDIDATE.findAll(text)
             .mapNotNull { clean(it.value) }
