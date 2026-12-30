@@ -212,7 +212,7 @@ public final class KeyHandler {
                 return transformForModifiers("\033[24", keyMode, '~');
 
             case KEYCODE_SYSRQ:
-                return "\033[32~"; // Sys Request / Print
+                return null; // Print Screen: Android takes the screenshot only if the app does not handle the key.
             // Is this Scroll lock? case Cancel: return "\033[33~";
             case KEYCODE_BREAK:
                 return "\033[34~"; // Pause/Break

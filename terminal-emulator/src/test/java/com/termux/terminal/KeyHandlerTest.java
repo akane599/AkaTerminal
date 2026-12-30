@@ -93,7 +93,7 @@ public class KeyHandlerTest {
             assertEquals("\033[" + csiNums[i] + ";5~", KeyHandler.getCode(f5ToF12[i], KEYMOD_CTRL, false, false));
         }
 
-        assertEquals("\033[32~", KeyHandler.getCode(KeyEvent.KEYCODE_SYSRQ, 0, false, false));
+        assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_SYSRQ, 0, false, false));
         assertEquals("\033[34~", KeyHandler.getCode(KeyEvent.KEYCODE_BREAK, 0, false, false));
     }
 
