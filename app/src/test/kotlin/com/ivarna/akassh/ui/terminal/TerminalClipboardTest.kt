@@ -250,6 +250,31 @@ class TerminalClipboardTest {
     }
 
     @Test
+    fun copyScreen_keepsLineBreaksOfFullWidthRows() {
+        val output = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) {}
+            override fun titleChanged(oldTitle: String?, newTitle: String?) {}
+            override fun onCopyTextToClipboard(text: String?) {}
+            override fun onPasteTextFromClipboard() {}
+            override fun onBell() {}
+            override fun onColorsChanged() {}
+        }
+        val emulator = TerminalEmulator(output, 12, 5, 100, null)
+        val box = "┌──────────┐\r\n│ rm a     │\r\n│ ls b     │\r\n└──────────┘\r\n".toByteArray()
+        emulator.append(box, box.size)
+        assertEquals(
+            "┌──────────┐\n│ rm a     │\n│ ls b     │\n└──────────┘",
+            TerminalClipboard.visibleScreenText(emulator.screen, topRow = 0, viewportRows = 5),
+        )
+
+        // Links still join them: programs break long URLs at the right edge themselves.
+        val linkEmulator = TerminalEmulator(output, 12, 5, 100, null)
+        val url = "https://a.io\r\n/long/path\r\n".toByteArray()
+        linkEmulator.append(url, url.size)
+        assertEquals(listOf("https://a.io/long/path"), TerminalClipboard.links(linkEmulator.screen))
+    }
+
+    @Test
     fun trimBlankLines_preservesFirstLineIndent_andTailForSelect_alignsToLineBoundary() {
         assertEquals("  alpha\n  beta", TerminalClipboard.trimBlankLines("\n   \n  alpha\n  beta\n\n"))
         assertEquals("", TerminalClipboard.trimBlankLines("   \n\t\n "))

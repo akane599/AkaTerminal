@@ -148,10 +148,11 @@ object TerminalClipboard {
      */
     fun selectableOutput(view: TerminalView?, limit: Int = SELECT_TEXT_LIMIT_CHARS): String? = runCatching {
         val screen = view?.currentSession?.emulator?.screen ?: return null
-        val text = visibleRowsWithFullLinesJoined(
+        val text = visibleRows(
             screen = screen,
             startRow = -screen.activeTranscriptRows,
             endRow = screen.activeRows - screen.activeTranscriptRows - 1,
+            joinFullLines = false,
         )
         tailForSelect(trimBlankLines(text), limit).takeIf { it.isNotBlank() }
     }.getOrNull()
@@ -255,7 +256,7 @@ object TerminalClipboard {
     internal fun visibleTranscriptWithFullLinesJoined(screen: TerminalBuffer): String {
         val activeTranscript = screen.activeTranscriptRows
         val screenRows = screen.activeRows - activeTranscript
-        return visibleRowsWithFullLinesJoined(screen, -activeTranscript, screenRows - 1).trim()
+        return visibleRows(screen, -activeTranscript, screenRows - 1, joinFullLines = true).trim()
     }
 
     internal fun visibleScreenText(screen: TerminalBuffer, topRow: Int, viewportRows: Int): String {
@@ -264,10 +265,15 @@ object TerminalClipboard {
         if (screenRows <= 0 || viewportRows <= 0) return ""
         val startRow = topRow.coerceIn(-activeTranscript, screenRows - 1)
         val endRow = (startRow + viewportRows - 1).coerceAtMost(screenRows - 1)
-        return trimBlankLines(visibleRowsWithFullLinesJoined(screen, startRow, endRow))
+        return trimBlankLines(visibleRows(screen, startRow, endRow, joinFullLines = false))
     }
 
-    private fun visibleRowsWithFullLinesJoined(screen: TerminalBuffer, startRow: Int, endRow: Int): String {
+    /**
+     * Soft-wrapped rows are always joined. [joinFullLines] also joins rows that merely reach the right edge:
+     * a guess that finds URLs which the program broke itself, but that glues boxes, tables and commands
+     * together in copied text.
+     */
+    private fun visibleRows(screen: TerminalBuffer, startRow: Int, endRow: Int, joinFullLines: Boolean): String {
         if (startRow > endRow) return ""
 
         val builder = StringBuilder()
@@ -283,7 +289,7 @@ object TerminalClipboard {
             } else if (lastVisibleNonSpace != -1) {
                 builder.append(rowBuf, 0, lastVisibleNonSpace + 1)
             }
-            if (!rowLineWrap && !lineFillsWidth && row < endRow) {
+            if (!rowLineWrap && !(joinFullLines && lineFillsWidth) && row < endRow) {
                 builder.append('\n')
             }
         }
