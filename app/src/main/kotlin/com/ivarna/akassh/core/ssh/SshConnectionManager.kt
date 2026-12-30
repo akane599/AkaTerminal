@@ -151,7 +151,7 @@ class SshConnectionManager internal constructor(
         var lease: SshSessionLease? = null
         var connected = hops.size
         while (connected > 0) {
-            lease = reuse(hops[connected - 1])
+            lease = reuse(hops[connected - 1], started)
             if (lease != null) break
             connected--
         }
@@ -267,7 +267,7 @@ class SshConnectionManager internal constructor(
         var parent = via
         try {
             return withConnectLock(hop.poolKey) {
-                reuse(hop) ?: run {
+                reuse(hop, started) ?: run {
                     val link = dialer.dial(dialProfile, lookup, interaction, options, via)
                     // Nothing below suspends, so a cancellation can't lose the connection.
                     val connection = PooledConnection(hop, link, via)
@@ -303,7 +303,8 @@ class SshConnectionManager internal constructor(
     }
 
     /** A new lease on the pooled connection to [hop], dropping it from the pool if it is unusable. */
-    private fun reuse(hop: Hop): SshSessionLease? = synchronized(stateLock) {
+    private fun reuse(hop: Hop, started: Snapshot): SshSessionLease? = synchronized(stateLock) {
+        if (closeCount != started.closeCount) throw IOException("The connection was closed")
         val connection = hop.poolKey?.let { pool[it] } ?: return null
         // The route differs once the host, or a jump host before it, was edited. Leases that are
         // out keep the old connection until they close.

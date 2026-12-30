@@ -306,6 +306,72 @@ class SshConnectionPoolTest {
         assertTrue("stalled orphan link disconnect must abort after closeTimeoutMs", orphanAborted.await(2, TimeUnit.SECONDS))
     }
 
+    @Test(timeout = 10_000)
+    fun acquire_suspendedAcrossCloseAll_doesNotReusePostCloseConnection() = runTest {
+        val unconfinedManager = SshConnectionManager(dialer, ioDispatcher = Dispatchers.Unconfined)
+        val c = host("c")
+        val b = host("b", jump = "c")
+        val target = host("a", jump = "b")
+        val lookup = FakeLookup(target, b, c)
+
+        val bDialStarted = CompletableDeferred<Unit>()
+        val allowBDial = CompletableDeferred<Unit>()
+        val pausedBetweenHops = CountDownLatch(1)
+        val allowPreCloseToContinue = CountDownLatch(1)
+        val cCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        dialer.beforeConnected = { profile ->
+            if (profile.id == "b" && bDialStarted.complete(Unit)) {
+                allowBDial.await()
+            }
+        }
+        dialer.onLinkCreated = { link ->
+            if (link.profile.id == "c" && cCount.incrementAndGet() == 2) {
+                // Runs synchronously in connect("b")'s finally (after withConnectLock("b") releases)
+                // when preClose reuses b1 and releases its orphaned c2 parent lease.
+                link.onBeforeDisconnect = {
+                    pausedBetweenHops.countDown()
+                    allowPreCloseToContinue.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+
+        // setupB creates c1 and holds connectLocks["b"] while dialing b1.
+        val setupB = async(Dispatchers.IO) { unconfinedManager.acquire(b, lookup, interaction) }
+        bDialStarted.await()
+        // Mark c1 disconnected so preClose dials a separate c2, then queues behind setupB on connectLocks["b"].
+        dialer.links.single { it.profile.id == "c" }.isConnected = false
+
+        val preClose = async(Dispatchers.IO) {
+            runCatching { unconfinedManager.acquire(target, lookup, interaction) }
+        }
+        // Wait until preClose has created c2 and queued on connectLocks["b"].
+        while (cCount.get() < 2) Thread.sleep(1)
+
+        // Release setupB: b1 enters pool["b"], preClose reuses b1, releases connectLocks["b"],
+        // and pauses in c2.onBeforeDisconnect with zero connectLocks held right before connect("a").
+        allowBDial.complete(Unit)
+        val setupBLease = setupB.await()
+        assertTrue(pausedBetweenHops.await(5, TimeUnit.SECONDS))
+
+        // closeAll() runs, then a post-closeAll acquire() populates pool["a"].
+        unconfinedManager.closeAll()
+        val postCloseLease = unconfinedManager.acquire(target, lookup, interaction)
+        assertTrue(postCloseLease.isConnected)
+
+        allowPreCloseToContinue.countDown()
+        val preCloseResult = preClose.await()
+
+        assertTrue(
+            "pre-closeAll acquire() must fail instead of reusing post-closeAll connection, got: $preCloseResult",
+            preCloseResult.exceptionOrNull() is IOException,
+        )
+        assertTrue(postCloseLease.isConnected)
+        setupBLease.close()
+        postCloseLease.close()
+        unconfinedManager.closeAll()
+    }
+
     @Test
     fun keepAlive_followsTheAppAndTheHostOverride() = runTest {
         val eager = host("b", keepAlive = 10)
