@@ -855,6 +855,62 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void bug008_wideCharOverwritingAdjacentCombiningCell_dropsCombiningMarksAndPreservesRowInvariants() {
+        // 1. E2E TerminalEmulator stream: wide char at col 0 overwriting col 1 with combining mark
+        //    must drop col 1's combining mark instead of grafting it onto the new wide char.
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 6, 2, 100, new RecordingClient());
+        feed(emu, "ab\u0301c\r中");
+        TerminalRow row0 = emu.getScreen().mLines[emu.getScreen().externalToInternalRow(0)];
+        assertRowInvariants(row0, 6);
+        assertEquals("中c", emu.getScreen().getTranscriptText());
+        assertEquals("中c   ", new String(row0.mText, 0, row0.getSpaceUsed()));
+
+        // 2. Exhausting the 15-combining-mark budget on col 1 then overwriting with a wide char at col 0
+        //    must leave a fresh combining-mark budget so a subsequent U+0302 attaches to '中'.
+        TerminalEmulator budgetEmu = new TerminalEmulator(new RecordingOutput(), 6, 2, 100, new RecordingClient());
+        feed(budgetEmu, "ab" + "\u0301".repeat(15) + "c\r中\u0302");
+        TerminalRow budgetRow = budgetEmu.getScreen().mLines[budgetEmu.getScreen().externalToInternalRow(0)];
+        assertRowInvariants(budgetRow, 6);
+        assertEquals("中\u0302c", budgetEmu.getScreen().getTranscriptText());
+        assertEquals("中\u0302c   ", new String(budgetRow.mText, 0, budgetRow.getSpaceUsed()));
+
+        // 3. Supplementary width-1 base + supplementary variation selector (U+E0100) + BMP combining mark
+        //    at col 1 overwritten by supplementary wide emoji (U+1F600) at col 0 (< mColumns - 2)
+        //    and at col == mColumns - 2, preserving mColumnStart and mSpaceUsed invariants.
+        TerminalRow row = new TerminalRow(5, TextStyle.NORMAL);
+        row.setChar(0, 'a', TextStyle.NORMAL);
+        row.setChar(0, 0x0300, TextStyle.NORMAL);
+        row.setChar(1, 0x1D400, TextStyle.NORMAL);
+        row.setChar(1, 0xE0100, TextStyle.NORMAL);
+        row.setChar(1, 0x0301, TextStyle.NORMAL);
+        row.setChar(2, 'c', TextStyle.NORMAL);
+        row.setChar(4, 'z', TextStyle.NORMAL);
+        row.setChar(4, 0xE0100, TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+
+        row.setChar(0, 0x1F600, TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+        assertEquals("\uD83D\uDE00c z\uDB40\uDD00", new String(row.mText, 0, row.getSpaceUsed()));
+
+        // Overwrite at columnToSet == mColumns - 2 (col 3) dropping col 4's supplementary combining mark.
+        row.setChar(3, '中', TextStyle.NORMAL);
+        assertRowInvariants(row, 5);
+        assertEquals("\uD83D\uDE00c中", new String(row.mText, 0, row.getSpaceUsed()));
+        assertEquals(4, row.getSpaceUsed());
+
+        // Overwrite adjacent wide char with combining marks at col 1..2 from col 0.
+        TerminalRow wideAdj = new TerminalRow(5, TextStyle.NORMAL);
+        wideAdj.setChar(0, 'a', TextStyle.NORMAL);
+        wideAdj.setChar(1, '漢', TextStyle.NORMAL);
+        wideAdj.setChar(1, 0x0301, TextStyle.NORMAL);
+        wideAdj.setChar(1, 0xE0100, TextStyle.NORMAL);
+        wideAdj.setChar(3, 'c', TextStyle.NORMAL);
+        wideAdj.setChar(0, '中', TextStyle.NORMAL);
+        assertRowInvariants(wideAdj, 5);
+        assertEquals("中 c ", new String(wideAdj.mText, 0, wideAdj.getSpaceUsed()));
+    }
+
+    @Test
     public void bug012_decsed_erasesLinearScreenRangesAndPreservesProtectedCells() {
         // DECSED 0 (CSI ? 0 J): erase from cursor to end of display, preserving protected cells.
         TerminalEmulator emu0 = new TerminalEmulator(new RecordingOutput(), 10, 4, 100, new RecordingClient());
