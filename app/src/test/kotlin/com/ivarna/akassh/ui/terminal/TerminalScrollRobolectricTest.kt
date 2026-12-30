@@ -224,6 +224,64 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun middleClickWithDrag_pastesOnce() {
+        val view = createViewInWindow("")
+        setClipboard("make deploy\n")
+
+        middleButton(view, MotionEvent.ACTION_DOWN, 100f)
+        for (i in 1..3) middleButton(view, MotionEvent.ACTION_MOVE, 100f + i)
+        middleButton(view, MotionEvent.ACTION_UP, 103f)
+
+        assertEquals(1, sentCount(view, "make deploy\r"))
+    }
+
+    @Test
+    fun cancelledMiddleClick_pastesOnce() {
+        val view = createViewInWindow("")
+        setClipboard("make deploy\n")
+
+        middleButton(view, MotionEvent.ACTION_DOWN, 100f)
+        middleButton(view, MotionEvent.ACTION_CANCEL, 100f)
+
+        assertEquals(1, sentCount(view, "make deploy\r"))
+    }
+
+    @Test
+    fun middleClick_isNeitherATapNorALeftClick() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+        setClipboard("PASTED")
+        // After a slow tap the gesture detector takes a release without a press for one more tap.
+        touch(view, MotionEvent.ACTION_DOWN, 100f)
+        idle(200)
+        touch(view, MotionEvent.ACTION_UP, 100f)
+        idle(600)
+        val taps = singleTaps
+        val clicks = sentCount(view, "\u001b[<0;")
+
+        middleButton(view, MotionEvent.ACTION_DOWN, 100f)
+        middleButton(view, MotionEvent.ACTION_UP, 100f)
+        idle(600)
+
+        assertEquals(1, sentCount(view, "PASTED"))
+        assertEquals(taps, singleTaps)
+        assertEquals(clicks, sentCount(view, "\u001b[<0;"))
+    }
+
+    @Test
+    fun middleClickPaste_returnsToLiveScreen() {
+        val view = createViewInWindow(lines(60))
+        setClipboard("PASTED")
+        view.topRow = -10
+
+        middleButton(view, MotionEvent.ACTION_DOWN, 100f)
+        middleButton(view, MotionEvent.ACTION_UP, 100f)
+        receive("PASTED\r\n")
+
+        assertEquals(1, sentCount(view, "PASTED"))
+        assertEquals(0, view.topRow)
+    }
+
+    @Test
     fun toolbarPaste_returnsToLiveScreen() {
         val view = createViewInWindow(lines(60))
         setClipboard("PASTED")

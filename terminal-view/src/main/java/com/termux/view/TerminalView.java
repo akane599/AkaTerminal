@@ -3,8 +3,6 @@ package com.termux.view;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Typeface;
@@ -14,7 +12,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.view.ActionMode;
 import android.view.HapticFeedbackConstants;
@@ -92,6 +89,9 @@ public final class TerminalView extends View {
     private int mMouseScrollStartX = -1, mMouseScrollStartY = -1;
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
+
+    /** Whether the current gesture started as a middle click, which pastes and is nothing else. */
+    private boolean mMiddleClickGesture;
 
     final Scroller mScroller;
     private Runnable mFlingRunnable;
@@ -710,8 +710,17 @@ public final class TerminalView extends View {
     public boolean onTouchEvent(MotionEvent event) {
         if (mEmulator == null) return true;
         final int action = event.getAction();
+        if (action == MotionEvent.ACTION_DOWN) {
+            mMiddleClickGesture = !isSelectingText() && event.isFromSource(InputDevice.SOURCE_MOUSE)
+                && event.isButtonPressed(MotionEvent.BUTTON_TERTIARY) && !event.isButtonPressed(MotionEvent.BUTTON_SECONDARY);
+        }
 
-        if (isSelectingText()) {
+        if (mMiddleClickGesture) {
+            // One paste per click, however many events follow. The rest must not reach the gesture recognizer, which
+            // would see a release without a press.
+            if (action == MotionEvent.ACTION_DOWN) pasteFromClipboard();
+            return true;
+        } else if (isSelectingText()) {
             updateFloatingToolbarVisibility(event);
             mGestureRecognizer.onTouchEvent(event);
             return true;
@@ -719,16 +728,6 @@ public final class TerminalView extends View {
             if (event.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) {
                 if (action == MotionEvent.ACTION_DOWN) showContextMenu();
                 return true;
-            } else if (event.isButtonPressed(MotionEvent.BUTTON_TERTIARY)) {
-                ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clipData = clipboardManager.getPrimaryClip();
-                if (clipData != null) {
-                    ClipData.Item clipItem = clipData.getItemAt(0);
-                    if (clipItem != null) {
-                        CharSequence text = clipItem.coerceToText(getContext());
-                        if (!TextUtils.isEmpty(text)) mEmulator.paste(text.toString());
-                    }
-                }
             } else if (mEmulator.isMouseTrackingActive()) { // BUTTON_PRIMARY.
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:
