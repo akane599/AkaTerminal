@@ -349,6 +349,22 @@ class TerminalScrollRobolectricTest {
     }
 
     @Test
+    fun typingIsCounted_pastingIsNot() {
+        val view = createViewInWindow("$ ")
+        setClipboard("PASTED")
+        val session = view.currentSession
+        assertEquals(0, session.typingCount)
+
+        view.pasteFromClipboard()
+        assertEquals(0, session.typingCount)
+
+        view.inputCodePoint('x'.code, false, false)
+        assertEquals(1, session.typingCount)
+        view.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        assertEquals(2, session.typingCount)
+    }
+
+    @Test
     fun multipleKeyEvent_returnsToLiveScreen() {
         val view = createViewInWindow(lines(60))
         view.topRow = -10

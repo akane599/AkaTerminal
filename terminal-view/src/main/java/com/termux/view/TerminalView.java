@@ -575,17 +575,19 @@ public final class TerminalView extends View {
     }
 
     /**
-     * Every user input for the session passes here before it is written. Not the place for query replies, mouse
-     * reports or scroll steps, which must leave the viewport where it is.
+     * Everything the user types passes here before it is written. Not the place for query replies, mouse reports or
+     * scroll steps, which must leave the viewport where it is.
      */
     private void beforeUserInput() {
+        mTermSession.noteTyping();
         scrollToBottom();
     }
 
     /** Pastes the clipboard into the session. All paste actions go through here. */
     public void pasteFromClipboard() {
         if (mTermSession == null) return;
-        beforeUserInput();
+        // Not beforeUserInput(): the client keeps pastes in order, so this one doesn't overtake another.
+        scrollToBottom();
         mTermSession.onPasteTextFromClipboard();
     }
 

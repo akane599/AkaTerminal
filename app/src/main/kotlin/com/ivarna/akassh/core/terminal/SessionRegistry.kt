@@ -12,6 +12,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.annotation.MainThread
+import androidx.annotation.StringRes
 import com.ivarna.akassh.BuildConfig
 import com.ivarna.akassh.R
 import com.ivarna.akassh.core.mosh.MoshConnectionState
@@ -609,9 +610,15 @@ class SessionRegistry internal constructor(
                 return
             }
             if (file != null) {
+                val typingBefore = session.typingCount
                 launchPaste(managed) {
                     val read = readClip(ctx, file)
-                    if (read == null) showPasteFailed(ctx) else if (read.isNotEmpty()) session.emulator?.paste(read)
+                    when {
+                        read == null -> toast(ctx, R.string.terminal_paste_failed)
+                        // It would land behind what was meant to follow it, perhaps in another program.
+                        session.typingCount != typingBefore -> toast(ctx, R.string.terminal_paste_overtaken)
+                        read.isNotEmpty() -> session.emulator?.paste(read)
+                    }
                 }
             } else if (!text.isNullOrEmpty()) {
                 launchPaste(managed) { session.emulator?.paste(text) }
@@ -764,10 +771,8 @@ private fun readText(resolver: ContentResolver, uri: Uri, cancellation: Cancella
 }
 
 /** From any thread. */
-private fun showPasteFailed(ctx: Context) {
-    Handler(Looper.getMainLooper()).post {
-        Toast.makeText(ctx, R.string.terminal_paste_failed, Toast.LENGTH_LONG).show()
-    }
+private fun toast(ctx: Context, @StringRes text: Int) {
+    Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, text, Toast.LENGTH_LONG).show() }
 }
 
 private fun copyToClipboard(ctx: Context, text: String) {

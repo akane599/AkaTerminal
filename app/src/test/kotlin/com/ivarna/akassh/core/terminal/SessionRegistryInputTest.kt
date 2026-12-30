@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
+import com.ivarna.akassh.R
 import com.ivarna.akassh.core.ssh.FakeInteraction
 import com.ivarna.akassh.core.ssh.FakeLease
 import com.ivarna.akassh.core.ssh.ShellChannel
@@ -215,11 +216,39 @@ class SessionRegistryInputTest {
         assertFalse(ClipProvider.openedOnMain)
         answer.countDown()
         awaitTrue { shell.received == "from a file" }
+        assertFalse("read on the main thread after all", ClipProvider.openedOnMain)
 
         setClipFromProvider("x".repeat(3 * 1024 * 1024))
         tab.session.onPasteTextFromClipboard()
         awaitTrue { ShadowToast.getLatestToast() != null }
         assertEquals("from a file", shell.received)
+    }
+
+    @Test
+    fun pasteOfAFile_isDroppedIfTheUserTypedMeanwhile() {
+        val answer = CountDownLatch(1)
+        setClipFromProvider("from a file", answer)
+        tab.session.onPasteTextFromClipboard()
+        tab.session.noteTyping()
+        tab.session.write("\r")
+        awaitTrue { shell.received == "<CR>" }
+
+        answer.countDown()
+        awaitTrue { ShadowToast.getLatestToast() != null }
+
+        assertEquals(ctx.getString(R.string.terminal_paste_overtaken), ShadowToast.getTextOfLatestToast())
+        assertEquals("<CR>", shell.received)
+    }
+
+    @Test
+    fun composeBar_closesWithTheLastTab() {
+        registry.openSession(ctx, host("web"))
+        registry.setComposeBarOpen(true)
+        registry.closeSession(ctx, 1)
+        assertTrue(registry.isComposeBarOpen.value)
+        registry.closeSession(ctx, 0)
+        assertFalse(registry.isComposeBarOpen.value)
+        registry.openSession(ctx, host("web"))
     }
 
     @Test
