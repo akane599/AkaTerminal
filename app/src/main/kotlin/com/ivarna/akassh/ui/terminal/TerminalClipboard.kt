@@ -39,14 +39,17 @@ object TerminalClipboard {
     internal const val SELECT_TEXT_LIMIT_CHARS = 50_000
 
     internal fun tailForShare(text: String, limit: Int = SHARE_LIMIT_CHARS): String =
-        if (text.length <= limit) text else text.takeLast(limit)
+        tailForSelect(text, limit)
 
-    /** Keeps up to [limit] trailing characters, starting on a whole line boundary when trimmed. */
+    /**
+     * Keeps up to [limit] trailing characters, starting on a whole line boundary when trimmed, unless
+     * most of them belong to a single line that is longer than that.
+     */
     internal fun tailForSelect(text: String, limit: Int = SELECT_TEXT_LIMIT_CHARS): String {
         if (text.length <= limit) return text
         val tail = text.takeLast(limit)
         val newline = tail.indexOf('\n')
-        return if (newline in 0 until tail.length - 1) tail.substring(newline + 1) else tail
+        return if (newline in 0 until tail.length / 2) tail.substring(newline + 1) else tail
     }
 
     /** True for Ctrl+Shift+V and a keyboard's dedicated Paste key. */
@@ -77,13 +80,19 @@ object TerminalClipboard {
         }
     }
 
-    /** Copies [text]; says so below Android 13, and always says when the copy failed. */
+    /**
+     * Copies [text], or its newest part if it is too long; says so below Android 13, and always says
+     * when it was too long or the copy failed.
+     */
     fun copy(ctx: Context, text: String, @androidx.annotation.StringRes confirmation: Int) {
+        val kept = tailForShare(text)
         val ok = runCatching {
-            clipboard(ctx)?.setPrimaryClip(ClipData.newPlainText("terminal", text)) != null
+            clipboard(ctx)?.setPrimaryClip(ClipData.newPlainText("terminal", kept)) != null
         }.getOrDefault(false)
         when {
             !ok -> Toast.makeText(ctx, R.string.terminal_copy_failed, Toast.LENGTH_SHORT).show()
+            kept.length < text.length ->
+                Toast.makeText(ctx, R.string.terminal_copied_newest, Toast.LENGTH_LONG).show()
             !systemConfirmsCopy(Build.VERSION.SDK_INT) ->
                 Toast.makeText(ctx, confirmation, Toast.LENGTH_SHORT).show()
         }
@@ -156,7 +165,7 @@ object TerminalClipboard {
             Toast.makeText(ctx, R.string.terminal_nothing_to_copy, Toast.LENGTH_SHORT).show()
             return
         }
-        copy(ctx, tailForShare(text), R.string.terminal_screen_copied)
+        copy(ctx, text, R.string.terminal_screen_copied)
     }
 
     /** Extracts up to [limit] most recent distinct links from [text], newest first. Safe off main thread. */
@@ -259,13 +268,19 @@ object TerminalClipboard {
         }
     }
 
+    /** Shares [text], or its newest part if it is too long, and says so then. */
     fun share(ctx: Context, text: String) {
+        val kept = tailForShare(text)
         val send = Intent(Intent.ACTION_SEND)
             .setType("text/plain")
-            .putExtra(Intent.EXTRA_TEXT, tailForShare(text))
+            .putExtra(Intent.EXTRA_TEXT, kept)
         val chooser = Intent.createChooser(send, ctx.getString(R.string.terminal_share_title))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { ctx.startActivity(chooser) }
+        runCatching { ctx.startActivity(chooser) }.onSuccess {
+            if (kept.length < text.length) {
+                Toast.makeText(ctx, R.string.terminal_shared_newest, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     /**
@@ -314,7 +329,7 @@ object TerminalClipboard {
             menu.add(R.string.terminal_menu_copy_all).apply {
                 isEnabled = hasOutput
                 setOnMenuItemClickListener {
-                    transcript(tv)?.let { copy(ctx, tailForShare(it), R.string.terminal_output_copied) }
+                    transcript(tv)?.let { copy(ctx, it, R.string.terminal_output_copied) }
                     true
                 }
             }

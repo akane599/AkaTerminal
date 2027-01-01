@@ -1,6 +1,7 @@
 package com.ivarna.akassh.ui.terminal
 
 import android.app.Application
+import android.content.ClipboardManager
 import android.content.ContextWrapper
 import android.content.Intent
 import android.os.TransactionTooLargeException
@@ -14,6 +15,7 @@ import com.termux.view.TerminalView
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -113,6 +115,33 @@ class TerminalClipboardOpenLinkRobolectricTest {
 
         val nonBlankView = createViewWithOutput(columns = 40, rows = 10, transcriptRows = 100, output = "hello\r\n")
         assertTrue(TerminalClipboard.hasTranscript(nonBlankView))
+    }
+
+    @Test
+    fun copyAndShare_sayWhenOnlyTheNewestPartFits() {
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        var shared: String? = null
+        val ctx = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent) {
+                shared = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)?.getStringExtra(Intent.EXTRA_TEXT)
+            }
+        }
+        val output = (1..12_000).joinToString("\n") { "line-$it" }
+
+        TerminalClipboard.copy(ctx, output, R.string.terminal_output_copied)
+        assertTrue("${ShadowToast.getTextOfLatestToast()}", "newest" in ShadowToast.getTextOfLatestToast().orEmpty())
+        val copied = clipboard.primaryClip?.getItemAt(0)?.text.toString()
+        assertTrue(copied.length <= TerminalClipboard.SHARE_LIMIT_CHARS && copied.startsWith("line-"))
+        assertTrue(copied.endsWith("line-12000"))
+
+        ShadowToast.reset()
+        TerminalClipboard.share(ctx, output)
+        assertTrue("${ShadowToast.getTextOfLatestToast()}", "newest" in ShadowToast.getTextOfLatestToast().orEmpty())
+        assertEquals(copied, shared)
+
+        ShadowToast.reset()
+        TerminalClipboard.share(ctx, "short")
+        assertNull(ShadowToast.getTextOfLatestToast())
     }
 
     private fun createViewWithOutput(

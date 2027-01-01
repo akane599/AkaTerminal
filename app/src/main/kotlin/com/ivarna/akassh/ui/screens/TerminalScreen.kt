@@ -595,7 +595,7 @@ fun TerminalScreen(
             snapshot = snapshot,
             typeface = terminalTypeface,
             onCopy = { text, confirmationRes ->
-                TerminalClipboard.copy(context, TerminalClipboard.tailForShare(text), confirmationRes)
+                TerminalClipboard.copy(context, text, confirmationRes)
             },
             onShare = { text ->
                 TerminalClipboard.share(context, text)

@@ -43,6 +43,9 @@ class TerminalClipboardTest {
             TerminalClipboard.SHARE_LIMIT_CHARS,
             TerminalClipboard.tailForShare("x".repeat(TerminalClipboard.SHARE_LIMIT_CHARS + 10)).length
         )
+        assertEquals("line3", TerminalClipboard.tailForShare("line1\nline2\nline3", limit = 10))
+        // The end of one long line, rather than only the prompt after it.
+        assertEquals("xxxxxxx\n$ ", TerminalClipboard.tailForShare("x".repeat(20) + "\n$ ", limit = 10))
     }
 
     @Test

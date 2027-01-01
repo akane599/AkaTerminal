@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Clipboard: Paste key, selection "More…" menu, copy feedback (below Android 13 only). -->
+    <!-- Clipboard: Paste key, selection "More…" menu, copy feedback (below Android 13 only, unless the copy failed or was cut). -->
     <string name="terminal_paste">Paste</string>
     <string name="terminal_paste_more">More clipboard actions</string>
     <string name="terminal_clipboard_empty">Nothing to paste</string>
@@ -10,6 +10,8 @@
     <string name="terminal_copied">Copied</string>
     <string name="terminal_screen_copied">Screen copied</string>
     <string name="terminal_output_copied">Output copied</string>
+    <string name="terminal_copied_newest">Output too long: copied only the newest part</string>
+    <string name="terminal_shared_newest">Output too long: shared only the newest part</string>
     <string name="terminal_nothing_to_copy">Nothing on screen to copy</string>
     <string name="terminal_copy_failed">Couldn\'t copy to the clipboard</string>
     <string name="terminal_menu_select_text">Select text…</string>
