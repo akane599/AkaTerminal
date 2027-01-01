@@ -20,6 +20,8 @@ Builds:
     subdir: app
     gradle:
       - yes
+    scandelete:
+      - assets
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
