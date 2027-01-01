@@ -130,9 +130,9 @@ public class KeyHandlerTest {
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_ALT, false, false));
         assertEquals("\0", KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_CTRL, false, false));
 
-        // Num Lock: SS3 P only in keypad application mode.
+        // Num Lock only switches the keypad here; SS3 P would be F1.
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_NUM_LOCK, 0, false, false));
-        assertEquals("\033OP", KeyHandler.getCode(KeyEvent.KEYCODE_NUM_LOCK, 0, false, true));
+        assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_NUM_LOCK, 0, false, true));
 
         // Regular letter or unknown keycodes return null so normal Unicode input handles them.
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_A, 0, false, false));
@@ -164,9 +164,9 @@ public class KeyHandlerTest {
         assertEquals("\033[3~", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, 0, false, false));
         assertEquals("\033[3;5~", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_CTRL, false, false));
         assertEquals(".", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_NUM_LOCK, false, false));
-        assertEquals("\033On", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_NUM_LOCK, false, true));
+        assertEquals(".", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_NUM_LOCK, false, true));
 
-        // NUMPAD_0..9 with NumLock ON: digits in normal mode, SS3 p..y in application keypad mode.
+        // NUMPAD_0..9 with NumLock ON: digits, also in application keypad mode.
         int[] digits = {
             KeyEvent.KEYCODE_NUMPAD_0,
             KeyEvent.KEYCODE_NUMPAD_1,
@@ -181,8 +181,7 @@ public class KeyHandlerTest {
         };
         for (int d = 0; d <= 9; d++) {
             assertEquals(String.valueOf(d), KeyHandler.getCode(digits[d], KEYMOD_NUM_LOCK, false, false));
-            char appChar = (char) ('p' + d);
-            assertEquals("\033O" + appChar, KeyHandler.getCode(digits[d], KEYMOD_NUM_LOCK, false, true));
+            assertEquals(String.valueOf(d), KeyHandler.getCode(digits[d], KEYMOD_NUM_LOCK, false, true));
         }
 
         // NUMPAD_0..9 with NumLock OFF act as navigation/editing keys (except 5 -> '5' / SS3 u).
@@ -225,8 +224,19 @@ public class KeyHandlerTest {
     public void applicationKeypadKeys_carryModifiersWithoutSemicolon() {
         assertEquals("\033O5k", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ADD, KEYMOD_CTRL, false, true));
         assertEquals("\033O3M", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_ALT, false, true));
-        assertEquals("\033O5y", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_9, KEYMOD_NUM_LOCK | KEYMOD_CTRL, false, true));
-        assertEquals("\033O5n", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, KEYMOD_NUM_LOCK | KEYMOD_CTRL, false, true));
+        assertEquals("\033O5m", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_SUBTRACT, KEYMOD_CTRL, false, true));
+        assertEquals("\033O2o", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DIVIDE, KEYMOD_SHIFT, false, true));
+    }
+
+    @Test
+    public void numLock_overridesTheApplicationKeypad() {
+        // As in xterm: zsh's smkx and vim enable the application keypad, Num Lock still types.
+        assertEquals("9", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_9, KEYMOD_NUM_LOCK | KEYMOD_CTRL, false, true));
+        assertEquals("+", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ADD, KEYMOD_NUM_LOCK, false, true));
+        assertEquals("*", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_MULTIPLY, KEYMOD_NUM_LOCK, false, true));
+        assertEquals("=", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_EQUALS, KEYMOD_NUM_LOCK, false, true));
+        assertEquals("\r", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_ENTER, KEYMOD_NUM_LOCK, false, true));
+        assertEquals("\033[3~", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, 0, false, true));
     }
 
     @Test

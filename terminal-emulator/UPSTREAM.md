@@ -143,6 +143,7 @@ Its IDs name the audit's lanes and are unrelated to those above.
 | Audit ID | File(s) | Summary |
 | --- | --- | --- |
 | `buffer-5` | `TerminalRow.java` | A wide character gives its style to both of its cells. |
+| `session-1` | `KeyHandler.java` | Num Lock overrides the application keypad, as in xterm, and the Num Lock key sends nothing. |
 
 ## Re-Syncing with Future Upstream Releases
 

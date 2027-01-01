@@ -156,6 +156,8 @@ public final class KeyHandler {
     public static String getCode(int keyCode, int keyMode, boolean cursorApp, boolean keypadApplication) {
         boolean numLockOn = (keyMode & KEYMOD_NUM_LOCK) != 0;
         keyMode &= ~KEYMOD_NUM_LOCK;
+        // xterm: "Use the NumLock key to override the application mode."
+        if (numLockOn) keypadApplication = false;
         switch (keyCode) {
             case KEYCODE_DPAD_CENTER:
                 return "\015";
@@ -235,11 +237,8 @@ public final class KeyHandler {
                 // Just do what xterm and gnome-terminal does:
                 return prefix + (((keyMode & KEYMOD_CTRL) == 0) ? "\u007F" : "\u0008");
             case KEYCODE_NUM_LOCK:
-                if (keypadApplication) {
-                    return "\033OP";
-                } else {
-                    return null;
-                }
+                // Only switches the keypad: SS3 P, as upstream sent in application mode, is F1.
+                return null;
             case KEYCODE_SPACE:
                 // If ctrl is not down, return null so that it goes through normal input processing (which may e.g. cause a
                 // combining accent to be written):
@@ -261,7 +260,7 @@ public final class KeyHandler {
                 return ",";
             case KEYCODE_NUMPAD_DOT:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'n') : ".";
+                    return ".";
                 } else {
                     // DELETE
                     return transformForModifiers("\033[3", keyMode, '~');
@@ -272,35 +271,35 @@ public final class KeyHandler {
                 return keypadApplication ? transformForModifiers("\033O", keyMode, 'o') : "/";
             case KEYCODE_NUMPAD_0:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'p') : "0";
+                    return "0";
                 } else {
                     // INSERT
                     return transformForModifiers("\033[2", keyMode, '~');
                 }
             case KEYCODE_NUMPAD_1:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'q') : "1";
+                    return "1";
                 } else {
                     // END
                     return (keyMode == 0) ? (cursorApp ? "\033OF" : "\033[F") : transformForModifiers("\033[1", keyMode, 'F');
                 }
             case KEYCODE_NUMPAD_2:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'r') : "2";
+                    return "2";
                 } else {
                     // DOWN
                     return (keyMode == 0) ? (cursorApp ? "\033OB" : "\033[B") : transformForModifiers("\033[1", keyMode, 'B');
                 }
             case KEYCODE_NUMPAD_3:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 's') : "3";
+                    return "3";
                 } else {
                     // PGDN
                     return transformForModifiers("\033[6", keyMode, '~');
                 }
             case KEYCODE_NUMPAD_4:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 't') : "4";
+                    return "4";
                 } else {
                     // LEFT
                     return (keyMode == 0) ? (cursorApp ? "\033OD" : "\033[D") : transformForModifiers("\033[1", keyMode, 'D');
@@ -309,28 +308,28 @@ public final class KeyHandler {
                 return keypadApplication ? transformForModifiers("\033O", keyMode, 'u') : "5";
             case KEYCODE_NUMPAD_6:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'v') : "6";
+                    return "6";
                 } else {
                     // RIGHT
                     return (keyMode == 0) ? (cursorApp ? "\033OC" : "\033[C") : transformForModifiers("\033[1", keyMode, 'C');
                 }
             case KEYCODE_NUMPAD_7:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'w') : "7";
+                    return "7";
                 } else {
                     // HOME
                     return (keyMode == 0) ? (cursorApp ? "\033OH" : "\033[H") : transformForModifiers("\033[1", keyMode, 'H');
                 }
             case KEYCODE_NUMPAD_8:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'x') : "8";
+                    return "8";
                 } else {
                     // UP
                     return (keyMode == 0) ? (cursorApp ? "\033OA" : "\033[A") : transformForModifiers("\033[1", keyMode, 'A');
                 }
             case KEYCODE_NUMPAD_9:
                 if (numLockOn) {
-                    return keypadApplication ? transformForModifiers("\033O", keyMode, 'y') : "9";
+                    return "9";
                 } else {
                     // PGUP
                     return transformForModifiers("\033[5", keyMode, '~');
