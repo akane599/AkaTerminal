@@ -137,7 +137,7 @@ def full_icon(size, ss=4):
 def main():
     for folder, px in {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}.items():
         full_icon(px).save(RES / f"mipmap-{folder}/ic_launcher.png", optimize=True)
-    full_icon(512).convert("RGB").save(ROOT / "fastlane/metadata/android/en-US/images/icon.png", optimize=True)
+    full_icon(512).save(ROOT / "fastlane/metadata/android/en-US/images/icon.png", optimize=True)
 
 
 if __name__ == "__main__":
