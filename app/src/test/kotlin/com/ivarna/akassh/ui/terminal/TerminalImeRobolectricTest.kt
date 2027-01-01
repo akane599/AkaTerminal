@@ -1,6 +1,7 @@
 package com.ivarna.akassh.ui.terminal
 
 import android.app.Application
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.test.core.app.ApplicationProvider
@@ -101,6 +102,24 @@ class TerminalImeRobolectricTest {
         assertEquals("\uFFFD\uFFFDa", sent())
     }
 
+    @Test
+    fun bareModifierKey_leavesALatchedCtrlForTheNextKey() {
+        var ctrlLatched = true
+        view.setTerminalViewClient(
+            stub<TerminalViewClient> { name ->
+                if (name == "readControlKey") ctrlLatched.also { ctrlLatched = false } else null
+            },
+        )
+
+        view.onKeyDown(
+            KeyEvent.KEYCODE_SHIFT_LEFT,
+            KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0, KeyEvent.META_SHIFT_ON),
+        )
+        view.onKeyDown(KeyEvent.KEYCODE_DPAD_UP, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+
+        assertEquals("\u001b[1;5A", sent())
+    }
+
     /** Everything sent so far; the marker shows that the writer thread caught up. */
     private fun sent(): String {
         val marker = "<end>"
@@ -112,9 +131,10 @@ class TerminalImeRobolectricTest {
         return all.removeSuffix(marker)
     }
 
-    private inline fun <reified T : Any> stub(): T =
+    /** [answer] may give the result of a method by its name; null leaves it to the defaults. */
+    private inline fun <reified T : Any> stub(crossinline answer: (String) -> Any? = { null }): T =
         Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, args ->
-            when (method.returnType) {
+            answer(method.name) ?: when (method.returnType) {
                 Boolean::class.javaPrimitiveType -> method.name == "isTerminalViewSelected"
                 Float::class.javaPrimitiveType -> args[0]
                 else -> null

@@ -943,6 +943,9 @@ public final class TerminalView extends View {
             return true;
         }
 
+        // Types nothing, so it must leave the modifiers latched in the extra keys for the key it goes with.
+        if (KeyEvent.isModifierKey(keyCode)) return false;
+
         final int metaState = event.getMetaState();
         final boolean controlDown = event.isCtrlPressed() || mClient.readControlKey();
         final boolean leftAltDown = (metaState & KeyEvent.META_ALT_LEFT_ON) != 0 || mClient.readAltKey();
