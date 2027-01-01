@@ -192,6 +192,40 @@ class SshConfigParserTest {
     }
 
     @Test
+    fun proxyJump_byAddress_doesNotTakeOverTheJumpOfAnotherHost() {
+        val import = parse(
+            """
+            Host bastion
+                HostName bastion.example.com
+            Host db
+                HostName 10.0.0.5
+                ProxyJump bastion
+            Host web
+                ProxyJump 10.0.0.5
+            """,
+        )
+        val jump = import.jumpOf("web")
+        assertEquals("10.0.0.5", jump?.host?.hostname)
+        assertNull("`ssh 10.0.0.5` doesn't go through the bastion", jump?.host?.jumpHostId)
+        assertEquals("bastion", import.jumpOf("db")?.alias)
+    }
+
+    @Test
+    fun proxyJump_byAddress_reusesAHostWithTheSameJump() {
+        val import = parse(
+            """
+            Host db
+                HostName 10.0.0.5
+            Host web
+                ProxyJump 10.0.0.5
+            Host *
+                ProxyJump bastion.example.com
+            """,
+        )
+        assertEquals("db", import.jumpOf("web")?.alias)
+    }
+
+    @Test
     fun proxyJump_toAnUnlistedHost_importsItOnce() {
         val import = parse(
             """

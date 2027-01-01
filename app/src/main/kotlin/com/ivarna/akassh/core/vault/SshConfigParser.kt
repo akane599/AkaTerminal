@@ -260,13 +260,15 @@ private class ConfigResolver(
 
     private val optionsCache = HashMap<String, List<Option>>()
     private val baseEndpointCache = HashMap<String, Endpoint?>()
-    private val aliasesByEndpoint: Map<Endpoint, LinkedHashSet<String>> by lazy {
-        val index = HashMap<Endpoint, LinkedHashSet<String>>()
+
+    /** The first alias for each address, separately for each `ProxyJump` that leads there. */
+    private val aliasByRoute: Map<Pair<Endpoint, Option?>, String> by lazy {
+        val index = HashMap<Pair<Endpoint, Option?>, String>()
         for (alias in aliasIds.keys) {
             checkCancelled()
             if (!isValidAliasName(alias)) continue
             val ep = baseEndpoint(alias) ?: continue
-            index.getOrPut(ep) { LinkedHashSet() }.add(alias)
+            index.putIfAbsent(ep to jumpOption(alias), alias)
         }
         index
     }
@@ -435,6 +437,17 @@ private class ConfigResolver(
         return Jump(option, hops)
     }
 
+    private fun jumpOption(alias: String): Option? {
+        val jump = configuredJump(alias, optionsFor(alias)) ?: return null
+        // A host that jumps through its own address is reached directly, see withoutLoops().
+        val onlyHop = jump.hops.singleOrNull()?.let(::parseTarget) ?: return jump.option
+        val leadsToItself = endpoint(onlyHop.hostname, onlyHop.username, onlyHop.port) == baseEndpoint(alias)
+        return jump.option.takeUnless { leadsToItself }
+    }
+
+    private fun isAliasFor(name: String, endpoint: Endpoint): Boolean =
+        name in aliasIds && isValidAliasName(name) && baseEndpoint(name) == endpoint
+
     private fun jumpHostId(jump: Jump): String? {
         val pending = mutableListOf<PendingJump>()
         var current: Jump? = jump
@@ -445,13 +458,11 @@ private class ConfigResolver(
             val wanted = endpoint(target.hostname, target.username, target.port) ?: break
             val earlierHops = current.hops.dropLast(1)
             if (earlierHops.isEmpty()) {
-                val sameEndpoint = aliasesByEndpoint[wanted]
-                if (sameEndpoint != null) {
-                    val alias = target.hostname.takeIf { it in sameEndpoint } ?: sameEndpoint.firstOrNull()
-                    if (alias != null) {
-                        terminalId = aliasIds[alias]
-                        break
-                    }
+                val alias = target.hostname.takeIf { isAliasFor(it, wanted) }
+                    ?: aliasByRoute[wanted to jumpOption(target.hostname)]
+                if (alias != null) {
+                    terminalId = aliasIds[alias]
+                    break
                 }
             }
             val chain = current.hops.joinToString(",")
