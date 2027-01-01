@@ -26,6 +26,23 @@ public class TerminalEmulatorUpstreamSyncTest {
     }
 
     @Test
+    public void unsupportedIntermediateBytesAndPmSos_printNothing() {
+        String[] sequences = {"\u001b[0%m", "\u001b[#{", "\u001b[>1 q", "\u001b%G", "\u001b F", "\u001b*B", "\u001b$(B",
+            "\u001b^hello\u001b\\", "\u001bXhello\u001b\\"};
+        for (String sequence : sequences) {
+            TerminalEmulator emu = new TerminalEmulator(new TerminalEmulatorSecurityTest.RecordingOutput(), 20, 4, 100, null);
+            TerminalEmulatorSecurityTest.feed(emu, "a" + sequence + "b");
+            assertEquals(sequence, "ab", emu.getScreen().getTranscriptText());
+        }
+
+        // vim's startup probe expects the cursor where it was.
+        TerminalEmulatorSecurityTest.RecordingOutput out = new TerminalEmulatorSecurityTest.RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 20, 4, 100, null);
+        TerminalEmulatorSecurityTest.feed(emu, "\u001bPzz\u001b\\\u001b[0%m\u001b[6n");
+        assertEquals("\u001b[1;1R", out.joinedWrites());
+    }
+
+    @Test
     public void csiPixelSizeReporting_tracksCellDimensionsAcrossResizeAndSessionUpdateSize() {
         TerminalEmulatorSecurityTest.RecordingOutput out = new TerminalEmulatorSecurityTest.RecordingOutput();
         TerminalEmulator emu = new TerminalEmulator(out, 10, 5, 13, 15, 100, null);

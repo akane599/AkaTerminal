@@ -56,7 +56,7 @@ public final class TerminalEmulator {
     private static final int ESC_CSI_QUESTIONMARK = 7;
     /** Escape processing: ESC [ $ */
     private static final int ESC_CSI_DOLLAR = 8;
-    /** Escape processing: ESC % */
+    /** Escape processing: ESC and an intermediate byte other than # ( ), such as ESC % G. Ignored up to the final byte. */
     private static final int ESC_PERCENT = 9;
     /** Escape processing: ESC ] (AKA OSC - Operating System Controls) */
     private static final int ESC_OSC = 10;
@@ -925,6 +925,7 @@ public final class TerminalEmulator {
                         }
                         break;
                     case ESC_PERCENT:
+                        if (b >= 0x20 && b <= 0x2F) continueSequence(ESC_PERCENT);
                         break;
                     case ESC_OSC:
                         doOsc(b);
@@ -1630,10 +1631,16 @@ public final class TerminalEmulator {
                 setDecsetinternalBit(DECSET_BIT_APPLICATION_KEYPAD, false);
                 break;
             case '_': // APC - Application Program Command.
+            case '^': // PM - Privacy Message, ignored like APC.
+            case 'X': // SOS - Start of String, ignored like APC.
                 continueSequence(ESC_APC);
                 break;
             default:
-                unknownSequence(b);
+                if (b >= 0x20 && b <= 0x2F) {
+                    continueSequence(ESC_PERCENT);
+                } else {
+                    unknownSequence(b);
+                }
                 break;
         }
     }
@@ -2467,6 +2474,9 @@ public final class TerminalEmulator {
                 logError("Too many parameters when in state: " + mEscapeState);
             }
             continueSequence(mEscapeState);
+        } else if (b >= 0x20 && b <= 0x2F) {
+            // An intermediate byte of a sequence that is not supported: ignore it up to its final byte.
+            continueSequence(ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE);
         } else {
             unknownSequence(b);
         }
