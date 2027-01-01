@@ -274,6 +274,25 @@ class TerminalSelectLineRobolectricTest {
         }
     }
 
+    @Test
+    fun endHandle_passesZeroWidthCharacters_andEndsOnAWideOneAsAWhole() {
+        // U+FE0F takes no cell of its own.
+        val sign = createLaidOutView(columns = 30, rows = 5, output = "\u26a0\ufe0f warning text here\r\n")
+        val signSelection = startSelectionAtRow(sign, row = 0, col = 0)
+        dragHandle(signSelection, start = false, dx = 10 * 12f, dy = 0f)
+        assertEquals("\u26a0\ufe0f warning t", signSelection.selectedText)
+
+        // Columns: a b space 中 中 c d. The word "ab" ends at column 1.
+        for (toColumn in listOf(3, 4)) {
+            val wide = createLaidOutView(columns = 20, rows = 5, output = "ab 中cd ef\r\n")
+            val wideSelection = startSelectionAtRow(wide, row = 0, col = 0)
+            dragHandle(wideSelection, start = false, dx = (toColumn - 1) * 12f, dy = 0f)
+            val sel = IntArray(4).also(wideSelection::getSelectors)
+            assertEquals("end dragged to column $toColumn", "ab 中", wideSelection.selectedText)
+            assertEquals("the end sits on the second cell of 中", 4, sel[3])
+        }
+    }
+
     private fun lines(prefix: String) = (1..30).joinToString("") { "$prefix-$it\r\n" }
 
     /** Puts a finger on a selection handle, moves it by the given pixels and lifts it. */

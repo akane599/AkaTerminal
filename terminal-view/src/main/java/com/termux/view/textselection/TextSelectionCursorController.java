@@ -5,7 +5,6 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Rect;
 import android.os.SystemClock;
-import android.text.TextUtils;
 import android.view.ActionMode;
 import android.view.InputDevice;
 import android.view.Menu;
@@ -269,7 +268,7 @@ public class TextSelectionCursorController implements CursorController {
                 terminalView.setTopRow(topRow);
             }
 
-            mSelX1 = getValidCurX(screen, mSelY1, mSelX1);
+            mSelX1 = getValidCurX(screen, mSelY1, mSelX1, false);
 
         } else {
             // The end handle stands after the last selected column.
@@ -310,39 +309,35 @@ public class TextSelectionCursorController implements CursorController {
                 terminalView.setTopRow(topRow);
             }
 
-            mSelX2 = getValidCurX(screen, mSelY2, mSelX2);
+            mSelX2 = getValidCurX(screen, mSelY2, mSelX2, true);
         }
 
         terminalView.invalidate();
     }
 
-    private int getValidCurX(TerminalBuffer screen, int cy, int cx) {
-        String line = screen.getSelectedText(0, cy, cx, cy);
-        if (!TextUtils.isEmpty(line)) {
-            int col = 0;
-            for (int i = 0, len = line.length(); i < len; i++) {
-                char ch1 = line.charAt(i);
-                if (ch1 == 0) {
-                    break;
-                }
+    /**
+     * Moves a column inside a wide character off it: a start to the next character, an end onto the wide character's
+     * second cell, which selects it as a whole.
+     */
+    private int getValidCurX(TerminalBuffer screen, int cy, int cx, boolean isEnd) {
+        // The whole row: a text that ends at cx may leave out a wide character starting there.
+        String line = screen.getSelectedText(0, cy, terminalView.mEmulator.mColumns, cy);
+        int col = 0;
+        for (int i = 0, len = line.length(); i < len && col <= cx; ) {
+            int codePoint = line.codePointAt(i);
+            i += Character.charCount(codePoint);
+            int wc = WcWidth.width(codePoint);
+            // Zero-width characters belong to the one before them.
+            if (wc <= 0) continue;
 
-                int wc;
-                if (Character.isHighSurrogate(ch1) && i + 1 < len) {
-                    char ch2 = line.charAt(++i);
-                    wc = WcWidth.width(Character.toCodePoint(ch1, ch2));
-                } else {
-                    wc = WcWidth.width(ch1);
-                }
-
-                final int cend = col + wc;
-                if (cx > col && cx < cend) {
-                    return cend;
-                }
-                if (cend == col) {
-                    return col;
-                }
-                col = cend;
+            final int cend = col + wc;
+            if (isEnd && cx >= col && cx < cend) {
+                return cend - 1;
             }
+            if (!isEnd && cx > col && cx < cend) {
+                return cend;
+            }
+            col = cend;
         }
         return cx;
     }
