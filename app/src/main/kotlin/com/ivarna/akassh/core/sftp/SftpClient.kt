@@ -311,7 +311,9 @@ class SftpSession internal constructor(
         // Many servers would replace it without a word.
         val isTaken = try {
             channel.lstat(to)
-            true
+            // A server that ignores case finds the file itself there, but lists it under its old name.
+            !from.equals(to, ignoreCase = true) ||
+                channel.list(SftpPaths.parent(to)).any { it.name == to.substringAfterLast('/') }
         } catch (_: FileNotFoundException) {
             false
         }

@@ -564,6 +564,26 @@ class SftpRepositoryTest {
     }
 
     @Test
+    fun `rename changes the case of a name on a server that ignores it`() = runTest {
+        remote.ignoresCase = true
+        remote.file("/home/akane/report.TXT", content(1))
+
+        open().rename("report.TXT", "report.txt")
+
+        assertEquals(setOf("/", "/home", "/home/akane", "/home/akane/report.txt"), remote.files.keys)
+    }
+
+    @Test
+    fun `rename doesn't replace a file whose name differs only in case`() = runTest {
+        remote.file("/home/akane/report.TXT", content(1))
+        remote.file("/home/akane/report.txt", content(1))
+
+        assertFails { open().rename("report.TXT", "report.txt") }
+
+        assertEquals(5, remote.files.size)
+    }
+
+    @Test
     fun `a recursive delete removes symlinks but not what they point to`() = runTest {
         remote.dir("/data")
         remote.file("/data/precious")
@@ -781,6 +801,7 @@ class SftpRepositoryTest {
         var canCreate: (String) -> Boolean = { true }
         var canChmod: (String) -> Boolean = { true }
         var ignoreChmod = false
+        var ignoresCase = false
         var onWriteCommit: (path: String, size: Int) -> Unit = { _, _ -> }
         var closeCount = 0
         var openStreams = 0
@@ -880,7 +901,7 @@ class SftpRepositoryTest {
 
         override fun rename(oldPath: String, newPath: String) {
             val from = resolvePath(oldPath, followLast = false)
-            val to = resolvePath(newPath, followLast = false)
+            val to = if (ignoresCase) newPath else resolvePath(newPath, followLast = false)
             if (!canRename(oldPath, newPath)) throw IOException("$newPath: Failure")
             files[to] = node(from)
             files.remove(from)
@@ -928,6 +949,7 @@ class SftpRepositoryTest {
                     current = next
                 }
             }
+            if (ignoresCase) return files.keys.find { it.equals(current, ignoreCase = true) } ?: current
             return current
         }
     }
