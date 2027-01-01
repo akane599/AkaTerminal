@@ -148,6 +148,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -218,7 +219,7 @@ fun SftpScreen(
                     uploadDir == browser.path &&
                     browser.phase == SftpPhase.Ready
                 ) {
-                    browser.refresh()
+                    browser.refreshAfterChange()
                 }
             }
         }
@@ -235,6 +236,8 @@ internal sealed interface SftpPhase {
 
 /** @property childCount set once the folder turned out not to be empty, so everything in it goes too */
 internal data class SftpDeleteRequest(val entry: RemoteFileEntry, val childCount: Int? = null)
+
+private enum class SftpLoad { OPEN, BACK, REFRESH }
 
 internal class SftpPreviewText(val name: String, val text: String, val lines: List<String>)
 
@@ -285,6 +288,12 @@ internal class SftpBrowser(
     private var unresolvedSymlinks by mutableStateOf<Set<String>>(emptySet())
     private var session: SftpSession? = null
     private var loadJob: Job? = null
+
+    /** What [loadJob] does, or null if nothing is loading. */
+    private var loading: SftpLoad? = null
+
+    /** [entries] lack a change, as another folder was being opened when it was made. */
+    private var isOutdated = false
     private var resolveJob: Job? = null
 
     /** Going back to a folder finds it scrolled as it was. */
@@ -320,33 +329,71 @@ internal class SftpBrowser(
         attempt++
     }
 
-    fun open(target: String, remember: Boolean = true) {
+    fun open(target: String) =
+        load(target, if (SftpPaths.normalize(target) == path) SftpLoad.REFRESH else SftpLoad.OPEN)
+
+    private fun load(target: String, kind: SftpLoad) {
         val current = session ?: return
         loadJob?.cancel()
         resolveJob?.cancel()
         isLoading = true
+        loading = kind
         loadJob = scope.launch {
             try {
                 val from = path
                 show(current, target)
-                if (remember && path != from) history.addLast(from)
+                when (kind) {
+                    SftpLoad.OPEN -> history.addLast(from)
+                    SftpLoad.BACK -> history.removeLastOrNull()
+                    SftpLoad.REFRESH -> Unit
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // A load that was cancelled can come out as a failure too.
+                currentCoroutineContext().ensureActive()
+                // It may be gone, and would hold up going back any further.
+                if (kind == SftpLoad.BACK) history.removeLastOrNull()
                 onFailure(current, e)
             } finally {
                 // Unless a newer one has taken over.
-                if (loadJob === currentCoroutineContext()[Job]) isLoading = false
+                if (loadJob === currentCoroutineContext()[Job]) {
+                    isLoading = false
+                    loading = null
+                }
             }
+            if (phase == SftpPhase.Ready) refreshIfOutdated()
         }
     }
 
-    fun refresh() = open(path, remember = false)
+    fun refresh() = load(path, SftpLoad.REFRESH)
+
+    /** [refresh] that the user didn't ask for: it doesn't stop another folder from being opened. */
+    fun refreshAfterChange() {
+        isOutdated = true
+        if (loading == null || loading == SftpLoad.REFRESH) refreshIfOutdated()
+    }
+
+    private fun refreshIfOutdated() {
+        if (!isOutdated) return
+        isOutdated = false
+        refresh()
+    }
 
     /** False if there is nowhere to go back to. */
     fun goBack(): Boolean {
-        val previous = history.removeLastOrNull() ?: return false
-        open(previous, remember = false)
+        if (loading == SftpLoad.OPEN) {
+            loadJob?.cancel()
+            loadJob = null
+            isLoading = false
+            loading = null
+            refreshIfOutdated()
+            return true
+        }
+        // Back again before the previous folder has shown goes on to the one before it.
+        if (loading == SftpLoad.BACK) history.removeLastOrNull()
+        val previous = history.lastOrNull() ?: return false
+        load(previous, SftpLoad.BACK)
         return true
     }
 
@@ -485,6 +532,7 @@ internal class SftpBrowser(
         }
         unresolvedSymlinks = listing.unresolvedSymlinkPaths
         path = SftpPaths.normalize(target)
+        isOutdated = false
     }
 
     private fun resolveSymlink(entry: RemoteFileEntry, onResolved: (RemoteFileEntry) -> Unit) {
@@ -531,7 +579,7 @@ internal class SftpBrowser(
                 busy = null
             }
             // Also after a failure, which may have come halfway.
-            if (refreshAfter && phase == SftpPhase.Ready) refresh()
+            if (refreshAfter && phase == SftpPhase.Ready) refreshAfterChange()
         }
     }
 

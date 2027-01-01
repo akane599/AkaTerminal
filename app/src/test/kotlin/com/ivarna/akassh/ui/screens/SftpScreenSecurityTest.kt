@@ -40,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -567,6 +568,57 @@ class SftpScreenSecurityTest {
         }
     }
 
+    @Test
+    fun browserRefreshAfterAChange_keepsTheFolderThatIsBeingOpened() = runTest {
+        val channel = SymlinkTreeChannel(subdirSymlinkCount = 0)
+        withBrowser(channel) { browser ->
+            browser.rename(browser.entries.first { it.name == "a-small" }, "renamed")
+            browser.open("/remote/sub")
+            advanceUntilIdle()
+            assertEquals("/remote/sub", browser.path)
+
+            browser.goBack()
+            advanceUntilIdle()
+            channel.listCalls.set(0)
+            channel.unlistable += "/remote/sub"
+            browser.rename(browser.entries.first { it.name == "a-small" }, "renamed")
+            browser.open("/remote/sub")
+            advanceUntilIdle()
+            assertEquals("/remote", browser.path)
+            assertEquals("The folder that stays must show the change", 2, channel.listCalls.get())
+        }
+    }
+
+    @Test
+    fun browserBackWhileLoading_staysInTheCurrentFolder() = runTest {
+        val channel = SymlinkTreeChannel(subdirSymlinkCount = 0)
+        withBrowser(channel) { browser ->
+            browser.open("/remote/sub")
+            assertTrue("Back must stop the load, not leave the screen", browser.goBack())
+            assertFalse(browser.isLoading)
+            advanceUntilIdle()
+            assertEquals("/remote", browser.path)
+
+            // A folder that was left before Back had shown it is still there to go back to.
+            browser.open("/remote/sub")
+            advanceUntilIdle()
+            browser.goBack()
+            browser.open("/remote/sub/deep")
+            advanceUntilIdle()
+            assertEquals("/remote/sub/deep", browser.path)
+            browser.goBack()
+            advanceUntilIdle()
+            assertEquals("/remote/sub", browser.path)
+
+            // One that is gone doesn't hold up Back for good.
+            channel.unlistable += "/remote"
+            assertTrue(browser.goBack())
+            advanceUntilIdle()
+            assertEquals("/remote/sub", browser.path)
+            assertFalse(browser.goBack())
+        }
+    }
+
     // BUG-006
 
     @Test
@@ -612,6 +664,25 @@ class SftpScreenSecurityTest {
             "SftpBrowserContent must not collect overwritePrompt directly after hoisting to MainActivity",
             browserContent.contains("browser.overwritePrompt.collectAsState()"),
         )
+    }
+
+    private suspend fun TestScope.withBrowser(channel: SftpChannelApi, block: suspend (SftpBrowser) -> Unit) {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val browser = SftpBrowser(
+                context = FakePrefsContext(),
+                host = host("web"),
+                openSession = { openFakeSession(dispatcher, channel) },
+                scope = scope,
+                initialPath = "/remote",
+                transferManager = SftpTransferManager(scope, dispatcher, elapsedRealtimeMs = { 0L }),
+            )
+            browser.connect()
+            block(browser)
+        } finally {
+            scope.cancel()
+        }
     }
 
     private suspend fun openFakeSession(
@@ -709,6 +780,7 @@ class SftpScreenSecurityTest {
     ) : SftpChannelApi {
         val listCalls = AtomicInteger(0)
         val statCalls = AtomicInteger(0)
+        val unlistable = mutableSetOf<String>()
 
         private val dirAttrs = SftpAttributes(
             isDirectory = true,
@@ -743,6 +815,7 @@ class SftpScreenSecurityTest {
 
         override fun list(path: String): List<SftpItem> {
             listCalls.incrementAndGet()
+            if (path in unlistable) throw IOException("$path: Permission denied")
             return when (path) {
                 "/remote" -> listOf(
                     SftpItem(".", dirAttrs),
