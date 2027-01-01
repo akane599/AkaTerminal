@@ -104,12 +104,21 @@ public final class TerminalRenderer {
                 final boolean insideSelection = column >= selx1 && column <= selx2;
                 final long style = lineObject.getStyle(column);
 
+                // Eat combining chars so that they are treated as part of the last non-combining code point,
+                // instead of e.g. being considered inside the cursor in the next run.
+                int nextCharIndex = currentCharIndex + charsForCodePoint;
+                while (nextCharIndex < charsUsedInLine && WcWidth.width(line, nextCharIndex) <= 0) {
+                    nextCharIndex += Character.isHighSurrogate(line[nextCharIndex]) ? 2 : 1;
+                }
+
                 // Check if the measured text width for this code point is not the same as that expected by wcwidth().
                 // This could happen for some fonts which are not truly monospace, or for more exotic characters such as
                 // smileys which android font renders as wide.
                 // If this is detected, we draw this code point scaled to match what wcwidth() expects.
-                final float measuredCodePointWidth = (codePoint < asciiMeasures.length) ? asciiMeasures[codePoint] : mTextPaint.measureText(line,
-                    currentCharIndex, charsForCodePoint);
+                // Measured with its combining chars: U+FE0F turns a narrow sign into a wide emoji.
+                final int charsToMeasure = nextCharIndex - currentCharIndex;
+                final float measuredCodePointWidth = (codePoint < asciiMeasures.length && charsToMeasure == 1) ? asciiMeasures[codePoint]
+                    : mTextPaint.measureText(line, currentCharIndex, charsToMeasure);
                 final boolean fontWidthMismatch = Math.abs(measuredCodePointWidth / mFontWidth - codePointWcWidth) > 0.01;
 
                 if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || fontWidthMismatch || lastRunFontWidthMismatch) {
@@ -137,12 +146,7 @@ public final class TerminalRenderer {
                 }
                 measuredWidthForRun += measuredCodePointWidth;
                 column += codePointWcWidth;
-                currentCharIndex += charsForCodePoint;
-                while (currentCharIndex < charsUsedInLine && WcWidth.width(line, currentCharIndex) <= 0) {
-                    // Eat combining chars so that they are treated as part of the last non-combining code point,
-                    // instead of e.g. being considered inside the cursor in the next run.
-                    currentCharIndex += Character.isHighSurrogate(line[currentCharIndex]) ? 2 : 1;
-                }
+                currentCharIndex = nextCharIndex;
             }
 
             final int columnWidthSinceLastRun = columns - lastRunStartColumn;

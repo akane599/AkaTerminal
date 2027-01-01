@@ -1,6 +1,7 @@
 package com.ivarna.akassh.ui.terminal
 
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.Typeface
 import androidx.compose.ui.graphics.Color
@@ -9,6 +10,7 @@ import com.ivarna.akassh.ui.theme.Iro
 import com.ivarna.akassh.ui.theme.TerminalBackground
 import com.ivarna.akassh.AppRuntimeResetRule
 import com.termux.terminal.TerminalColorScheme
+import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.TerminalTransport
@@ -52,9 +54,8 @@ class TerminalDefaultColorsTest {
     @Test
     fun cursor_isAkane() = assertDefault(Iro.Akane, TextStyle.COLOR_INDEX_CURSOR)
 
-    /** Light themes set it with OSC 11 at login; nothing behind the view paints it. */
-    @Test
-    fun backgroundSetByTheProgram_isPainted() {
+    /** Runs [block] with a 20 x 4 terminal that shows [output]. */
+    private fun withScreen(output: String, block: (TerminalEmulator) -> Unit) {
         val transport = object : TerminalTransport {
             override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) = Unit
             override fun write(data: ByteArray, offset: Int, length: Int) = Unit
@@ -67,19 +68,42 @@ class TerminalDefaultColorsTest {
         val session = TerminalSession(transport, 100, client)
         try {
             session.updateSize(20, 4, 0, 0)
-            val osc = "\u001b]11;#ffffff\u0007\u001b]10;#000000\u0007hello".toByteArray()
-            session.emulator.append(osc, osc.size)
+            val bytes = output.toByteArray()
+            session.emulator.append(bytes, bytes.size)
+            block(session.emulator)
+        } finally {
+            session.finishIfRunning()
+        }
+    }
+
+    /** Light themes set it with OSC 11 at login; nothing behind the view paints it. */
+    @Test
+    fun backgroundSetByTheProgram_isPainted() =
+        withScreen("\u001b]11;#ffffff\u0007\u001b]10;#000000\u0007hello") { emulator ->
             val painted = mutableListOf<String>()
             val canvas = object : Canvas() {
                 override fun drawColor(color: Int, mode: PorterDuff.Mode) {
                     painted += hex(color)
                 }
             }
-            TerminalRenderer(24, Typeface.MONOSPACE).render(session.emulator, canvas, 0, -1, -1, -1, -1)
-
+            TerminalRenderer(24, Typeface.MONOSPACE).render(emulator, canvas, 0, -1, -1, -1, -1)
             assertEquals(listOf("ffffffff"), painted)
-        } finally {
-            session.finishIfRunning()
         }
+
+    /** U+FE0F makes the sign before it an emoji, which is drawn wider than the one cell it has. */
+    @Test
+    fun textAfterAnEmoji_isDrawnInItsOwnCells() = withScreen("\u26a0\ufe0f warning") { emulator ->
+        val drawn = mutableListOf<Pair<String, Float>>()
+        val canvas = object : Canvas() {
+            override fun drawTextRun(
+                text: CharArray, index: Int, count: Int, contextIndex: Int, contextCount: Int,
+                x: Float, y: Float, isRtl: Boolean, paint: Paint,
+            ) {
+                drawn += String(text, index, count).trimEnd() to x
+            }
+        }
+        val renderer = TerminalRenderer(24, Typeface.MONOSPACE)
+        renderer.render(emulator, canvas, 0, -1, -1, -1, -1)
+        assertEquals("$drawn", renderer.fontWidth, drawn.single { it.first == " warning" }.second)
     }
 }
