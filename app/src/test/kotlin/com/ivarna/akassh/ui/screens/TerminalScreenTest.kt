@@ -5,6 +5,7 @@ import android.graphics.Insets
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.DisplayCutout
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -12,6 +13,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.terminal.SessionConnectionState
 import com.ivarna.akassh.core.utils.TerminalPreferences
@@ -158,6 +160,33 @@ class TerminalScreenTest : TerminalScreenHarness() {
         assertEquals(1, left)
     }
 
+    /** A trackpad's drag comes from a mouse, too, but its tool is a finger. */
+    @Test
+    fun draggingRightWithAMouse_staysInTheTerminal() {
+        openConnected()
+        print("\u001b[?1002h\u001b[?1006h")
+        val (left, top) = IntArray(2).also { terminal.getLocationInWindow(it) }
+        val y = top + terminal.height / 2f
+        val drawerAt = drawerX
+        val pressMovesRelease = Regex("\\[<0;.*M.*\\[<32;.*M.*\\[<0;[0-9;]+m")
+        for (tool in listOf(MotionEvent.TOOL_TYPE_MOUSE, MotionEvent.TOOL_TYPE_FINGER)) {
+            val sentBefore = shells.single().received.length
+            val downTime = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, downTime, left + 40f, y, mouseTool = tool)
+            for (step in 1..6) {
+                idle(10)
+                touch(MotionEvent.ACTION_MOVE, downTime, left + 40f + step * 20, y, mouseTool = tool)
+            }
+            compose.waitForIdle()
+            assertEquals("the drawer moved", drawerAt, drawerX)
+            touch(MotionEvent.ACTION_UP, downTime, left + 160f, y, mouseTool = tool)
+            pumpUntil { pressMovesRelease.containsMatchIn(shells.single().received.drop(sentBefore)) }
+        }
+    }
+
+    private val drawerX: Float
+        get() = compose.onNodeWithText("Settings").fetchSemanticsNode().positionInRoot.x
+
     private val isFlinging: Boolean
         get() = TerminalView::class.java.getDeclaredField("mFlingRunnable")
             .apply { isAccessible = true }.get(terminal) != null
@@ -167,8 +196,19 @@ class TerminalScreenTest : TerminalScreenHarness() {
 
     private fun idle(ms: Long) = ShadowLooper.idleMainLooper(ms, TimeUnit.MILLISECONDS)
 
-    private fun touch(action: Int, downTime: Long, x: Float, y: Float) {
-        val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
+    /** With a finger, or with the left button of a mouse whose tool is [mouseTool]. */
+    private fun touch(action: Int, downTime: Long, x: Float, y: Float, mouseTool: Int? = null) {
+        val event = if (mouseTool == null) {
+            MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
+        } else {
+            val pointer = MotionEvent.PointerProperties().apply { toolType = mouseTool }
+            val coords = MotionEvent.PointerCoords().also { it.x = x; it.y = y }
+            val buttons = if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_PRIMARY
+            MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), action, 1, arrayOf(pointer), arrayOf(coords),
+                0, buttons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0,
+            )
+        }
         compose.activity.dispatchTouchEvent(event)
         event.recycle()
     }

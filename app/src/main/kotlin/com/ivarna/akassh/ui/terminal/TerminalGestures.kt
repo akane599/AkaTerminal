@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.areAnyPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import kotlin.math.abs
 
@@ -39,6 +40,10 @@ internal object TerminalGestures {
  * claims a gesture, it asks [view]'s parent not to intercept, so Compose sends that move and the
  * rest of the gesture to the terminal first and marks them consumed, and the drawer's drag never
  * starts. Compose clears the request when the gesture ends.
+ *
+ * A drag with a button held is the terminal's in every direction: the program may have got the press
+ * already, and the drawer would keep the release from it. By the button, as the tool of a trackpad is
+ * a finger.
  */
 internal fun Modifier.keepTerminalGestures(rtl: Boolean, view: () -> View?): Modifier =
     pointerInput(rtl) {
@@ -51,7 +56,9 @@ internal fun Modifier.keepTerminalGestures(rtl: Boolean, view: () -> View?): Mod
                 if (change == null || !change.pressed) break
                 val moved = change.position - down.position
                 val pointers = event.changes.count { it.pressed }
-                if (TerminalGestures.terminalClaims(moved.x, moved.y, pointers, decideAfter, rtl)) {
+                if (event.buttons.areAnyPressed ||
+                    TerminalGestures.terminalClaims(moved.x, moved.y, pointers, decideAfter, rtl)
+                ) {
                     view()?.parent?.requestDisallowInterceptTouchEvent(true)
                     break
                 }
