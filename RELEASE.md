@@ -24,9 +24,13 @@
    - `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt` (`<= 500` chars)
 2. Run the full verification suite (install `openssh-server` and `mosh` on Linux to include real-server integration tests):
    ```sh
-   ./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest :app:lintDebug :terminal-emulator:lintDebug :app:assembleDebug :app:assembleRelease
+   ./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest :terminal-emulator:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintDebug :terminal-emulator:lintDebug :terminal-view:lintDebug :app:assembleDebug :app:assembleRelease
    ```
 3. Signing:
    - Place signing credentials in a gitignored `keystore.properties` (`chmod 600`) at the repository root before running `:app:assembleRelease` to produce a signed release APK (`app/build/outputs/apk/release/app-release.apk`).
    - Never commit `keystore.properties` or keystore files.
-4. Tag the release commit (`v0.1.0`) from the main checkout so `vcsInfo` embeds the exact tagged revision in the release APK.
+4. Check the signed APK that will be published:
+   ```sh
+   python3 scripts/verify_release_apk.py app/build/outputs/apk/release/app-release.apk
+   ```
+5. Tag the release commit (`v0.1.0`) from the main checkout so `vcsInfo` embeds the exact tagged revision in the release APK.

@@ -35,8 +35,8 @@ Set `ANDROID_HOME` to the Android SDK path (e.g. `ANDROID_HOME=/home/akane/Andro
 # Unit & real-server integration tests (sshd + mosh-server run automatically when installed)
 ./gradlew :app:testDebugUnitTest :terminal-emulator:testDebugUnitTest
 
-# Android Lint across both modules
-./gradlew :app:lintDebug :terminal-emulator:lintDebug
+# Android Lint across all modules
+./gradlew :app:lintDebug :terminal-emulator:lintDebug :terminal-view:lintDebug
 
 # Debug and R8-minified release APKs
 ./gradlew :app:assembleDebug :app:assembleRelease
@@ -47,7 +47,7 @@ bash .claude/scripts/gradle-check.sh :app:testDebugUnitTest :terminal-emulator:t
 
 - **Install & launch debug build on device:**
   `./gradlew :app:installDebug && adb shell am start -n com.ivarna.akassh/.MainActivity`
-- **CI (`.github/workflows/ci.yml`):** Runs `:app:testDebugUnitTest`, `:terminal-emulator:testDebugUnitTest`, `:app:lintDebug`, `:terminal-emulator:lintDebug`, `:app:assembleDebug`, and `:app:assembleRelease` with `openssh-server` and `mosh` installed. On-demand APK builds live in `.github/workflows/build-apk.yml`.
+- **CI (`.github/workflows/ci.yml`):** Runs `:app:testDebugUnitTest`, `:app:testReleaseUnitTest`, `:terminal-emulator:testDebugUnitTest`, `:app:compileDebugAndroidTestKotlin`, `:app:lintDebug`, `:terminal-emulator:lintDebug`, `:terminal-view:lintDebug`, `:app:assembleDebug`, and `:app:assembleRelease` with `openssh-server` and `mosh` installed, then `scripts/verify_release_apk.py` on the release APK. On-demand APK builds live in `.github/workflows/build-apk.yml`.
 - **Release & metadata:** F-Droid recipe is `com.ivarna.akassh.yml`, store metadata is in `fastlane/metadata/android/en-US/`, and launcher bitmap icons are regenerated via `python3 scripts/render_launcher_icon.py`.
 
 ## Workflow Conventions
