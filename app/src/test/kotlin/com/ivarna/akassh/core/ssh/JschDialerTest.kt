@@ -547,13 +547,18 @@ class JschDialerTest {
                         }
                     }.toByteArray()
                     val padding = (8 - (5 + payload.size) % 8).let { if (it < 4) it + 8 else it }
-                    with(DataOutputStream(server.accept().getOutputStream())) {
-                        write("SSH-2.0-test\r\n".toByteArray())
-                        writeInt(1 + payload.size + padding)
-                        writeByte(padding)
-                        write(payload)
-                        write(ByteArray(padding))
-                        flush()
+                    server.accept().use { socket ->
+                        with(DataOutputStream(socket.getOutputStream())) {
+                            write("SSH-2.0-test\r\n".toByteArray())
+                            writeInt(1 + payload.size + padding)
+                            writeByte(padding)
+                            write(payload)
+                            write(ByteArray(padding))
+                            flush()
+                        }
+                        // Open until the client has gone: closed earlier, also by the garbage collector, it
+                        // resets the connection, and the client may not get to read this.
+                        socket.getInputStream().readBytes()
                     }
                 }
             }
