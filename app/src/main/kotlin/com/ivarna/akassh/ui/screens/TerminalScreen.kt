@@ -286,6 +286,9 @@ fun TerminalScreen(
         }
     }
     BackHandler(enabled = drawerOpening) { closeDrawer() }
+    // The view ends a selection on KEYCODE_BACK, which Android 16 no longer sends to an app that targets it.
+    var selecting by remember { mutableStateOf(false) }
+    BackHandler(enabled = selecting) { terminalViewRef?.stopTextSelectionMode() }
 
     /** Drops the keyboard and the drawer, then goes to another screen. */
     fun leave(go: () -> Unit) {
@@ -431,6 +434,7 @@ fun TerminalScreen(
                                             style.apply(this, size, terminalTypeface)
                                         },
                                         onLinkTap = { url -> pendingLink = url },
+                                        onCopyModeChanged = { selecting = it },
                                     ),
                                 )
                                 setOnTopRowChangedListener { topRow ->
@@ -628,6 +632,7 @@ private class AkaTerminalViewClient(
     private val fontSize: () -> Int,
     private val onFontSize: (Int) -> Unit,
     private val onLinkTap: (String) -> Unit,
+    private val onCopyModeChanged: (Boolean) -> Unit,
 ) : TerminalViewClient {
 
     override fun onScale(scale: Float): Float {
@@ -658,7 +663,7 @@ private class AkaTerminalViewClient(
     override fun shouldEnforceCharBasedInput(): Boolean = false
     override fun shouldUseCtrlSpaceWorkaround(): Boolean = false
     override fun isTerminalViewSelected(): Boolean = true
-    override fun copyModeChanged(copyMode: Boolean) = Unit
+    override fun copyModeChanged(copyMode: Boolean) = onCopyModeChanged(copyMode)
     override fun onKeyUp(keyCode: Int, e: KeyEvent): Boolean = false
     override fun onLongPress(event: MotionEvent): Boolean = false
     override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession): Boolean = false

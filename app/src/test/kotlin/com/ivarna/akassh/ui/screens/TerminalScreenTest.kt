@@ -3,9 +3,13 @@ package com.ivarna.akassh.ui.screens
 import android.content.ClipboardManager
 import android.os.SystemClock
 import android.view.MotionEvent
+import androidx.activity.compose.BackHandler
 import android.view.inputmethod.InputMethodManager
+import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.terminal.SessionConnectionState
 import com.ivarna.akassh.core.utils.TerminalPreferences
 import com.ivarna.akassh.ui.terminal.TerminalClipboard
+import com.ivarna.akassh.ui.theme.AkaSshTheme
 import com.termux.view.TerminalView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,6 +93,38 @@ class TerminalScreenTest : TerminalScreenHarness() {
         tap(edgeX, edgeY)
         repeat(40) { idle(16) }
         assertTrue("a tap there still opens the keyboard", isKeyboardShown)
+    }
+
+    /** Android 16 sends an app that targets it no KEYCODE_BACK: only the back dispatcher hears Back. */
+    @Test
+    fun back_endsASelectionFirst_andLeavesOnTheNextBack() {
+        var left = 0
+        registry.openSession(app, host("web"))
+        compose.setContent {
+            AkaSshTheme {
+                BackHandler { left++ }
+                TerminalScreen(registry, false, {}, {}, {}, {}, {}, {})
+            }
+        }
+        pumpUntil { tab.connectionState == SessionConnectionState.CONNECTED }
+        print("hello world\r\n")
+        compose.runOnUiThread {
+            val event = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 10f, 10f, 0)
+            terminal.startTextSelectionMode(event)
+            event.recycle()
+        }
+        compose.waitForIdle()
+        assertTrue(terminal.isSelectingText)
+        idle(400) // a selection ignores the first 300 ms of requests to end it
+
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.waitForIdle()
+        assertFalse("the selection is still there", terminal.isSelectingText)
+        assertEquals("left the terminal", 0, left)
+
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.waitForIdle()
+        assertEquals(1, left)
     }
 
     private val isFlinging: Boolean
