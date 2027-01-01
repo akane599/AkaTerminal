@@ -370,7 +370,8 @@ public final class TerminalBuffer {
                 TerminalRow oldLine = oldLines[internalOldRow];
                 boolean cursorAtThisRow = externalOldRow == oldCursorRow;
                 // The cursor may only be on a non-null line, which we should not skip:
-                if (oldLine == null || (!(!newCursorPlaced && cursorAtThisRow)) && oldLine.isBlank()) {
+                // Nor a row of spaces in the middle of a wrapped line, which skipping would break in two.
+                if (oldLine == null || (!(!newCursorPlaced && cursorAtThisRow)) && oldLine.isBlank() && !oldLine.mLineWrap) {
                     skippedBlankLines++;
                     continue;
                 } else if (skippedBlankLines > 0) {

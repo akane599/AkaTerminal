@@ -309,6 +309,17 @@ public class TerminalBufferTest {
     }
 
     @Test
+    public void reflow_keepsALineWholeThatHasARowOfSpaces() {
+        TerminalEmulator e = emulator(10, 6);
+        String line = "abcdefghij" + "          " + "xyz";
+        feed(e, line + "\r\n$ ");
+        e.resize(20, 6);
+        assertEquals(line + "\n$", e.getScreen().getTranscriptText());
+        e.resize(10, 6);
+        assertEquals(line + "\n$", e.getScreen().getTranscriptText());
+    }
+
+    @Test
     public void clearScreen_endsTheLineThatStartsInTheTranscript() {
         TerminalEmulator e = emulator(10, 3);
         feed(e, "abcdefghijKLM\r\nb\r\nc\u001b[H\u001b[2J$ ls");

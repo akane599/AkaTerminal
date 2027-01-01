@@ -142,6 +142,7 @@ Its IDs name the audit's lanes and are unrelated to those above.
 
 | Audit ID | File(s) | Summary |
 | --- | --- | --- |
+| `buffer-6` | `TerminalBuffer.java` | A reflow keeps a wrapped line whole that has a row of only spaces. |
 | `buffer-5` | `TerminalRow.java` | A wide character gives its style to both of its cells. |
 | `buffer-2` | `TerminalRow.java`, `TerminalBuffer.java`, `TerminalEmulator.java` | The empty last cell before a wide character that wrapped early is marked as padding: copied text, word lookup and reflow leave it out, and writing or erasing it ends that. |
 | `buffer-3` | `TerminalBuffer.java` | A reflow that shrinks the screen cuts rows off at the bottom rather than scroll the cursor off it, as the fast path does. |
