@@ -77,6 +77,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -855,6 +856,34 @@ class SecurityUiBoundariesRobolectricTest {
         )
     }
 
+    // ─── 6. MainActivity around a lock ─────────────────────────────────────
+
+    @Test
+    fun mainActivity_lock_keepsAnOpenHostFormButNotItsSecrets() {
+        BatteryPreferences.setBiometricLockEnabled(app, false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
+            composeRule.onNodeWithText("Add host").performClick()
+            composeRule.onNodeWithContentDescription("Hostname").performTextInput("bastion.example.com")
+            composeRule.onNodeWithContentDescription("Startup command (optional)")
+                .performScrollTo()
+                .performTextInput("export API_TOKEN=supersecret")
+
+            lockAndUnlockVault()
+
+            assertEquals(
+                "bastion.example.com",
+                composeRule.onNodeWithContentDescription("Hostname").performScrollTo().editableTextValue(),
+            )
+            assertEquals(
+                "",
+                composeRule.onNodeWithContentDescription("Startup command (optional)")
+                    .performScrollTo()
+                    .editableTextValue(),
+            )
+        }
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
     private fun configureOsBiometricCapability(canAuthenticate: Boolean) {
@@ -862,6 +891,16 @@ class SecurityUiBoundariesRobolectricTest {
         Shadow.extract<ShadowBiometricManager>(frameworkBm).setCanAuthenticate(canAuthenticate)
         val keyguard = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         Shadows.shadowOf(keyguard).setIsDeviceSecure(canAuthenticate)
+    }
+
+    private fun lockAndUnlockVault(whileLocked: () -> Unit = {}) {
+        AppRuntime.vault.lock()
+        awaitCondition { AppRuntime.vault.state.value is VaultState.Locked }
+        composeRule.onNodeWithText("Vault locked").assertIsDisplayed()
+        whileLocked()
+        runBlocking { AppRuntime.vault.unlock() }
+        awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
+        composeRule.onNodeWithText("Vault locked").assertDoesNotExist()
     }
 
     private fun fakeSftpRepository(

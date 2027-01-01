@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -277,6 +278,9 @@ private fun AkaSshRoot(
     var sftpHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var sftpReturnScreen by rememberSaveable { mutableStateOf(AppScreen.HOSTS) }
 
+    // Open forms and the like come back after a lock, without the secrets, which are never saveable.
+    val unlockedUi = rememberSaveableStateHolder()
+
     val isCovered = isUnlockDue && vaultState is VaultState.Unlocked
 
     LaunchedEffect(currentScreen, vaultState is VaultState.Unlocked) {
@@ -355,7 +359,7 @@ private fun AkaSshRoot(
             )
         }
 
-        vaultState is VaultState.Unlocked -> {
+        vaultState is VaultState.Unlocked -> unlockedUi.SaveableStateProvider("unlocked") {
             val data: VaultData = (vaultState as VaultState.Unlocked).data
             val isPrimaryTab = PrimaryTab.entries.any { it.screen == currentScreen }
 

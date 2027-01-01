@@ -595,7 +595,7 @@ class SftpScreenSecurityTest {
         )
 
         val mainSrc = File("src/main/kotlin/com/ivarna/akassh/MainActivity.kt").readText()
-        val unlockedBranch = mainSrc.substringAfter("vaultState is VaultState.Unlocked -> {")
+        val unlockedBranch = mainSrc.substringAfter("vaultState is VaultState.Unlocked -> ")
         assertTrue(
             "MainActivity must hoist SftpOverwriteDialog inside the unlocked & uncovered branch alongside SshPromptHost",
             unlockedBranch.contains("SftpOverwriteDialog("),
