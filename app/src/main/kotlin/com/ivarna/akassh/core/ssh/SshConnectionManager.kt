@@ -29,6 +29,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -380,7 +382,14 @@ class SshConnectionManager internal constructor(
         val sentAt = System.nanoTime()
         // On its own, as it blocks while the connection takes no more data. Fails when the connection
         // died in the meantime, which its reader reports.
-        scope.launch { runCatching { link.probe() } }
+        scope.launch {
+            runCatching {
+                connection.withGlobalRequestTurn {
+                    connection.mayHaveUnansweredKeepAlive = true
+                    link.probe()
+                }
+            }
+        }
         delay(probeTimeoutMs)
         if (!link.isConnected || !link.isAwaitingData || link.lastReadAtNanos - sentAt >= 0) return
         synchronized(stateLock) {
@@ -416,6 +425,22 @@ class SshConnectionManager internal constructor(
         }
     }
 
+    /**
+     * Returns once the server has answered what was sent before, as it answers in order: JSch tells the
+     * answer to a channel open, unlike a keepalive's.
+     */
+    private fun awaitEarlierAnswers(session: Session) {
+        val channel = session.openChannel("session")
+        try {
+            channel.connect(PROBE_TIMEOUT_MS.toInt())
+        } catch (e: JSchException) {
+            // A refusal is an answer too, as when the server's MaxSessions is used up.
+            if (channel.exitStatus < 0) throw IOException("No answer from the SSH server", e)
+        } finally {
+            channel.disconnect()
+        }
+    }
+
     private class RefCountedMutex {
         val mutex = Mutex()
         var waiters = 0
@@ -430,6 +455,27 @@ class SshConnectionManager internal constructor(
         var isClosed = false
         val keepAliveLock = Any()
         var appliedPolicyCount = 0
+
+        /**
+         * Held by one global request at a time: JSch hands a reply to the request that waits for one,
+         * whichever request it answers, and OpenSSH answers a keepalive with a refusal.
+         */
+        private val globalRequestTurn = Semaphore(1, true)
+
+        /** A keepalive was sent whose answer may still come. Guarded by [globalRequestTurn]. */
+        var mayHaveUnansweredKeepAlive = false
+
+        /** Waits for the turn while the connection is up, then runs [block]. */
+        fun <T> withGlobalRequestTurn(block: () -> T): T {
+            while (!globalRequestTurn.tryAcquire(GLOBAL_REQUEST_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                if (!link.isConnected) throw IOException("The SSH connection is closed")
+            }
+            try {
+                return block()
+            } finally {
+                globalRequestTurn.release()
+            }
+        }
 
         private val probe = AtomicReference<Job?>()
 
@@ -524,7 +570,12 @@ class SshConnectionManager internal constructor(
         override fun setPortForwardingR(bindAddress: String?, rport: Int, host: String, lport: Int) {
             val session = requireLiveSession()
             try {
-                session.setPortForwardingR(bindAddress, rport, host, lport)
+                connection.withGlobalRequestTurn {
+                    if (connection.mayHaveUnansweredKeepAlive) awaitEarlierAnswers(session)
+                    // Answered before this one, or it would have got that answer.
+                    connection.mayHaveUnansweredKeepAlive = false
+                    session.setPortForwardingR(bindAddress, rport, host, lport)
+                }
             } catch (e: JSchException) {
                 throw IOException(e.message ?: "Couldn't set remote port forward", e)
             } finally {
@@ -560,6 +611,7 @@ class SshConnectionManager internal constructor(
         const val MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
         const val EXEC_POLL_MS = 20L
         const val PROBE_TIMEOUT_MS = 10_000L
+        const val GLOBAL_REQUEST_WAIT_MS = 200L
         const val CLOSE_TIMEOUT_MS = 2_000L
         const val CLOSED_LEASE_ERROR = "SSH lease is closed"
     }

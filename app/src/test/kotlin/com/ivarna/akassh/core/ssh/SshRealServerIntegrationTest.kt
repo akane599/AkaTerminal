@@ -159,6 +159,22 @@ class SshRealServerIntegrationTest {
         lease.close()
     }
 
+    /** The keepalive that wakes a connection dialed in the background is answered with a failure by OpenSSH. */
+    @Test(timeout = TIMEOUT_MS)
+    fun remoteForward_onAConnectionDialedInTheBackground_isAccepted() = runBlocking {
+        network.delayMs = 20
+        manager.updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 0)
+        val dialedInBackground = SshConnectOptions(isInBackground = true, isolated = true)
+        val failures = List(10) {
+            val lease = manager.acquire(profile, lookup, FakeInteraction(), dialedInBackground)
+            val port = ServerSocket(0).use { it.localPort }
+            runCatching { lease.setPortForwardingR(null, port, "127.0.0.1", 9) }
+                .exceptionOrNull()
+                .also { lease.close() }
+        }.filterNotNull()
+        assertEquals(emptyList<String>(), failures.map { it.message })
+    }
+
     @Test(timeout = TIMEOUT_MS)
     fun stoppedForward_endsItsOpenConnections_andLeavesTheTerminalAlone() = runBlocking {
         val terminal = acquire()
@@ -417,6 +433,10 @@ class SshRealServerIntegrationTest {
         @Volatile
         var isSilentAtLimit = false
 
+        /** Latency added to everything passed on, each way. */
+        @Volatile
+        var delayMs = 0L
+
         /** From the server, over the latest connection. */
         @Volatile
         var receivedBytes = 0L
@@ -453,6 +473,7 @@ class SshRealServerIntegrationTest {
                         from.close()
                         break
                     }
+                    if (delayMs > 0) Thread.sleep(delayMs)
                     if (!isSilent) to.getOutputStream().write(buffer, 0, count)
                 }
             }
