@@ -195,8 +195,7 @@ class SessionRegistryInputTest {
         assertTrue(registry.sendComposedInput(tab.id, "cmd2"))
         Thread.sleep(20)
         assertTrue(registry.sendComposedInput(tab.id, "cmd3"))
-        Thread.sleep(400)
-        assertEquals("cmd1<CR>cmd2<CR>cmd3<CR>", shell.received)
+        awaitTrue { shell.received == "cmd1<CR>cmd2<CR>cmd3<CR>" }
     }
 
     @Test
@@ -204,8 +203,7 @@ class SessionRegistryInputTest {
         setClip(ClipData.newPlainText("clip", "PASTED"))
         assertTrue(registry.sendComposedInput(tab.id, "cmd1"))
         tab.session.onPasteTextFromClipboard()
-        Thread.sleep(400)
-        assertEquals("cmd1<CR>PASTED", shell.received)
+        awaitTrue { shell.received == "cmd1<CR>PASTED" }
     }
 
     @Test
