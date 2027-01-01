@@ -13,6 +13,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.terminal.SessionConnectionState
@@ -92,19 +93,71 @@ class TerminalScreenTest : TerminalScreenHarness() {
         assertEquals(0 to 60, excluded.left to excluded.right)
     }
 
-    /** The strip for the drawer lies over the edge of the terminal and gets the touches there. */
+    /** In the strip for the drawer, as EDGE_ZONE_ALIGNMENT and EDGE_ZONE_HEIGHT place it. */
+    private val drawersEdge: Pair<Float, Float>
+        get() {
+            val density = app.resources.displayMetrics.density
+            val (left, top) = IntArray(2).also { terminal.getLocationInWindow(it) }
+            return left + 8 * density to top + 0.75f * (terminal.height - 192 * density) + 96 * density
+        }
+
+    @Test
+    fun scrollOnTheDrawersEdge_scrollsTheTerminal() {
+        openConnected()
+        print((1..400).joinToString("") { "line-$it\r\n" })
+        val (x, y) = drawersEdge
+        drag(x, y, dx = 0f, dy = 120f)
+        assertTrue("topRow ${terminal.topRow}", terminal.topRow < 0)
+    }
+
+    @Test
+    fun linkOnTheDrawersEdge_opensWhenTapped() {
+        openConnected()
+        print((1..100).joinToString("") { "https://a.io/x\r\n" })
+        val (x, y) = drawersEdge
+        tap(x, y)
+        idle(1_000)
+        compose.onNodeWithText("https://a.io/x").assertIsDisplayed()
+    }
+
+    @Test
+    fun tapOnTheDrawersEdge_reachesAProgramThatTracksTheMouse() {
+        openConnected()
+        print("\u001b[?1000h\u001b[?1006h")
+        val (x, y) = drawersEdge
+        tap(x, y)
+        idle(1_000)
+        pumpUntil { shells.single().received.matches(Regex("\u001b\\[<0;[0-9;]+M\u001b\\[<0;[0-9;]+m")) }
+    }
+
+    @Test
+    fun swipeFromTheDrawersEdge_opensTheDrawer() {
+        openConnected()
+        val (x, y) = drawersEdge
+        drag(x, y, dx = 240f, dy = 20f)
+        pumpUntil { drawerX >= 0f }
+        assertEquals(0, terminal.topRow)
+    }
+
+    private fun drag(x: Float, y: Float, dx: Float, dy: Float) {
+        val downTime = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, downTime, x, y)
+        for (step in 1..8) {
+            idle(10)
+            touch(MotionEvent.ACTION_MOVE, downTime, x + dx * step / 8, y + dy * step / 8)
+        }
+        touch(MotionEvent.ACTION_UP, downTime, x + dx, y + dy)
+    }
+
     @Test
     fun tapThatStopsAFling_isNotATap_alsoOnTheDrawersEdge() {
         openConnected()
         print((1..400).joinToString("") { "line-$it\r\n" })
         ShadowChoreographer.setPaused(true)
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-        val density = app.resources.displayMetrics.density
         val (left, top) = IntArray(2).also { terminal.getLocationInWindow(it) }
         val middle = left + terminal.width / 2f
-        // As EDGE_ZONE_ALIGNMENT and EDGE_ZONE_HEIGHT place it.
-        val edgeX = left + 8 * density
-        val edgeY = top + 0.75f * (terminal.height - 192 * density) + 96 * density
+        val (edgeX, edgeY) = drawersEdge
 
         val flickStart = SystemClock.uptimeMillis()
         touch(MotionEvent.ACTION_DOWN, flickStart, middle, top + 20f)

@@ -84,7 +84,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -118,8 +117,11 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -471,16 +473,10 @@ fun TerminalScreen(
                         },
                         modifier = Modifier
                             .fillMaxSize()
+                            .openDrawerFromEdge(drawerState, rtl) { openDrawer() }
                             .keepTerminalGestures(rtl) { terminalViewRef },
                     )
-                    DrawerEdgeZone(
-                        drawerState = drawerState,
-                        rtl = rtl,
-                        onOpen = { openDrawer() },
-                        onDown = { terminalViewRef?.stopFling() == true },
-                        onTap = { terminalViewRef?.let { showTerminalIme(it) } },
-                        modifier = Modifier.align(EDGE_ZONE_ALIGNMENT),
-                    )
+                    DrawerEdgeZone(rtl = rtl, modifier = Modifier.align(EDGE_ZONE_ALIGNMENT))
                     if (active != null && !active.isDisconnected && active.wantsBanner) {
                         SessionBanner(
                             session = active,
@@ -839,26 +835,12 @@ private fun BannerButton(text: String, primary: Boolean, onClick: () -> Unit) {
 }
 
 /**
- * Thin strip on the terminal's start edge where an edge swipe opens the drawer instead of going
- * Back: [systemGestureExclusion] keeps the system Back gesture out of this bounded band. Elsewhere
- * on the terminal the drawer's own drag (on its container, an ancestor) takes swipes towards it
- * ([keepTerminalGestures]). This strip is hit before the terminal and consumes nothing, so its
- * touches reach that drag too, which follows the finger. If an inward swipe still leaves the
- * drawer unmoved, it opens the drawer itself; a plain tap is forwarded via [onTap] so the strip
- * doesn't leave a dead column. [onDown] returns true if the touch stopped a fling: then it is no tap.
+ * Thin strip on the terminal's start edge that keeps the system Back gesture out of this bounded band
+ * ([systemGestureExclusion]), so that an edge swipe opens the drawer instead. It takes no touches
+ * itself: Compose gives them to the topmost sibling only, and they are the terminal's.
  */
 @Composable
-private fun DrawerEdgeZone(
-    drawerState: DrawerState,
-    rtl: Boolean,
-    onOpen: () -> Unit,
-    onDown: () -> Boolean,
-    onTap: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val currentOnOpen by rememberUpdatedState(onOpen)
-    val currentOnDown by rememberUpdatedState(onDown)
-    val currentOnTap by rememberUpdatedState(onTap)
+private fun DrawerEdgeZone(rtl: Boolean, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .width(EDGE_ZONE_WIDTH)
@@ -873,38 +855,42 @@ private fun DrawerEdgeZone(
                     right = if (rtl) zone.findRootCoordinates().size.width - x else zone.size.width.toFloat(),
                     bottom = zone.size.height.toFloat(),
                 )
-            }
-            .pointerInput(drawerState, rtl) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val stoppedFling = currentOnDown()
-                    val startOffset = drawerState.currentOffset
-                    var last = down
-                    var moved = false
-                    while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        last = change
-                        if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
-                            moved = true
-                        }
-                        if (!change.pressed) break
-                    }
-                    val drawerUntouched = startOffset.isNaN() || abs(drawerState.currentOffset - startOffset) < 1f
-                    when {
-                        !moved && !stoppedFling && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis ->
-                            currentOnTap()
-                        moved && drawerUntouched && drawerState.isClosed &&
-                            shouldOpenDrawerFromEdgeSwipe(
-                                downX = down.position.x,
-                                lastX = last.position.x,
-                                thresholdPx = EDGE_OPEN_DISTANCE.toPx(),
-                                rtl = rtl,
-                            ) -> currentOnOpen()
-                    }
-                }
             },
     )
 }
+
+/**
+ * Opens the drawer after an inward swipe from the [DrawerEdgeZone] that left it unmoved. Usually the
+ * drawer's own drag, on an ancestor, takes such a swipe and follows the finger
+ * ([keepTerminalGestures]). Only watches, and leaves alone what the terminal claimed.
+ */
+private fun Modifier.openDrawerFromEdge(drawerState: DrawerState, rtl: Boolean, onOpen: () -> Unit): Modifier =
+    pointerInput(drawerState, rtl) {
+        val zone = IntSize(EDGE_ZONE_WIDTH.roundToPx(), EDGE_ZONE_HEIGHT.roundToPx())
+        val direction = if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val zoneStart = EDGE_ZONE_ALIGNMENT.align(zone, size, direction)
+            if (!IntRect(zoneStart, zone).contains(down.position.round())) return@awaitEachGesture
+            val startOffset = drawerState.currentOffset
+            var last = down
+            while (last.pressed) {
+                last = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                if (last.isConsumed) return@awaitEachGesture
+            }
+            val drawerUntouched = startOffset.isNaN() || abs(drawerState.currentOffset - startOffset) < 1f
+            if (drawerUntouched && drawerState.isClosed &&
+                shouldOpenDrawerFromEdgeSwipe(
+                    downX = down.position.x,
+                    lastX = last.position.x,
+                    thresholdPx = EDGE_OPEN_DISTANCE.toPx(),
+                    rtl = rtl,
+                )
+            ) {
+                onOpen()
+            }
+        }
+    }
 
 /** True when a fallback edge drag moved far enough inward toward opening the drawer. */
 internal fun shouldOpenDrawerFromEdgeSwipe(
