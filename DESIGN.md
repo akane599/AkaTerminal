@@ -214,7 +214,7 @@ AkaTerminal is the last light of the day over indigo night. 茜 akane, the madde
 
 The density is a tool used one-handed at night for long sessions. Nothing reads as loose text on the ground: every row, key, session, switch and secondary action sits in its own container (a tile in 紺 kon, edged in 縹 hanada or 藍 ai), and the one akane fill per region is the next step. The signature is the horizon: a 2dp line along the bottom of the one current thing, akane at its ends and 朱 shu at its brightest point, with sunset light fading up from it. It grows out from the centre and lifts with no overshoot. Reduced motion shows it risen.
 
-Material 3 is underneath (drawer, dialogs, radio buttons, progress, snackbars, system Back) restyled with the dyes, a soft corner scale and one type family. The app forces the dark (night) scheme; the light (dawn) scheme, cool paper with akane deepened, is kept in `Theme.kt` so a later switch stays cheap. Dynamic (wallpaper) colour is off.
+Material 3 is underneath (drawer, dialogs, radio buttons, progress, snackbars, system Back) restyled with the dyes, a soft corner scale and one type family. The app has only the dark (night) scheme; for a light (dawn) one, cool paper with akane deepened, just the colours are kept in `Color.kt`. Dynamic (wallpaper) colour is off.
 
 **Key Characteristics:**
 - Traditional colours only: sumi ground, indigo dyes for surfaces, akane the one accent, three state colours that travel with a mark.

@@ -44,4 +44,4 @@ A single self-contained, zero-native-code Android app (pure Kotlin/Java, no NDK,
 
 ## Accessibility & Inclusion
 - Touch targets meet 48dp minimums; font scaling must not clip controls; interactive extra keys and lock overlays expose explicit content descriptions and semantics.
-- The app ships dark-only (`ThemeMode.DARK`) with high-contrast Akane-iro / Shironeri ink tokens.
+- The app ships dark-only with high-contrast Akane-iro / Shironeri ink tokens.

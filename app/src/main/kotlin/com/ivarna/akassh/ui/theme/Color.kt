@@ -10,8 +10,8 @@ import androidx.compose.ui.graphics.Color
 // always come with a mark form.
 
 /**
- * The traditional colours, as dyed for the dark (night) scheme. The light (dawn) values are
- * the light colour scheme and inks in Theme.kt.
+ * The traditional colours, as dyed for the dark (night) scheme, the only one in Theme.kt. The
+ * light (dawn) values are for a light scheme that doesn't exist yet.
  */
 object Iro {
     /** 墨 sumi: the ground. Black with an indigo cast; the terminal itself is pure black. */
