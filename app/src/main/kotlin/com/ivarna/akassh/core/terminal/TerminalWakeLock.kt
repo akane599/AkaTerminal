@@ -12,8 +12,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * "Hold wakelock" for terminal sessions, like Termux's notification action: a partial wake
  * lock keeps the CPU running with the screen off, so output from long remote jobs keeps
  * arriving. While it is held, Mosh sessions stay active in the background whatever their
- * background mode says. It is opt-in and only lives while terminal sessions do: `ConnectionService`
- * releases it when the last session closes or the service stops.
+ * background mode says. It is opt-in, and `ConnectionService` releases it when the last session,
+ * tunnel or transfer ends, or the service stops.
  * Toggled from the terminal notification and the terminal drawer.
  */
 object TerminalWakeLock {

@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- "Hold wakelock" for terminal sessions (opt-in, released with the last session). -->
+    <!-- "Hold wakelock" (opt-in, released when the last session, tunnel or transfer ends). -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- allowBackup is off; the rules still matter, since Android 12+ can run a

@@ -60,7 +60,7 @@
     <string name="terminal_link_copy">Copy link</string>
     <string name="terminal_links_close">Close</string>
 
-    <!-- Hold wakelock: keeps the CPU awake with the screen off while sessions run. -->
+    <!-- Hold wakelock: keeps the CPU awake with the screen off while sessions, tunnels or transfers run. -->
     <string name="terminal_wakelock_hold">Hold wakelock</string>
     <string name="terminal_wakelock_release">Release wakelock</string>
     <string name="terminal_notification_title">AkaSSH</string>
