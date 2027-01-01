@@ -187,6 +187,22 @@ public class TerminalBufferTest {
     }
 
     @Test
+    public void reflowThatShrinksRows_keepsTheCursorLineOnTheScreen() {
+        // The column count changes, or the alternate screen's total rows do: both reflow.
+        String[] setups = {"", "", "\u001b[?1049h"};
+        int[] newColumns = {19, 21, 20};
+        for (int i = 0; i < setups.length; i++) {
+            TerminalEmulator e = emulator(20, 10);
+            feed(e, setups[i] + "\u001b[H\u001b[J> input\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\u001b[1;8H");
+            e.resize(newColumns[i], 5);
+            assertCursor(e, 0, 7);
+            feed(e, "X");
+            assertEquals("> inputX", rows(e, 0, 0));
+            assertEquals("1", rows(e, 1, 1));
+        }
+    }
+
+    @Test
     public void shrinkRows_dropsBlankRowsBelowTheCursorFirst() {
         TerminalEmulator e = emulator(20, 10);
         feed(e, "one\r\ntwo\r\n$ ");
