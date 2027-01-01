@@ -63,6 +63,7 @@ import com.ivarna.akassh.core.ssh.SshExecResult
 import com.ivarna.akassh.core.ssh.SshInteraction
 import com.ivarna.akassh.core.ssh.SshSessionLease
 import com.ivarna.akassh.core.ssh.host
+import com.ivarna.akassh.core.terminal.SessionRegistry
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
@@ -874,7 +875,7 @@ class SecurityUiBoundariesRobolectricTest {
         )
     }
 
-    // ─── 6. MainActivity around a lock ─────────────────────────────────────
+    // ─── 6. MainActivity around a lock, and at the tab limit ─────────────────
 
     @Test
     fun mainActivity_lock_keepsAnOpenHostFormButNotItsSecrets() {
@@ -921,6 +922,31 @@ class SecurityUiBoundariesRobolectricTest {
             })
 
             composeRule.onNodeWithText("${saved.displayTitle} · SFTP").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun mainActivity_quickConnectAtTheTabLimit_keepsTheDialogAndSaysWhy() {
+        BatteryPreferences.setBiometricLockEnabled(app, false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
+            repeat(SessionRegistry.MAX_TABS) { AppRuntime.sessions.openSession(app, unreachableHost()) }
+            composeRule.waitForIdle()
+
+            // The address field has the focus, and with it a cursor that never stops blinking.
+            withManualClock {
+                composeRule.onNodeWithContentDescription("Quick connect").performClick()
+                pump()
+                composeRule.onNodeWithContentDescription("Address").performTextInput("root@example.com")
+                pump()
+                composeRule.onNodeWithText("Connect").performClick()
+                pump()
+                composeRule.onNodeWithText("Tab limit reached (${SessionRegistry.MAX_TABS})").assertExists()
+                assertEquals(
+                    "root@example.com",
+                    composeRule.onNodeWithContentDescription("Address").editableTextValue(),
+                )
+            }
         }
     }
 

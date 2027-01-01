@@ -315,12 +315,18 @@ private fun AkaSshRoot(
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
     }
 
-    fun openSessionAndGo(profile: HostProfile) {
-        when (sessions.openSession(activity, profile)) {
-            is OpenSessionResult.Opened -> currentScreen = AppScreen.TERMINAL
-            OpenSessionResult.MaxTabs -> toast("Tab limit reached (${com.ivarna.akassh.core.terminal.SessionRegistry.MAX_TABS})")
-            OpenSessionResult.VaultLocked -> toast("Unlock the vault first")
+    /** Null once the terminal shows, or else what stands in the way. */
+    fun openSession(profile: HostProfile): String? = when (sessions.openSession(activity, profile)) {
+        is OpenSessionResult.Opened -> {
+            currentScreen = AppScreen.TERMINAL
+            null
         }
+        OpenSessionResult.MaxTabs -> "Tab limit reached (${com.ivarna.akassh.core.terminal.SessionRegistry.MAX_TABS})"
+        OpenSessionResult.VaultLocked -> "Unlock the vault first"
+    }
+
+    fun openSessionAndGo(profile: HostProfile) {
+        openSession(profile)?.let { toast(it) }
     }
 
     fun openSftpFor(host: HostProfile, returnTo: AppScreen) {
@@ -397,7 +403,7 @@ private fun AkaSshRoot(
                             tunnels = data.tunnels,
                             activeSessionCount = activeSessionCount,
                             onConnectHost = { host -> openSessionAndGo(host) },
-                            onQuickConnect = { quick -> openSessionAndGo(quick) },
+                            onQuickConnect = { quick -> openSession(quick)?.let { throw IllegalStateException(it) } },
                             onOpenSftp = { host -> openSftpFor(host, AppScreen.HOSTS) },
                             onOpenActiveTerminal = { currentScreen = AppScreen.TERMINAL },
                             onSaveHost = { host -> vault.upsertHost(host) },

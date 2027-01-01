@@ -107,6 +107,7 @@ private enum class HostsDialog { NEW, EDIT, DELETE, QUICK_CONNECT, IMPORT }
 /**
  * The home screen: tap a host to connect. [onConnectHost] gets saved hosts, [onQuickConnect] one that
  * is in no list and has an id of its own, and [onSaveAndConnect] one like it that has to be saved first.
+ * Where [onQuickConnect] throws, its dialog stays open and shows the message.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
