@@ -224,7 +224,6 @@ class SshRealServerIntegrationTest {
         session.close()
     }
 
-    /** A shell on the server that counts the SIGWINCHs it gets, one at a time. */
     private class Answers(private val trust: Boolean, private val password: String?) : SshInteraction {
         override suspend fun confirmHostKey(prompt: HostKeyPrompt) = trust
         override suspend fun promptPassword(hostLabel: String, username: String) = password
@@ -313,6 +312,7 @@ class SshRealServerIntegrationTest {
         assertTrue("$error", isLoginRefused(checkNotNull(error)))
     }
 
+    /** A shell on the server that counts the SIGWINCHs it gets, one at a time. */
     private inner class WinchCounter : Closeable {
         private val output = StringBuffer()
         private val transport = SshShellTransport(manager, profile, lookup, FakeInteraction())
