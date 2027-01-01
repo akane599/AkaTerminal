@@ -108,7 +108,9 @@ public class TextSelectionCursorController implements CursorController {
         mSelY1 = mSelY2 = columnAndRow[1];
 
         TerminalBuffer screen = terminalView.mEmulator.getScreen();
-        if (!" ".equals(screen.getSelectedText(mSelX1, mSelY1, mSelX1, mSelY1))) {
+        String cell = screen.getSelectedText(mSelX1, mSelY1, mSelX1, mSelY1);
+        // A space reads as "", as trailing spaces are cut, except in the last column of a wrapped row.
+        if (!"".equals(cell) && !" ".equals(cell)) {
             // Selecting something other than whitespace. Expand to word.
             while (mSelX1 > 0 && !"".equals(screen.getSelectedText(mSelX1 - 1, mSelY1, mSelX1 - 1, mSelY1))) {
                 mSelX1--;

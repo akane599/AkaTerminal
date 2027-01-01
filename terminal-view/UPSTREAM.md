@@ -36,6 +36,7 @@ Patches* are not and must be merged by hand when syncing.
   - A forced end takes effect at once; upstream ignores every end within 300 ms of the long press.
   - The end handle maps back to the column before it, so grabbing a handle moves nothing (`view-1`, audit 2027-01-01).
   - A dragged handle passes zero-width characters, and an end on either cell of a wide character takes it whole (`view-3`, `buffer-1`).
+  - A long press on a space selects only the space, not the words on both sides (`view-11`).
 - **`src/main/java/com/termux/view/GestureAndScaleRecognizer.java`**: no `onUp` after a second finger came down, so a pinch sends no click (`view-5`, 2027-01-01).
 - **`src/main/java/com/termux/view/TerminalRenderer.java`**: paints the default background itself, also one a program set with OSC 11 (`view-7`, 2027-01-01).
 - **`src/main/java/com/termux/view/textselection/TextSelectionHandleView.java`**: no fixed touch offset below the finger, which moved a grabbed handle up a row (`view-1`).

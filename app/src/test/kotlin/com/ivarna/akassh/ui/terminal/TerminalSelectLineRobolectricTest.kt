@@ -293,6 +293,15 @@ class TerminalSelectLineRobolectricTest {
         }
     }
 
+    @Test
+    fun longPressOnASpace_selectsOnlyTheSpace() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = "foo bar\r\n")
+        val controller = startSelectionAtRow(view, row = 0, col = 3)
+
+        val sel = IntArray(4).also(controller::getSelectors)
+        assertEquals("selected: ${controller.selectedText}", listOf(3, 3), listOf(sel[2], sel[3]))
+    }
+
     private fun lines(prefix: String) = (1..30).joinToString("") { "$prefix-$it\r\n" }
 
     /** Puts a finger on a selection handle, moves it by the given pixels and lifts it. */
