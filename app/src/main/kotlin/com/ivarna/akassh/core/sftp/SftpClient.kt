@@ -4,6 +4,7 @@ import com.ivarna.akassh.core.ssh.SshConnectOptions
 import com.ivarna.akassh.core.ssh.SshConnector
 import com.ivarna.akassh.core.ssh.SshInteraction
 import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.isRetryableIsolated
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
 import kotlinx.coroutines.CoroutineDispatcher
@@ -92,7 +93,7 @@ internal interface SftpChannelApi : Closeable {
     fun rmdir(path: String)
 }
 
-/** Browses hosts over the SSH connection that their terminals and tunnels use too. */
+/** Browses hosts over the SSH connection that their terminals and tunnels use too, unless that is full. */
 class SftpRepository internal constructor(
     private val connector: SshConnector,
     private val ioDispatcher: CoroutineDispatcher,
@@ -124,9 +125,11 @@ class SftpRepository internal constructor(
             }
             return checkNotNull(session)
         } catch (e: Throwable) {
+            val isRetryable = isRetryableIsolated(e, lease)
             session?.close() ?: lease.close()
-            throw e
+            if (!isRetryable) throw e
         }
+        return open(host, lookup, interaction, options.copy(isolated = true))
     }
 }
 

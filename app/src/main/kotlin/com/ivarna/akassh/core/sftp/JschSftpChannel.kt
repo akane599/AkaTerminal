@@ -1,6 +1,8 @@
 package com.ivarna.akassh.core.sftp
 
+import com.ivarna.akassh.core.ssh.SshChannelRefusedException
 import com.ivarna.akassh.core.ssh.SshSessionLease
+import com.ivarna.akassh.core.ssh.connectOrRefused
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.SftpATTRS
@@ -108,7 +110,10 @@ internal class JschSftpChannel(
             throw IOException("The SFTP session is closed")
         }
         try {
-            opened.connect(connectTimeoutMs)
+            opened.connectOrRefused(connectTimeoutMs)
+        } catch (e: SshChannelRefusedException) {
+            opened.disconnect()
+            throw e
         } catch (e: JSchException) {
             opened.disconnect()
             throw IOException("Couldn't start SFTP: ${e.message}", e)

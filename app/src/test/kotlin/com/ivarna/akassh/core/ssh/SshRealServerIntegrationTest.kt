@@ -377,7 +377,7 @@ class SshRealServerIntegrationTest {
         lease.close()
     }
 
-    /** A command, as Mosh's start, and a second tab, while a server that allows one channel per connection has one. */
+    /** A command, as Mosh's start, a second tab and the file browser, while a server that allows one channel per connection has one. */
     @Test(timeout = TIMEOUT_MS)
     fun fullMaxSessions_opensTheNextChannelsOnAConnectionOfTheirOwn() {
         launchServer("MaxSessions 1\n")
@@ -405,6 +405,12 @@ class SshRealServerIntegrationTest {
         secondTab.write(command, 0, command.size)
         awaitTrue { "SECOND TAB" in output || "CLOSED" in output }
         assertFalse(output.toString(), "CLOSED" in output)
+
+        runBlocking {
+            val files = SftpRepository(manager).open(profile, lookup, FakeInteraction())
+            assertTrue(files.pwd().startsWith("/"))
+            files.close()
+        }
 
         secondTab.close()
         held.disconnect()
