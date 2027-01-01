@@ -1,6 +1,8 @@
 package com.ivarna.akassh.ui.screens
 
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
@@ -10,6 +12,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import com.ivarna.akassh.core.ssh.host
@@ -42,8 +45,25 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
     }
 
     /** What a keyboard app types into whatever has the focus. */
-    private fun commitFromIme(text: String) = compose.runOnUiThread {
-        checkNotNull(checkNotNull(focusedView).onCreateInputConnection(EditorInfo())).commitText(text, 1)
+    private fun commitFromIme(text: String) {
+        compose.waitForIdle()
+        compose.runOnUiThread {
+            checkNotNull(checkNotNull(focusedView).onCreateInputConnection(EditorInfo())).commitText(text, 1)
+        }
+    }
+
+    private fun press(keyCode: Int, meta: Int = 0) {
+        compose.waitForIdle()
+        compose.runOnUiThread {
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                // With Ctrl a real key map has no character for a key; Robolectric's has.
+                val event = object : KeyEvent(0, 0, action, keyCode, 0, meta) {
+                    override fun getUnicodeChar() = 0
+                }
+                compose.activity.dispatchKeyEvent(event)
+            }
+        }
+        compose.waitForIdle()
     }
 
     /** Leaves for another screen or the app lock, and comes back. */
@@ -121,11 +141,14 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
         assertTrue("the bar must still be open", isBarOpen)
         field.assertIsFocused()
         field.assertTextContains("a long prompt")
+        commitFromIme(", longer")
+        field.assertTextContains("a long prompt, longer")
 
         compose.onNodeWithContentDescription("Clear input").performClick()
         leaveAndReturn()
         compose.onNodeWithContentDescription("Restore", substring = true).performClick()
-        field.assertTextContains("a long prompt")
+        commitFromIme(" still")
+        field.assertTextContains("a long prompt, longer still")
     }
 
     @Test
@@ -165,6 +188,25 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
         compose.runOnUiThread { registry.switchSession(0) }
         compose.waitForIdle()
         field.assertTextContains("for the first")
+        assertSame("the terminal of the new tab has the focus", terminal, focusedView)
+        field.performSemanticsAction(SemanticsActions.RequestFocus)
+        commitFromIme(" tab")
+        field.assertTextContains("for the first tab")
+    }
+
+    @Test
+    fun undoInOneTab_doesNotBringBackTheDraftOfAnother() {
+        openConnected()
+        typeDraft("for the first")
+        press(KeyEvent.KEYCODE_DPAD_LEFT) // Moving the cursor puts the text into the undo history.
+        compose.runOnUiThread { registry.openSession(app, host("web")) }
+        compose.waitForIdle()
+        field.performSemanticsAction(SemanticsActions.RequestFocus)
+        field.performTextInput("second")
+        repeat(3) {
+            press(KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
+            field.assertTextContains("")
+        }
     }
 
     @Test
@@ -192,5 +234,7 @@ class TerminalComposeBarTest : TerminalScreenHarness() {
         compose.onNodeWithContentDescription("Send with Enter").performClick()
         compose.onNodeWithContentDescription("Restore", substring = true).performClick()
         field.assertTextContains("a long prompt")
+        commitFromIme(" again")
+        field.assertTextContains("a long prompt again")
     }
 }

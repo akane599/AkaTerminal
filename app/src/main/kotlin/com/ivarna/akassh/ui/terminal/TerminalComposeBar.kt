@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,6 +52,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ivarna.akassh.R
@@ -70,11 +72,14 @@ private val COMPOSE_ICON_SIZE = 20.dp
  * multiline prompts, and one-tap clear with one-step undo) before delivering the text to the
  * remote session via bracketed paste. Tap Send to submit with Enter; long-press Send to insert
  * without Enter so the command can be edited or Tab-completed in the shell.
+ *
+ * [draftKey] tells the draft in [value] from those of other tabs.
  */
 @Composable
 fun TerminalComposeBar(
-    value: String,
-    onValueChange: (String) -> Unit,
+    draftKey: Any,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
     canUndoClear: Boolean,
     onClear: () -> Unit,
     onUndoClear: () -> Unit,
@@ -94,7 +99,7 @@ fun TerminalComposeBar(
         focusRequester.requestFocus()
     }
 
-    val canSend = enabled && value.isNotEmpty()
+    val canSend = enabled && value.text.isNotEmpty()
     val sendInteraction = remember { MutableInteractionSource() }
     val sendPressed by sendInteraction.collectIsPressedAsState()
 
@@ -130,59 +135,62 @@ fun TerminalComposeBar(
                         .heightIn(min = COMPOSE_CONTROL_SIZE)
                         .padding(
                             start = AkaSpacing.md,
-                            end = if (value.isNotEmpty() || canUndoClear) AkaSpacing.xs else AkaSpacing.md,
+                            end = if (value.text.isNotEmpty() || canUndoClear) AkaSpacing.xs else AkaSpacing.md,
                             top = AkaSpacing.sm,
                             bottom = AkaSpacing.sm,
                         ),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { focused = it.isFocused }
-                            .onPreviewKeyEvent { event ->
-                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                when {
-                                    event.key == Key.Escape -> {
-                                        onClose()
-                                        true
+                    // A new field per draft: the field keeps an undo history of its own.
+                    key(draftKey) {
+                        BasicTextField(
+                            value = value,
+                            onValueChange = onValueChange,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { focused = it.isFocused }
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    when {
+                                        event.key == Key.Escape -> {
+                                            onClose()
+                                            true
+                                        }
+                                        event.isCtrlPressed && (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                                            if (canSend) onSend()
+                                            true
+                                        }
+                                        else -> false
                                     }
-                                    event.isCtrlPressed && (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
-                                        if (canSend) onSend()
-                                        true
-                                    }
-                                    else -> false
+                                },
+                            textStyle = CodeStyle.copy(color = inks.onChrome),
+                            cursorBrush = SolidColor(colors.secondary),
+                            minLines = 1,
+                            maxLines = 5,
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrect = false,
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.Default,
+                            ),
+                            decorationBox = { innerTextField ->
+                                if (value.text.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.terminal_compose_placeholder),
+                                        style = CodeStyle,
+                                        color = inks.onChromeMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
+                                innerTextField()
                             },
-                        textStyle = CodeStyle.copy(color = inks.onChrome),
-                        cursorBrush = SolidColor(colors.secondary),
-                        minLines = 1,
-                        maxLines = 5,
-                        keyboardOptions = KeyboardOptions(
-                            autoCorrect = false,
-                            keyboardType = KeyboardType.Text,
-                            imeAction = ImeAction.Default,
-                        ),
-                        decorationBox = { innerTextField ->
-                            if (value.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.terminal_compose_placeholder),
-                                    style = CodeStyle,
-                                    color = inks.onChromeMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            innerTextField()
-                        },
-                    )
+                        )
+                    }
                 }
 
                 when {
-                    value.isNotEmpty() -> {
+                    value.text.isNotEmpty() -> {
                         Box(
                             modifier = Modifier
                                 .size(COMPOSE_CONTROL_SIZE)

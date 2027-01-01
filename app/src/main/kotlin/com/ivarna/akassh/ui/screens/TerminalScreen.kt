@@ -114,6 +114,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
@@ -506,27 +508,28 @@ fun TerminalScreen(
                 if (composeOpen && active != null) {
                     // The text field needs its text at once, so it is mirrored in Compose state here.
                     val stored = active.composeDraft
-                    var draft by remember(stored) { mutableStateOf(stored.text) }
+                    var draft by remember(stored) { mutableStateOf(draftToContinue(stored.text)) }
                     var undoDraft by remember(stored) { mutableStateOf(stored.undo) }
-                    fun setDraft(text: String, undo: String?) {
-                        stored.text = text
+                    fun setDraft(value: TextFieldValue, undo: String?) {
+                        stored.text = value.text
                         stored.undo = undo
-                        draft = text
+                        draft = value
                         undoDraft = undo
                     }
                     fun send(pressEnter: Boolean) {
-                        if (sessionRegistry.sendComposedInput(active.id, draft, pressEnter)) {
+                        if (sessionRegistry.sendComposedInput(active.id, draft.text, pressEnter)) {
                             terminalViewRef?.scrollToBottom()
                             // To be had back: a connection that is about to break loses what it accepted.
-                            setDraft(text = "", undo = draft)
+                            setDraft(TextFieldValue(), undo = draft.text)
                         }
                     }
                     TerminalComposeBar(
+                        draftKey = stored,
                         value = draft,
-                        onValueChange = { setDraft(it, undo = if (it.isEmpty()) undoDraft else null) },
+                        onValueChange = { setDraft(it, undo = if (it.text.isEmpty()) undoDraft else null) },
                         canUndoClear = undoDraft != null,
-                        onClear = { if (draft.isNotEmpty()) setDraft(text = "", undo = draft) },
-                        onUndoClear = { undoDraft?.let { setDraft(it, undo = null) } },
+                        onClear = { if (draft.text.isNotEmpty()) setDraft(TextFieldValue(), undo = draft.text) },
+                        onUndoClear = { undoDraft?.let { setDraft(draftToContinue(it), undo = null) } },
                         onSend = { send(pressEnter = true) },
                         onInsert = { send(pressEnter = false) },
                         onClose = {
@@ -605,6 +608,9 @@ fun TerminalScreen(
         )
     }
 }
+
+/** [text] with the cursor at its end, where typing goes on. */
+private fun draftToContinue(text: String) = TextFieldValue(text, TextRange(text.length))
 
 /** What the view draws with. Both setters lay out the grid again, so they only run on a change. */
 private class AppliedTerminalStyle {
