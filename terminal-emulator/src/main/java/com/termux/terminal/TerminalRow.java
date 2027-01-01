@@ -26,6 +26,11 @@ public final class TerminalRow {
     private int mSpaceUsed;
     /** If this row has been line wrapped due to text output at the end of line. */
     boolean mLineWrap;
+    /**
+     * With {@link #mLineWrap}: the last cell holds one space only because the wide character after it did not fit
+     * there, so it is no part of the line's text.
+     */
+    boolean mLineWrapPadding;
     /** The style bits of each cell in the row. See {@link TextStyle}. */
     final long[] mStyle;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
@@ -84,6 +89,7 @@ public final class TerminalRow {
     public void copyInterval(TerminalRow line, int sourceX1, int sourceX2, int destinationX) {
         final int width = sourceX2 - sourceX1;
         if (width <= 0) return;
+        if (destinationX + width == mColumns) mLineWrapPadding = false;
 
         if (!mHasNonOneWidthOrSurrogateChars && !line.mHasNonOneWidthOrSurrogateChars) {
             if (this == line && sourceX1 == destinationX) return;
@@ -200,6 +206,7 @@ public final class TerminalRow {
         mSpaceUsed = mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
         mLineWrap = false;
+        mLineWrapPadding = false;
     }
 
     // https://github.com/steven676/Android-Terminal-Emulator/commit/9a47042620bec87617f0b4f5d50568535668fe26
@@ -214,6 +221,7 @@ public final class TerminalRow {
 
         mStyle[columnToSet] = style;
         if (newCodePointDisplayWidth == 2) mStyle[columnToSet + 1] = style;
+        if (columnToSet >= mColumns - Math.max(1, newCodePointDisplayWidth)) mLineWrapPadding = false;
 
         // Fast path when we don't have any chars with width != 1
         if (!mHasNonOneWidthOrSurrogateChars) {
@@ -276,6 +284,11 @@ public final class TerminalRow {
             mColumnStart[columnToSet + 1] = oldStartOfColumnIndex;
         }
         shiftColumnStarts(spanNextCol, delta);
+    }
+
+    /** If the row wraps and its last cell is padding, see {@link #mLineWrapPadding}. */
+    boolean endsInWrapPadding() {
+        return mLineWrap && mLineWrapPadding;
     }
 
     boolean isBlank() {

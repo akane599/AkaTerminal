@@ -2659,7 +2659,7 @@ public final class TerminalEmulator {
 
         if (autoWrap) {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {
-                mScreen.setLineWrap(mCursorRow);
+                mScreen.setLineWrap(mCursorRow, displayWidth == 2 && !mAboutToAutoWrap && mCursorCol == mColumns - 1);
                 mCursorCol = mLeftMargin;
                 if (mCursorRow == mBottomMargin - 1) {
                     scrollDownOneLine();

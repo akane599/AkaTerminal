@@ -235,6 +235,36 @@ public class TerminalBufferTest {
     }
 
     @Test
+    public void wideCharacterThatWrapsEarly_leavesNoSpaceInTheLine() {
+        String line = "\u4e2d\u6587\u5b57\u7b26\u6d4b\u8bd5\u884c";
+        TerminalEmulator e = emulator(11, 8);
+        // Before the wide characters: a space in the next to last column, one in the last.
+        feed(e, line + "\r\nabcdefghi \u4e2d\r\nabcdefghij \u4e2d\r\nhttp://a/b\u4e2dc");
+        assertEquals(line, rows(e, 0, 1));
+        assertEquals("abcdefghi \u4e2d", rows(e, 2, 3));
+        assertEquals("abcdefghij \u4e2d", rows(e, 4, 5));
+        assertEquals("http://a/b\u4e2dc", e.getScreen().getWordAtLocation(3, 6));
+        int[] offset = new int[1];
+        assertEquals("http://a/b\u4e2dc", e.getScreen().getWordAtLocation(2, 7, offset));
+        assertEquals(11, offset[0]);
+
+        // Moved with its rows, and kept by a reflow to either side.
+        feed(e, "\u001b[H\u001b[L");
+        assertEquals(line, rows(e, 1, 2));
+        e.resize(20, 8);
+        assertEquals(line, rows(e, 1, 1));
+        assertEquals("abcdefghi \u4e2d", rows(e, 2, 2));
+        e.resize(11, 8);
+        assertEquals(line, rows(e, 1, 2));
+        e.resize(13, 8);
+        assertEquals(line, rows(e, 1, 2));
+
+        // Writing the cell makes it part of the line.
+        feed(e, "\u001b[2;13Hx");
+        assertEquals("\u4e2d\u6587\u5b57\u7b26\u6d4b\u8bd5x\u884c", rows(e, 1, 2));
+    }
+
+    @Test
     public void wideCharacter_givesItsStyleToBothCells() {
         TerminalEmulator e = emulator(10, 3);
         // A narrow character over the first cell leaves the second one as a space.

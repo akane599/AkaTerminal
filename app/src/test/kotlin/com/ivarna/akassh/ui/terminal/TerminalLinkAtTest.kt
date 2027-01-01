@@ -92,6 +92,15 @@ class TerminalLinkAtTest {
     }
 
     @Test
+    fun wrappedUrlWhoseWideCharacterDidNotFitTheRow_opensWhole() {
+        // 19 cells, then a wide character, which goes on to the next row and leaves the last cell.
+        val url = "https://aka.dev/abc\u4e2dc"
+        feed("$url\r\n")
+        assertEquals(url, linkAt(3, 0))
+        assertEquals(url, linkAt(0, 1))
+    }
+
+    @Test
     fun urlBesideOtherWords_opensOnlyTheUrl() {
         feed("$ open $URL now\r\n")
         // The URL starts at column 7 of row 0 and ends at column 19 of row 1.

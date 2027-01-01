@@ -128,6 +128,8 @@ public final class TerminalBuffer {
             TerminalRow lineObject = mLines[externalToInternalRow(row)];
             int x1Index = lineObject.findStartOfColumn(x1);
             int x2Index = (x2 < mColumns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
+            // Not for the padding cell alone, which reads as the space it shows.
+            if (x2 == columns && x1 < columns - 1 && lineObject.endsInWrapPadding()) x2Index--;
             if (x2Index == x1Index && x2 < columns) {
                 // Selected the start of a wide character.
                 x2Index = lineObject.findStartOfColumn(x2 + 1);
@@ -197,7 +199,7 @@ public final class TerminalBuffer {
         int textOffset = 0;
         for (int row = y1; row < y; row++) {
             TerminalRow lineObject = mLines[externalToInternalRow(row)];
-            if (lineObject != null) textOffset += lineObject.getSpaceUsed();
+            if (lineObject != null) textOffset += lineObject.getSpaceUsed() - (lineObject.endsInWrapPadding() ? 1 : 0);
         }
         TerminalRow targetLine = mLines[externalToInternalRow(y)];
         if (targetLine == null) {
@@ -264,7 +266,18 @@ public final class TerminalBuffer {
     }
 
     public void setLineWrap(int row) {
-        mLines[externalToInternalRow(row)].mLineWrap = true;
+        setLineWrap(row, false);
+    }
+
+    /**
+     * @param beforeWideCharacter the line goes on with a wide character that did not fit in the last cell, which, if it
+     *                            is a space, is then no part of the line.
+     */
+    public void setLineWrap(int row, boolean beforeWideCharacter) {
+        TerminalRow line = mLines[externalToInternalRow(row)];
+        line.mLineWrap = true;
+        int lastCell = line.findStartOfColumn(mColumns - 1);
+        line.mLineWrapPadding = beforeWideCharacter && line.getSpaceUsed() == lastCell + 1 && line.mText[lastCell] == ' ';
     }
 
     public boolean getLineWrap(int row) {
@@ -328,6 +341,7 @@ public final class TerminalBuffer {
             final int oldScreenFirstRow = mScreenFirstRow;
             final int oldScreenRows = mScreenRows;
             final int oldTotalRows = mTotalRows;
+            final int oldColumns = mColumns;
             mTotalRows = newTotalRows;
             mScreenRows = newRows;
             mActiveTranscriptRows = mScreenFirstRow = 0;
@@ -379,6 +393,8 @@ public final class TerminalBuffer {
                 if (cursorAtThisRow || oldLine.mLineWrap) {
                     // Take the whole line, either because of cursor on it, or if line wrapping.
                     lastNonSpaceIndex = oldLine.getSpaceUsed();
+                    if (oldLine.endsInWrapPadding() && !(cursorAtThisRow && oldCursorColumn == oldColumns - 1))
+                        lastNonSpaceIndex--;
                     if (cursorAtThisRow) justToCursor = true;
                 } else {
                     for (int i = 0; i < oldLine.getSpaceUsed(); i++)
@@ -402,7 +418,7 @@ public final class TerminalBuffer {
                     // Line wrap as necessary:
                     if (currentOutputExternalColumn + displayWidth > mColumns) {
                         if (currentOutputExternalRow == mScreenRows - 1 && newCursorRow == 0) break reflow;
-                        setLineWrap(currentOutputExternalRow);
+                        setLineWrap(currentOutputExternalRow, currentOutputExternalColumn < mColumns);
                         if (currentOutputExternalRow == mScreenRows - 1) {
                             if (newCursorPlaced) newCursorRow--;
                             scrollDownOneLine(0, mScreenRows, currentStyle);
@@ -541,7 +557,10 @@ public final class TerminalBuffer {
             TerminalRow sourceRow = allocateFullLineIfNecessary(externalToInternalRow(sy + y2));
             TerminalRow destRow = allocateFullLineIfNecessary(externalToInternalRow(dy + y2));
             destRow.copyInterval(sourceRow, sx, sx + w, dx);
-            if (w == mColumns) destRow.mLineWrap = sourceRow.mLineWrap;
+            if (w == mColumns) {
+                destRow.mLineWrap = sourceRow.mLineWrap;
+                destRow.mLineWrapPadding = sourceRow.mLineWrapPadding;
+            }
         }
         if (w == mColumns && sy != dy) {
             mCutRowRest = null;
