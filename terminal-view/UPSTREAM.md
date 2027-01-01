@@ -3,8 +3,8 @@
 This Android library module vendors the Java terminal view widget from Termux
 (`terminal-view`) alongside `:terminal-emulator`, eliminating the mutable
 third-party JitPack dependency for stronger supply-chain integrity and F-Droid
-build reproducibility. Most files are verbatim; the three under *Local AkaSSH
-Patches* are not and must be merged by hand when syncing.
+build reproducibility. The files under *Local AkaSSH Patches* are not verbatim and
+must be merged by hand when syncing; the rest are.
 
 ## Upstream Base
 
@@ -58,6 +58,6 @@ Patches* are not and must be merged by hand when syncing.
 | Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |
 | Accessibility | The spoken text follows a screen reader turned on later and a scroll into the history | `view-12` (2027-01-01) |
 
-Tests for these are in `:app` (`TerminalScrollRobolectricTest`, `TerminalSelectLineRobolectricTest`, `TerminalImeRobolectricTest`), as this module has none of its own.
+Tests for these are in `:app` (`TerminalScrollRobolectricTest`, `TerminalSelectLineRobolectricTest`, `TerminalImeRobolectricTest`, `TerminalDefaultColorsTest`), as this module has none of its own.
 
 To sync, follow the steps in [`:terminal-emulator`](../terminal-emulator/UPSTREAM.md#re-syncing-with-future-upstream-releases), for both modules at once.
