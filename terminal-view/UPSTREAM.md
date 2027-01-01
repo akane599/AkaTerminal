@@ -48,6 +48,7 @@ Patches* are not and must be merged by hand when syncing.
 | Drawing | `onDraw` stays inside the rows that exist after a resize or buffer switch; no cursor-blink redraw during a DECSET 2026 block | `BUG-006` |
 | Scrolling | 3 rows per wheel tick with mouse tracking; `postOnAnimation` flings in pixels with a cloned `MotionEvent`, also in the alternate buffer; the touch that stops a fling is not a tap, also where a view on top gets it (`stopFling()`); a tap after a cancelled swipe is | `BUG-009`, `BUG-031`, `BUG-023` |
 | Selection | Ends on a change of the session or grid and when its text is gone | `BUG-019`, `BUG-022` |
+| Mouse | A wheel report is sent where the pointer is, not where the first wheel turn was | `view-6` (2027-01-01) |
 | Mouse | What a mouse gesture does is decided once on its press: a middle click pastes and a right click opens the menu with nothing sent to the program; only a primary-button drag is reported, with every move once and no fling, long-press selection or stray release; a button-less touchpad scroll scrolls | `view-2`, `view-4`, `view-9`, `view-13` (2027-01-01) |
 | Selection | `getCursorX`/`getCursorY` take the cell edge nearest to a handle, also in scrollback | `view-1` (2027-01-01) |
 | Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |

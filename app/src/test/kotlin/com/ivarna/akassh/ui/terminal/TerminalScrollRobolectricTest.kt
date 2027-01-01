@@ -457,6 +457,17 @@ class TerminalScrollRobolectricTest {
         assertEquals(0, sentCount(view, "\u001b[<0;"))
     }
 
+    @Test
+    fun wheelReports_followThePointer() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+
+        wheel(view, 50f, 50f)
+        wheel(view, 300f, 400f)
+
+        assertEquals(3, sentCount(view, "\u001b[<65;5;3M"))
+        assertEquals(3, sentCount(view, "\u001b[<65;26;17M"))
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */
@@ -550,6 +561,26 @@ class TerminalScrollRobolectricTest {
         }
         send(MotionEvent.ACTION_POINTER_UP or second, 150f, 330f)
         send(MotionEvent.ACTION_UP, 150f)
+    }
+
+    private fun wheel(view: TerminalView, x: Float, y: Float, vertical: Float = -1f, horizontal: Float = 0f) {
+        val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
+        val position = MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            setAxisValue(MotionEvent.AXIS_VSCROLL, vertical)
+            setAxisValue(MotionEvent.AXIS_HSCROLL, horizontal)
+        }
+        // Android gives a wheel event the time of the last button press, 0 before any.
+        val event = MotionEvent.obtain(
+            0L, SystemClock.uptimeMillis(), MotionEvent.ACTION_SCROLL, 1, arrayOf(pointer), arrayOf(position),
+            0, 0, 1f, 1f, 1, 0, InputDevice.SOURCE_MOUSE, 0,
+        )
+        try {
+            view.dispatchGenericMotionEvent(event)
+        } finally {
+            event.recycle()
+        }
     }
 
     private fun middleButton(view: TerminalView, action: Int, y: Float) =
