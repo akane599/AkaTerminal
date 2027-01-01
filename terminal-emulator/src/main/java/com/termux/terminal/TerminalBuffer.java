@@ -546,7 +546,7 @@ public final class TerminalBuffer {
     }
 
     /** Clear the wrap flag of a row, which may be in the transcript or, then without effect, above its start. */
-    private void endLineAt(int row) {
+    void endLineAt(int row) {
         if (row >= -mActiveTranscriptRows) allocateFullLineIfNecessary(externalToInternalRow(row)).mLineWrap = false;
     }
 

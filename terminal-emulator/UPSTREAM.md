@@ -119,6 +119,7 @@ Its IDs start again from 001 and are unrelated to those above.
 | `BUG-028` | `TerminalEmulator.java` | Keeps characters that the platform's Unicode tables don't know. |
 | `BUG-029` | `TerminalEmulator.java` | Reads the colour behind the colour-space slot in `SGR 38:2::R:G:B`. |
 | `ARCH-002` | `TerminalBuffer.java`, `TerminalEmulator.java` | One reader of visible text, see above. |
+| `fix-regressions-2` | `TerminalEmulator.java`, `TerminalBuffer.java` | Clearing the screen (ED 2) ends a line that starts in the transcript, so that the new first row isn't joined to it. |
 
 ## Re-Syncing with Future Upstream Releases
 

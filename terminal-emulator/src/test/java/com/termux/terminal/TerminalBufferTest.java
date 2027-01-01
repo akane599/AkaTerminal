@@ -241,6 +241,17 @@ public class TerminalBufferTest {
     }
 
     @Test
+    public void clearScreen_endsTheLineThatStartsInTheTranscript() {
+        TerminalEmulator e = emulator(10, 3);
+        feed(e, "abcdefghijKLM\r\nb\r\nc\u001b[H\u001b[2J$ ls");
+        assertEquals("abcdefghij\n$ ls", e.getScreen().getTranscriptText());
+        e.resize(20, 3);
+        assertEquals("abcdefghij\n$ ls", e.getScreen().getTranscriptText());
+        // The line from the transcript is back on the screen, above the prompt.
+        assertCursor(e, 1, 4);
+    }
+
+    @Test
     public void lineFeedBelowFixedRows_doesNotGlueRows() {
         String[][] screenAndText = {
             // The row that leaves the region was wrapped, now a fixed row follows it.
