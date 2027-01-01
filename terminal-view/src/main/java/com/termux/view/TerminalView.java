@@ -1176,12 +1176,14 @@ public final class TerminalView extends View {
         return mEmulator.getScreen().getVisibleRows(mTopRow, mTopRow + mEmulator.mRows, false);
     }
 
+    /** The column whose left edge is nearest to {@code x}, as a selection handle points between cells. */
     public int getCursorX(float x) {
-        return (int) (x / mRenderer.mFontWidth);
+        return Math.round(x / mRenderer.mFontWidth);
     }
 
+    /** The row whose bottom edge is nearest to {@code y}, where a selection handle hangs. */
     public int getCursorY(float y) {
-        return (int) (((y - 40) / mRenderer.mFontLineSpacing) + mTopRow);
+        return (int) Math.floor((y - mRenderer.mFontLineSpacing / 2f) / mRenderer.mFontLineSpacing) + mTopRow;
     }
 
     public int getPointX(int cx) {

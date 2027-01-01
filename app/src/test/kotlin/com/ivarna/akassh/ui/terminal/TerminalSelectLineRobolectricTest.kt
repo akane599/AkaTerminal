@@ -3,6 +3,7 @@ package com.ivarna.akassh.ui.terminal
 import android.app.Activity
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.ivarna.akassh.AppRuntimeResetRule
@@ -254,7 +255,47 @@ class TerminalSelectLineRobolectricTest {
         assertFalse(view.isSelectingText)
     }
 
+    @Test
+    fun grabbingAHandle_leavesTheSelectionAsItIs() {
+        for (topRow in listOf(0, -10)) {
+            val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+            view.onScreenUpdated()
+            view.topRow = topRow
+            val controller = startSelectionAtRow(view, row = 2, col = 1)
+            val text = controller.selectedText
+            val before = IntArray(4).also(controller::getSelectors).toList()
+
+            for (start in listOf(true, false)) {
+                repeat(3) { dragHandle(controller, start, dx = 1f, dy = 1f) }
+            }
+
+            assertEquals("topRow $topRow", before, IntArray(4).also(controller::getSelectors).toList())
+            assertEquals(text, controller.selectedText)
+        }
+    }
+
     private fun lines(prefix: String) = (1..30).joinToString("") { "$prefix-$it\r\n" }
+
+    /** Puts a finger on a selection handle, moves it by the given pixels and lifts it. */
+    private fun dragHandle(controller: TextSelectionCursorController, start: Boolean, dx: Float, dy: Float) {
+        val handle = TextSelectionCursorController::class.java
+            .getDeclaredField(if (start) "mStartHandle" else "mEndHandle")
+            .apply { isAccessible = true }
+            .get(controller) as View
+        val now = SystemClock.uptimeMillis()
+        for ((action, x, y) in listOf(
+            Triple(MotionEvent.ACTION_DOWN, 0f, 0f),
+            Triple(MotionEvent.ACTION_MOVE, dx, dy),
+            Triple(MotionEvent.ACTION_UP, dx, dy),
+        )) {
+            val event = MotionEvent.obtain(now, now, action, x, y, 0)
+            try {
+                handle.onTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+    }
 
     private fun append(view: TerminalView, text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)

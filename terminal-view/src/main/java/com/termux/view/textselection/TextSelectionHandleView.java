@@ -36,7 +36,6 @@ public class TextSelectionHandleView extends View {
     private float mTouchToWindowOffsetY;
     private float mHotspotX;
     private float mHotspotY;
-    private float mTouchOffsetY;
     private int mLastParentX;
     private int mLastParentY;
 
@@ -100,7 +99,6 @@ public class TextSelectionHandleView extends View {
         mHandleHeight = mHandleDrawable.getIntrinsicHeight();
 
         mHandleWidth = handleWidth;
-        mTouchOffsetY = -mHandleHeight * 0.3f;
         mHotspotY = 0;
         invalidate();
     }
@@ -300,7 +298,7 @@ public class TextSelectionHandleView extends View {
                 final float rawY = event.getRawY();
 
                 final float newPosX = rawX - mTouchToWindowOffsetX + mHotspotX;
-                final float newPosY = rawY - mTouchToWindowOffsetY + mHotspotY + mTouchOffsetY;
+                final float newPosY = rawY - mTouchToWindowOffsetY + mHotspotY;
 
                 mCursorController.updatePosition(this, Math.round(newPosX), Math.round(newPosY));
                 break;

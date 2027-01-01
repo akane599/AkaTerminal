@@ -22,7 +22,6 @@ Patches* are not and must be merged by hand when syncing.
 - `src/main/java/com/termux/view/TerminalRenderer.java`
 - `src/main/java/com/termux/view/TerminalViewClient.java`
 - `src/main/java/com/termux/view/textselection/CursorController.java`
-- `src/main/java/com/termux/view/textselection/TextSelectionHandleView.java`
 - `src/main/res/drawable/text_select_handle_left_material.xml`
 - `src/main/res/drawable/text_select_handle_right_material.xml`
 
@@ -37,6 +36,8 @@ Patches* are not and must be merged by hand when syncing.
   - `ACTION_SELECT_LINE` / `selectLine()` expands a selection to the whole soft-wrapped line without leaving selection mode.
   - The toolbar's Paste goes through `TerminalView.pasteFromClipboard()`.
   - A forced end takes effect at once; upstream ignores every end within 300 ms of the long press.
+  - The end handle maps back to the column before it, so grabbing a handle moves nothing (`view-1`, audit 2027-01-01).
+- **`src/main/java/com/termux/view/textselection/TextSelectionHandleView.java`**: no fixed touch offset below the finger, which moved a grabbed handle up a row (`view-1`).
 - **`src/main/java/com/termux/view/TerminalView.java`**:
 
 | Area | Patch | Audit ID (2026-12-30, second audit) |
@@ -46,6 +47,7 @@ Patches* are not and must be merged by hand when syncing.
 | Drawing | `onDraw` stays inside the rows that exist after a resize or buffer switch; no cursor-blink redraw during a DECSET 2026 block | `BUG-006` |
 | Scrolling | 3 rows per wheel tick with mouse tracking; `postOnAnimation` flings in pixels with a cloned `MotionEvent`, also in the alternate buffer; the touch that stops a fling is not a tap, also where a view on top gets it (`stopFling()`); a tap after a cancelled swipe is | `BUG-009`, `BUG-031`, `BUG-023` |
 | Selection | Ends on a change of the session or grid and when its text is gone | `BUG-019`, `BUG-022` |
+| Selection | `getCursorX`/`getCursorY` take the cell edge nearest to a handle, also in scrollback | `view-1` (2027-01-01) |
 | Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |
 
 Tests for these are in `:app` (`TerminalScrollRobolectricTest`, `TerminalSelectLineRobolectricTest`, `TerminalImeRobolectricTest`), as this module has none of its own.
