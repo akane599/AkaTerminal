@@ -392,6 +392,61 @@ class TerminalScrollRobolectricTest {
         assertEquals(0, view.topRow)
     }
 
+    @Test
+    fun touchpadTwoFingerScroll_isAWheelNotADrag() {
+        val view = createViewInWindow("\u001b[?1002h\u001b[?1006h")
+
+        // Android 14+ sends it as a mouse with no button pressed.
+        touch(view, MotionEvent.ACTION_DOWN, 100f, InputDevice.SOURCE_MOUSE)
+        for (i in 1..6) touch(view, MotionEvent.ACTION_MOVE, 100f + i * 24f, InputDevice.SOURCE_MOUSE)
+        touch(view, MotionEvent.ACTION_UP, 244f, InputDevice.SOURCE_MOUSE)
+
+        assertEquals("button reports", 0, sentCount(view, "\u001b[<0;") + sentCount(view, "\u001b[<32;"))
+        assertTrue("wheel reports", sentCount(view, "\u001b[<64;") > 0)
+    }
+
+    @Test
+    fun releasingAMovingMouseDrag_sendsNoWheel_andEachMoveOnce() {
+        val view = createViewInWindow("\u001b[?1002h\u001b[?1006h")
+
+        mouse(view, MotionEvent.ACTION_DOWN, 100f)
+        for (i in 1..6) {
+            ShadowLooper.idleMainLooper(10, TimeUnit.MILLISECONDS)
+            mouse(view, MotionEvent.ACTION_MOVE, 100f + i * 40f)
+        }
+        ShadowLooper.idleMainLooper(5, TimeUnit.MILLISECONDS)
+        mouse(view, MotionEvent.ACTION_UP, 340f)
+        idle(600)
+
+        assertEquals("wheel reports", 0, sentCount(view, "\u001b[<64;") + sentCount(view, "\u001b[<65;"))
+        assertEquals("drag reports", 6, sentCount(view, "\u001b[<32;"))
+    }
+
+    @Test
+    fun mouseButtonHeldStill_staysADragForTheProgram() {
+        val view = createViewInWindow("\u001b[?1002h\u001b[?1006h")
+
+        mouse(view, MotionEvent.ACTION_DOWN, 100f)
+        idle(800) // past the long-press timeout
+        for (i in 1..3) mouse(view, MotionEvent.ACTION_MOVE, 100f + i * 24f)
+        mouse(view, MotionEvent.ACTION_UP, 172f)
+
+        assertFalse("a local selection started", view.isSelectingText)
+        assertEquals("drag reports", 3, sentCount(view, "\u001b[<32;"))
+        assertEquals("press and release", 2, sentCount(view, "\u001b[<0;"))
+    }
+
+    @Test
+    fun rightClick_sendsNothingToTheProgram() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+
+        touch(view, MotionEvent.ACTION_DOWN, 100f, InputDevice.SOURCE_MOUSE, MotionEvent.BUTTON_SECONDARY)
+        touch(view, MotionEvent.ACTION_UP, 100f, InputDevice.SOURCE_MOUSE)
+        idle(600)
+
+        assertEquals(0, sentCount(view, "\u001b[<"))
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */
@@ -453,6 +508,10 @@ class TerminalScrollRobolectricTest {
         idle(32)
         touch(view, MotionEvent.ACTION_UP, 100f)
     }
+
+    private fun mouse(view: TerminalView, action: Int, y: Float) = touch(
+        view, action, y, InputDevice.SOURCE_MOUSE, if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_PRIMARY,
+    )
 
     private fun middleButton(view: TerminalView, action: Int, y: Float) =
         touch(view, action, y, InputDevice.SOURCE_MOUSE, if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_TERTIARY)

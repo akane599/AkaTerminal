@@ -90,8 +90,16 @@ public final class TerminalView extends View {
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
 
-    /** Whether the current gesture started as a middle click, which pastes and is nothing else. */
-    private boolean mMiddleClickGesture;
+    /** What the current gesture does as a mouse gesture, decided once on its ACTION_DOWN. */
+    private int mMouseGesture;
+    /** A touch, or a mouse with no button pressed, such as a touchpad's two-finger scroll. */
+    private static final int MOUSE_GESTURE_NONE = 0;
+    /** A middle click, which pastes and is nothing else. */
+    private static final int MOUSE_GESTURE_PASTE = 1;
+    /** A right click, which opens the menu and is nothing else. */
+    private static final int MOUSE_GESTURE_MENU = 2;
+    /** A press of the primary button that the program tracking the mouse gets, with every move and the release. */
+    private static final int MOUSE_GESTURE_REPORTED = 3;
 
     final Scroller mScroller;
     private Runnable mFlingRunnable;
@@ -159,7 +167,7 @@ public final class TerminalView extends View {
                 boolean wasAbortedFling = abortedFlingOnDown;
                 abortedFlingOnDown = false;
                 if (mEmulator != null && mEmulator.isMouseTrackingActive()
-                    && !event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    && mMouseGesture != MOUSE_GESTURE_REPORTED
                     && !isSelectingText() && !scrolledWithFinger && !wasAbortedFling) {
                     // Quick event processing when mouse tracking is active - do not wait for check of double tapping
                     // for zooming.
@@ -187,21 +195,15 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onScroll(MotionEvent e, float distanceX, float distanceY) {
-                if (mEmulator == null || mRenderer == null) return true;
-                if (mEmulator.isMouseTrackingActive() && e.isFromSource(InputDevice.SOURCE_MOUSE)) {
-                    // If moving with mouse pointer while pressing button, report that instead of scroll.
-                    // This means that we never report moving with button press-events for touch input,
-                    // since we cannot just start sending these events without a starting press event,
-                    // which we do not do for touch input, only mouse in onTouchEvent().
-                    sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
-                } else {
-                    scrolledWithFinger = true;
-                    int stepPx = scrollStepPixels(mEmulator.isMouseTrackingActive());
-                    distanceY += mScrollRemainder;
-                    int deltaSteps = (int) (distanceY / stepPx);
-                    mScrollRemainder = distanceY - deltaSteps * stepPx;
-                    if (deltaSteps != 0) doScroll(e, deltaSteps);
-                }
+                // onTouchEvent() has reported the move of a reported drag. Touch input never reports moves, since no
+                // press was sent for it.
+                if (mEmulator == null || mRenderer == null || mMouseGesture == MOUSE_GESTURE_REPORTED) return true;
+                scrolledWithFinger = true;
+                int stepPx = scrollStepPixels(mEmulator.isMouseTrackingActive());
+                distanceY += mScrollRemainder;
+                int deltaSteps = (int) (distanceY / stepPx);
+                mScrollRemainder = distanceY - deltaSteps * stepPx;
+                if (deltaSteps != 0) doScroll(e, deltaSteps);
                 return true;
             }
 
@@ -215,7 +217,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onFling(final MotionEvent e2, float velocityX, float velocityY) {
-                if (mEmulator == null || mRenderer == null) return true;
+                if (mEmulator == null || mRenderer == null || mMouseGesture == MOUSE_GESTURE_REPORTED) return true;
                 // Cancel any prior fling so rapid consecutive flicks chain smoothly.
                 abortFling();
 
@@ -302,7 +304,7 @@ public final class TerminalView extends View {
 
             @Override
             public void onLongPress(MotionEvent event) {
-                if (mGestureRecognizer.isInProgress()) return;
+                if (mGestureRecognizer.isInProgress() || mMouseGesture == MOUSE_GESTURE_REPORTED) return;
                 if (mClient.onLongPress(event)) return;
                 if (!isSelectingText()) {
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -749,39 +751,44 @@ public final class TerminalView extends View {
     public boolean onTouchEvent(MotionEvent event) {
         if (mEmulator == null) return true;
         final int action = event.getAction();
-        if (action == MotionEvent.ACTION_DOWN) {
-            mMiddleClickGesture = !isSelectingText() && event.isFromSource(InputDevice.SOURCE_MOUSE)
-                && event.isButtonPressed(MotionEvent.BUTTON_TERTIARY) && !event.isButtonPressed(MotionEvent.BUTTON_SECONDARY);
-        }
+        if (action == MotionEvent.ACTION_DOWN) mMouseGesture = mouseGestureOf(event);
 
-        if (mMiddleClickGesture) {
-            // One paste per click, however many events follow. The rest must not reach the gesture recognizer, which
+        if (mMouseGesture == MOUSE_GESTURE_PASTE || mMouseGesture == MOUSE_GESTURE_MENU) {
+            // One action per click, however many events follow. The rest must not reach the gesture recognizer, which
             // would see a release without a press.
-            if (action == MotionEvent.ACTION_DOWN) pasteFromClipboard();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (mMouseGesture == MOUSE_GESTURE_PASTE) pasteFromClipboard();
+                else showContextMenu();
+            }
             return true;
         } else if (isSelectingText()) {
             updateFloatingToolbarVisibility(event);
             mGestureRecognizer.onTouchEvent(event);
             return true;
-        } else if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            if (event.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) {
-                if (action == MotionEvent.ACTION_DOWN) showContextMenu();
-                return true;
-            } else if (mEmulator.isMouseTrackingActive()) { // BUTTON_PRIMARY.
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                    case MotionEvent.ACTION_UP:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, event.getAction() == MotionEvent.ACTION_DOWN);
-                        break;
-                    case MotionEvent.ACTION_MOVE:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
-                        break;
-                }
+        } else if (mMouseGesture == MOUSE_GESTURE_REPORTED) {
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                case MotionEvent.ACTION_UP:
+                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, action == MotionEvent.ACTION_DOWN);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
+                    break;
             }
         }
 
         mGestureRecognizer.onTouchEvent(event);
         return true;
+    }
+
+    private int mouseGestureOf(MotionEvent down) {
+        if (isSelectingText() || !down.isFromSource(InputDevice.SOURCE_MOUSE)) return MOUSE_GESTURE_NONE;
+        if (down.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) return MOUSE_GESTURE_MENU;
+        if (down.isButtonPressed(MotionEvent.BUTTON_TERTIARY)) return MOUSE_GESTURE_PASTE;
+        if (down.isButtonPressed(MotionEvent.BUTTON_PRIMARY) && mEmulator.isMouseTrackingActive()) {
+            return MOUSE_GESTURE_REPORTED;
+        }
+        return MOUSE_GESTURE_NONE;
     }
 
     @Override
