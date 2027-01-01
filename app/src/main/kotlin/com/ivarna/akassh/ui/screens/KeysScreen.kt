@@ -387,7 +387,7 @@ private fun ImportKeyDialog(onUpsertKey: suspend (SshKeyRecord) -> Unit, onDismi
                 keyError = null
             },
             error = keyError,
-            hint = "OpenSSH, PEM or PuTTY, starting with its BEGIN line",
+            hint = "OpenSSH, PEM or PuTTY. Paste the whole file.",
             enabled = !isBusy,
             mono = true,
             minLines = 4,
