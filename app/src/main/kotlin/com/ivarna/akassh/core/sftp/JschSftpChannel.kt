@@ -9,6 +9,9 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * SFTP over JSch. Doesn't close [lease].
@@ -16,14 +19,19 @@ import java.io.OutputStream
  * JSch matches replies to requests by their order alone. Once something goes wrong halfway, the next
  * operation would read the replies of the last one (or wait forever for one that has come already),
  * so the channel is replaced then.
+ *
+ * JSch also sends on a channel it has closed already, and sshd ends the whole connection over that. So
+ * every call into JSch holds [inUse], and none starts once the channel is closed.
  */
 internal class JschSftpChannel(
     private val lease: SshSessionLease,
     private val connectTimeoutMs: Int,
+    private val closeWaitMs: Long = CLOSE_WAIT_MS,
 ) : SftpChannelApi {
 
     @Volatile private var channel: ChannelSftp? = null
     @Volatile private var isClosed = false
+    private val inUse = ReentrantLock()
 
     internal val activeChannel: ChannelSftp? get() = channel
 
@@ -43,9 +51,9 @@ internal class JschSftpChannel(
     // Doesn't know wildcards.
     override fun realpath(path: String): String = call(path) { it.realpath(path) }
 
-    override fun openRead(path: String): InputStream = GuardedInput(call(path) { it.get(literal(path)) })
+    override fun openRead(path: String): InputStream = call(path) { GuardedInput(it, it.get(literal(path))) }
 
-    override fun openWrite(path: String): OutputStream = GuardedOutput(call(path) { it.put(literal(path)) })
+    override fun openWrite(path: String): OutputStream = call(path) { GuardedOutput(it, it.put(literal(path))) }
 
     // Doesn't know wildcards.
     override fun mkdir(path: String) = call(path) { it.mkdir(path) }
@@ -65,9 +73,17 @@ internal class JschSftpChannel(
 
     override fun rmdir(path: String) = call(path) { it.rmdir(literal(path)) }
 
+    /** Blocks for a moment while another thread is in a call. */
     override fun close() {
         isClosed = true
-        discard()
+        // A call that takes longer waits for the server, and has sent what it had to. Only the disconnect
+        // ends it, on a dead connection.
+        val isIdle = inUse.tryLock(closeWaitMs, TimeUnit.MILLISECONDS)
+        try {
+            discard()
+        } finally {
+            if (isIdle) inUse.unlock()
+        }
     }
 
     private fun connected(): ChannelSftp {
@@ -103,13 +119,20 @@ internal class JschSftpChannel(
         current?.disconnect()
     }
 
-    private inline fun <T> call(path: String, operation: (ChannelSftp) -> T): T {
+    private inline fun <T> call(path: String, operation: (ChannelSftp) -> T): T = inUse.withLock {
         val sftp = connected()
         try {
-            return operation(sftp)
+            operation(sftp)
         } catch (e: SftpException) {
             throw handleSftpException(path, e)
         }
+    }
+
+    /** For the streams of [sftp], which end with it. */
+    private inline fun <T> streaming(sftp: ChannelSftp, operation: () -> T): T = inUse.withLock {
+        if (isClosed) throw IOException("The SFTP session is closed")
+        if (!sftp.isConnected) throw IOException("The SFTP channel was closed")
+        operation()
     }
 
     internal fun handleSftpException(path: String, e: SftpException): IOException {
@@ -144,29 +167,33 @@ internal class JschSftpChannel(
         }
     }
 
-    private inner class GuardedInput(private val stream: InputStream) : InputStream() {
+    private inner class GuardedInput(private val sftp: ChannelSftp, private val stream: InputStream) : InputStream() {
         private val guard = StreamGuard(::discard)
 
-        override fun read(): Int = guard.run { stream.read() }
+        override fun read(): Int = guard.run { streaming(sftp) { stream.read() } }
 
-        override fun read(b: ByteArray, off: Int, len: Int): Int = guard.run { stream.read(b, off, len) }
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            guard.run { streaming(sftp) { stream.read(b, off, len) } }
 
-        override fun close() = guard.close { stream.close() }
+        override fun close() = guard.close { streaming(sftp) { stream.close() } }
     }
 
-    private inner class GuardedOutput(private val stream: OutputStream) : OutputStream() {
+    private inner class GuardedOutput(private val sftp: ChannelSftp, private val stream: OutputStream) : OutputStream() {
         private val guard = StreamGuard(::discard)
 
-        override fun write(b: Int) = guard.run { stream.write(b) }
+        override fun write(b: Int) = guard.run { streaming(sftp) { stream.write(b) } }
 
-        override fun write(b: ByteArray, off: Int, len: Int) = guard.run { stream.write(b, off, len) }
+        override fun write(b: ByteArray, off: Int, len: Int) =
+            guard.run { streaming(sftp) { stream.write(b, off, len) } }
 
-        override fun close() = guard.close { stream.close() }
+        override fun close() = guard.close { streaming(sftp) { stream.close() } }
     }
 
     internal companion object {
         /** JSch takes paths for patterns: without this, deleting a file named `*` would empty its directory. */
         fun literal(path: String): String = path.replace(WILDCARDS) { "\\" + it.value }
+
+        private const val CLOSE_WAIT_MS = 1_000L
 
         /** 07777 */
         const val MODE_BITS = 0xfff

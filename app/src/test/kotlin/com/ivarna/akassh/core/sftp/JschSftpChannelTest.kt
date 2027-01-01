@@ -23,7 +23,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Vector
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class JschSftpChannelTest {
 
@@ -167,6 +170,61 @@ class JschSftpChannelTest {
         assertTrue(after is IOException)
         assertEquals(2, openChannelCalls.get())
         assertEquals(2, connectCalls.get())
+    }
+
+    @Test
+    fun closeDuringRead_disconnectsOnlyOnceTheReadIsOver() {
+        val stub = StubChannelSftp(AtomicInteger(0))
+        val sftp = JschSftpChannel(RecordingSftpLease(AtomicInteger(0)) { stub }, 5_000, closeWaitMs = 10_000)
+        val reading = CountDownLatch(1)
+        val finishRead = CountDownLatch(1)
+        var wasConnected = false
+        stub.inputToReturn = object : InputStream() {
+            override fun read(): Int {
+                reading.countDown()
+                assertTrue(finishRead.await(5, TimeUnit.SECONDS))
+                wasConnected = stub.isConnected
+                return 1
+            }
+        }
+        val input = sftp.openRead("/remote/file")
+        val reader = thread { input.read() }
+        assertTrue(reading.await(5, TimeUnit.SECONDS))
+
+        val closer = thread { sftp.close() }
+        awaitBlockedOrDone(closer)
+        finishRead.countDown()
+        reader.join(5_000)
+        closer.join(5_000)
+
+        assertTrue("The channel was closed while a read could still send", wasConnected)
+        assertFalse(stub.isConnected)
+        assertEquals("The SFTP session is closed", runCatching { input.read() }.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun closeDuringAStuckRead_disconnectsAfterAShortWait() {
+        val stub = StubChannelSftp(AtomicInteger(0))
+        val sftp = JschSftpChannel(RecordingSftpLease(AtomicInteger(0)) { stub }, 5_000, closeWaitMs = 20)
+        val reading = CountDownLatch(1)
+        stub.inputToReturn = object : InputStream() {
+            override fun read(): Int {
+                reading.countDown()
+                // Like JSch's pipe: only the disconnect ends it.
+                assertTrue(stub.disconnected.await(5, TimeUnit.SECONDS))
+                throw IOException("Pipe closed")
+            }
+        }
+        val input = sftp.openRead("/remote/file")
+        var failure: Throwable? = null
+        val reader = thread { failure = runCatching { input.read() }.exceptionOrNull() }
+        assertTrue(reading.await(5, TimeUnit.SECONDS))
+
+        sftp.close()
+        reader.join(5_000)
+
+        assertFalse(stub.isConnected)
+        assertEquals("Pipe closed", failure?.message)
     }
 
     @Test
@@ -330,6 +388,14 @@ class JschSftpChannelTest {
         assertNull("Failed write on GuardedOutput must discard channel", sftp.activeChannel)
     }
 
+    private fun awaitBlockedOrDone(thread: Thread) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (thread.state != Thread.State.TIMED_WAITING && thread.isAlive) {
+            check(System.nanoTime() < end) { "Waited too long" }
+            Thread.onSpinWait()
+        }
+    }
+
     private fun attrsWithMode(
         rawPermissions: Int,
         size: Long? = null,
@@ -357,6 +423,7 @@ class JschSftpChannelTest {
         @Volatile
         private var connectedFlag = false
         val recordedOps = mutableListOf<String>()
+        val disconnected = CountDownLatch(1)
         var chgrpError: SftpException? = null
         var inputToReturn: InputStream = ByteArrayInputStream(ByteArray(0))
         var outputToReturn: OutputStream = ByteArrayOutputStream()
@@ -371,6 +438,7 @@ class JschSftpChannelTest {
 
         override fun disconnect() {
             connectedFlag = false
+            disconnected.countDown()
         }
 
         override fun pwd(): String = "/remote"

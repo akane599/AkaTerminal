@@ -53,6 +53,7 @@ class JschSftpChannelIntegrationTest {
     private lateinit var manager: SshConnectionManager
     private lateinit var profile: HostProfile
     private lateinit var lookup: HostLookup
+    private lateinit var sshdLog: File
 
     @Before
     fun startServer() {
@@ -76,11 +77,12 @@ class JschSftpChannelIntegrationTest {
                 PidFile none
                 StrictModes no
                 UsePAM no
+                LogLevel DEBUG1
                 Subsystem sftp $SFTP_SERVER
                 """.trimIndent() + "\n",
             )
         }
-        val sshdLog = temp.newFile("sshd.log")
+        sshdLog = temp.newFile("sshd.log")
         server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
             .redirectErrorStream(true)
             .redirectOutput(sshdLog)
@@ -317,6 +319,49 @@ class JschSftpChannelIntegrationTest {
             lease.close()
         }
     }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun writingAfterClose_failsWithoutEndingTheConnection() = runBlocking {
+        val file = temp.newFile("upload.bin")
+        val lease = manager.acquire(profile, lookup, FakeInteraction())
+        try {
+            val channel = JschSftpChannel(lease, 5_000)
+            val output = channel.openWrite(file.path)
+            output.write(ByteArray(64 * 1024))
+            channel.close()
+            awaitChannelFreed()
+
+            val failure = runCatching { output.write(ByteArray(64 * 1024)) }.exceptionOrNull()
+
+            // sshd ends the whole connection over data for a channel that is gone.
+            JschSftpChannel(lease, 5_000).use { assertTrue(it.pwd().startsWith("/")) }
+            assertEquals("The SFTP session is closed", failure?.message)
+        } finally {
+            lease.close()
+        }
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun closingADownloadAfterClose_doesNotEndTheConnection() = runBlocking {
+        val file = temp.newFile("download.bin").apply { writeBytes(ByteArray(2 * 1024 * 1024)) }
+        val lease = manager.acquire(profile, lookup, FakeInteraction())
+        try {
+            val channel = JschSftpChannel(lease, 5_000)
+            val input = channel.openRead(file.path)
+            assertTrue(input.read(ByteArray(64 * 1024)) > 0)
+            channel.close()
+            awaitChannelFreed()
+
+            val failure = runCatching { input.close() }.exceptionOrNull()
+
+            JschSftpChannel(lease, 5_000).use { assertTrue(it.pwd().startsWith("/")) }
+            assertEquals("The SFTP session is closed", failure?.message)
+        } finally {
+            lease.close()
+        }
+    }
+
+    private fun awaitChannelFreed() = awaitTrue { "channel 0: free" in sshdLog.readText() }
 
     private fun awaitTrue(condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
