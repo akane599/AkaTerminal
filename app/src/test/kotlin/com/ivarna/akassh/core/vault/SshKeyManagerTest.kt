@@ -186,6 +186,14 @@ class SshKeyManagerTest {
         assertUsable(imported(locked, "secret"))
     }
 
+    /** What a wrong passphrase makes of a key can name such a length as well. */
+    @Test
+    fun import_keyThatNamesAHugeLength_isUnreadable() {
+        // SEQUENCE { INTEGER 0, INTEGER of 2 GiB }
+        val pem = "-----BEGIN RSA PRIVATE KEY-----\nMAsCAQAChH////8A\n-----END RSA PRIVATE KEY-----\n"
+        assertTrue(import(pem) is KeyImportResult.InvalidKey)
+    }
+
     @Test
     fun import_pkcs8() {
         val rsa = imported(pkcs8("RSA", 2048))

@@ -116,6 +116,9 @@ object SshKeyManager {
             KeyPair.load(JSch(), keyBytes, null)
         } catch (_: JSchException) {
             return KeyImportResult.InvalidKey(UNREADABLE_KEY_ERROR)
+        } catch (_: OutOfMemoryError) {
+            // JSch allocates whatever length the key names. Only that one array didn't fit.
+            return KeyImportResult.InvalidKey(UNREADABLE_KEY_ERROR)
         } finally {
             keyBytes.fill(0)
         }
@@ -146,6 +149,9 @@ object SshKeyManager {
             } catch (_: RuntimeException) {
                 // JSch's PuTTY EdDSA parser can throw NegativeArraySizeException when parsing
                 // garbage plaintext produced by a wrong passphrase.
+                false
+            } catch (_: OutOfMemoryError) {
+                // The same garbage can name a length that no array has.
                 false
             } finally {
                 passphraseBytes.fill(0)
