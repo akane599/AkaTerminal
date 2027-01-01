@@ -144,6 +144,7 @@ Its IDs name the audit's lanes and are unrelated to those above.
 | --- | --- | --- |
 | `buffer-5` | `TerminalRow.java` | A wide character gives its style to both of its cells. |
 | `session-1` | `KeyHandler.java` | Num Lock overrides the application keypad, as in xterm, and the Num Lock key sends nothing. |
+| `session-3` | `KeyHandler.java` | Alt prefixes ESC to Escape, Tab and Ctrl+Space, as it does to Backspace and Enter. |
 
 ## Re-Syncing with Future Upstream Releases
 

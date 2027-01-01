@@ -102,6 +102,7 @@ public class KeyHandlerTest {
         assertEquals("\r", KeyHandler.getCode(KeyEvent.KEYCODE_DPAD_CENTER, 0, false, false));
         assertEquals("\033", KeyHandler.getCode(KeyEvent.KEYCODE_ESCAPE, 0, false, false));
         assertEquals("\033", KeyHandler.getCode(KeyEvent.KEYCODE_BACK, 0, false, false));
+        assertEquals("\033\033", KeyHandler.getCode(KeyEvent.KEYCODE_ESCAPE, KEYMOD_ALT, false, false));
 
         assertEquals("\033[2~", KeyHandler.getCode(KeyEvent.KEYCODE_INSERT, 0, false, false));
         assertEquals("\033[2;5~", KeyHandler.getCode(KeyEvent.KEYCODE_INSERT, KEYMOD_CTRL, false, false));
@@ -119,6 +120,7 @@ public class KeyHandlerTest {
         // Tab & Shift-Tab (back-tab).
         assertEquals("\t", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, 0, false, false));
         assertEquals("\033[Z", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, KEYMOD_SHIFT, false, false));
+        assertEquals("\033\t", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, KEYMOD_ALT, false, false));
 
         // Enter & Alt-Enter.
         assertEquals("\r", KeyHandler.getCode(KeyEvent.KEYCODE_ENTER, 0, false, false));
@@ -129,6 +131,7 @@ public class KeyHandlerTest {
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_SHIFT, false, false));
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_ALT, false, false));
         assertEquals("\0", KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_CTRL, false, false));
+        assertEquals("\033\0", KeyHandler.getCode(KeyEvent.KEYCODE_SPACE, KEYMOD_CTRL | KEYMOD_ALT, false, false));
 
         // Num Lock only switches the keypad here; SS3 P would be F1.
         assertNull(KeyHandler.getCode(KeyEvent.KEYCODE_NUM_LOCK, 0, false, false));
