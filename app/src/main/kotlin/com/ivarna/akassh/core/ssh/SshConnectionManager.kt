@@ -68,8 +68,9 @@ internal interface SshLink {
     val isAwaitingData: Boolean
 
     /**
-     * Returns true if a [probe] is needed for the change to take effect: with keepalives off, the
-     * reader waits without a timeout and only looks at the interval again once something arrives.
+     * Returns true if a [probe] is needed for the change to take effect: the reader waits with the old
+     * timeout, or none while keepalives were off, and only looks at the interval again once something
+     * arrives. So for any shorter interval.
      */
     fun setKeepAliveSeconds(seconds: Int): Boolean
 

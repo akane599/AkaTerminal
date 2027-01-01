@@ -310,14 +310,15 @@ private class JschLink(
 
     @Synchronized
     override fun setKeepAliveSeconds(seconds: Int): Boolean {
-        val wasOff = session.serverAliveInterval == 0
+        val old = session.serverAliveInterval
+        val new = keepAliveMillis(seconds)
         try {
-            session.serverAliveInterval = keepAliveMillis(seconds)
+            session.serverAliveInterval = new
         } catch (_: JSchException) {
             // The socket is closed already.
             return false
         }
-        return wasOff && seconds > 0
+        return new > 0 && (old == 0 || new < old)
     }
 
     override fun probe() = session.sendKeepAliveMsg()

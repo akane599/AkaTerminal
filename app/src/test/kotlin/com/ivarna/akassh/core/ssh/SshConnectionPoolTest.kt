@@ -482,6 +482,24 @@ class SshConnectionPoolTest {
         assertEquals(3, dialer.links.size)
     }
 
+    /** The reader still waits with the longer background timeout, which a new one doesn't shorten. */
+    @Test
+    fun unansweredProbe_afterALongerBackgroundInterval_cutsTheConnectionOff() = runTest {
+        var detected = 0
+        val manager = managerOn(testScheduler) { detected++ }
+        val dead = manager.acquire(a, FakeLookup(a), interaction)
+        val link = dialer.links.single()
+        link.answersProbes = false
+        manager.updateKeepAliveForAll(isInBackground = true, foregroundSeconds = 45, backgroundSeconds = 60)
+        manager.updateKeepAliveForAll(isInBackground = false, foregroundSeconds = 45, backgroundSeconds = 60)
+
+        advanceTimeBy(10_001)
+
+        assertEquals(1, link.probes)
+        assertFalse(dead.isConnected)
+        assertEquals(1, detected)
+    }
+
     @Test
     fun unansweredProbe_isNoProofWhileTheReaderIsBusy_orInTheBackground() = runTest {
         val manager = managerOn(testScheduler)
@@ -816,9 +834,9 @@ class SshConnectionPoolTest {
 
         override fun setKeepAliveSeconds(seconds: Int): Boolean {
             onBeforeSetKeepAlive(seconds)
-            val wasOff = keepAlive == 0
+            val old = keepAlive
             keepAlive = seconds
-            return wasOff && seconds > 0
+            return seconds > 0 && (old == 0 || seconds < old)
         }
 
         override fun probe() {
