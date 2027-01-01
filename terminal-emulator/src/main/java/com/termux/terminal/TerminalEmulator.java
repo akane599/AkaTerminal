@@ -1285,7 +1285,7 @@ public final class TerminalEmulator {
                 switch (getArg0(-1)) {
                     case 6:
                         // Extended Cursor Position (DECXCPR - http://www.vt100.net/docs/vt510-rm/DECXCPR). Page=1.
-                        mSession.write(String.format(Locale.US, "\033[?%d;%d;1R", mCursorRow + 1, mCursorCol + 1));
+                        mSession.write("\033[?" + cursorPositionReport() + ";1R");
                         break;
                     default:
                         finishSequence();
@@ -1348,7 +1348,8 @@ public final class TerminalEmulator {
             case 5: // Reverse video. No action.
                 break;
             case 6: // Set: Origin Mode. Reset: Normal Cursor Mode. Ansi name: DECOM.
-                if (setting) setCursorPosition(0, 0);
+                // Homes the cursor either way: to the corner of the margins when set, of the screen when reset.
+                setCursorPosition(0, 0);
                 break;
             case 7: // Wrap-around bit, not specific action.
             case 8: // Auto-repeat Keys (DECARM). Do not implement.
@@ -1922,8 +1923,11 @@ public final class TerminalEmulator {
                 if (getArg0(0) == 0) mSession.write("\033[?64;1;2;6;9;15;18;21;22c");
                 break;
             case 'd': // ESC [ Pn d - Vert Position Absolute
-                setCursorRow(Math.min(Math.max(1, getArg0(1)), mRows) - 1);
+            {
+                int leftOff = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE) ? mLeftMargin : 0;
+                setCursorPosition(mCursorCol - leftOff, getArg0(1) - 1);
                 break;
+            }
             case 'e': // Vertical Position Relative (VPR). From ISO-6429 (ECMA-48).
             {
                 boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
@@ -1968,7 +1972,7 @@ public final class TerminalEmulator {
                     case 6: // Cursor position report (CPR):
                         // Answer is ESC [ y ; x R, where x,y is
                         // the cursor location.
-                        mSession.write(String.format(Locale.US, "\033[%d;%dR", mCursorRow + 1, mCursorCol + 1));
+                        mSession.write("\033[" + cursorPositionReport() + "R");
                         break;
                     default:
                         break;
@@ -2426,6 +2430,14 @@ public final class TerminalEmulator {
         int newRow = Math.max(effectiveTopMargin, Math.min(effectiveTopMargin + y, effectiveBottomMargin - 1));
         int newCol = Math.max(effectiveLeftMargin, Math.min(effectiveLeftMargin + x, effectiveRightMargin - 1));
         setCursorRowCol(newRow, newCol);
+    }
+
+    /** "row;column" of the cursor, 1-based and counted from the margins in origin mode. */
+    private String cursorPositionReport() {
+        boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
+        int row = mCursorRow + 1 - (originMode ? mTopMargin : 0);
+        int col = mCursorCol + 1 - (originMode ? mLeftMargin : 0);
+        return row + ";" + col;
     }
 
     private void scrollDownOneLine() {

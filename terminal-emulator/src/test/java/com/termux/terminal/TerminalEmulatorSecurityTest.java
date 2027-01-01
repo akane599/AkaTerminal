@@ -1383,6 +1383,26 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void originMode_appliesToReportsAndVpa() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 20, 8, 100, new RecordingClient());
+        feed(emu, "\u001b[3;5r\u001b[?6h\u001b[6n\u001b[?6n");
+        assertEquals("\u001b[1;1R\u001b[?1;1;1R", out.joinedWrites());
+        feed(emu, "\u001b[2d");
+        assertEquals(3, emu.getCursorRow());
+
+        feed(emu, "\u001b[?6l");
+        assertEquals(0, emu.getCursorRow());
+        assertEquals(0, emu.getCursorCol());
+        feed(emu, "\u001b[2d");
+        assertEquals(1, emu.getCursorRow());
+
+        out.writes.clear();
+        feed(emu, "\u001b[?69h\u001b[4;10s\u001b[?6h\u001b[2;3H\u001b[6n");
+        assertEquals("\u001b[2;3R", out.joinedWrites());
+    }
+
+    @Test
     public void unassignedCodePoint_keepsItsWidth() {
         // Reserved for ideographs, so wide, but no Unicode version assigns it (like a new emoji on an old phone).
         int codePoint = 0x2FFFD;
