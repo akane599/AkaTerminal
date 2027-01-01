@@ -1403,6 +1403,21 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void reverseIndexAndInsertLine_dropAPendingWrap() {
+        TerminalEmulator ri = new TerminalEmulator(new RecordingOutput(), 20, 4, 100, new RecordingClient());
+        feed(ri, "\u001b[2H" + "a".repeat(20) + "\u001bMX");
+        assertEquals("X", rowText(ri, 0));
+        assertEquals(0, ri.getCursorRow());
+        assertEquals(19, ri.getCursorCol());
+        assertEquals("a".repeat(20), rowText(ri, 1));
+
+        TerminalEmulator il = new TerminalEmulator(new RecordingOutput(), 20, 4, 100, new RecordingClient());
+        feed(il, "\u001b[2H" + "a".repeat(20) + "\u001b[LX");
+        assertEquals("X", rowText(il, 1));
+        assertEquals("a".repeat(20), rowText(il, 2));
+    }
+
+    @Test
     public void unassignedCodePoint_keepsItsWidth() {
         // Reserved for ideographs, so wide, but no Unicode version assigns it (like a new emoji on an old phone).
         int codePoint = 0x2FFFD;
