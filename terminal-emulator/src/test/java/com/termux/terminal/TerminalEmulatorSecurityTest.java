@@ -1210,6 +1210,37 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void dcs_endsOnlyAtStringTerminator() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        // A backslash is Sixel data and BEL does not end a DCS; the terminator may arrive in a later read.
+        feed(emu, "\u001bPqA\\A\u0007B\u001b");
+        feed(emu, "\\Z");
+        assertEquals("Z", rowText(emu, 0));
+
+        // tmux passthrough doubles the ESC of the sequence it wraps.
+        feed(emu, "\u001bPtmux;\u001b\u001b]0;t\u0007\u001b\\Y");
+        assertEquals("ZY", rowText(emu, 0));
+
+        // Any other byte after ESC drops the string and is read as the sequence it starts.
+        feed(emu, "\u001bPqjunk\u001b[1mX");
+        assertEquals("ZYX", rowText(emu, 0));
+
+        feed(emu, "\u001bP+q6b75\u001b\\");
+        assertEquals("\u001bP1+r6b75=1B5B41\u001b\\", out.joinedWrites());
+    }
+
+    @Test
+    public void unterminatedString_endsOnRis() {
+        for (String start : new String[]{"\u001bPq12", "\u001b]0;title"}) {
+            TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());
+            feed(emu, start + "\u001bc\u001b]104\u0007hello\r\n$ ls");
+            assertEquals(start, "hello", rowText(emu, 0));
+            assertEquals(start, "$ ls", rowText(emu, 1));
+        }
+    }
+
+    @Test
     public void overlongUnterminatedString_recovers() {
         for (String start : new String[]{"\u001bPq", "\u001b]0;", "\u001b]52;c;"}) {
             TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 80, 24, 100, new RecordingClient());

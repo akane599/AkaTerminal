@@ -86,6 +86,8 @@ public final class TerminalEmulator {
     private static final int ESC_CSI_UNSUPPORTED_PARAMETER_BYTE = 22;
     /** Escape processing: ESC [ <parameter bytes> <intermediate bytes> */
     private static final int ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE = 23;
+    /** Escape processing: "ESC P" or Device Control String (DCS), followed by Escape. */
+    private static final int ESC_P_ESC = 24;
 
     /** The number of parameter arguments including colon separated sub-parameters. */
     private static final int MAX_ESCAPE_PARAMETERS = 32;
@@ -651,6 +653,9 @@ public final class TerminalEmulator {
         } else if (mEscapeState == ESC_APC_ESCAPE) {
             doApcEscape(b);
             return;
+        } else if (mEscapeState == ESC_P_ESC) {
+            doDeviceControlEscape(b);
+            return;
         }
 
         switch (b) {
@@ -712,8 +717,7 @@ public final class TerminalEmulator {
                     // Any escape ends a discarded string, or an unterminated one would swallow all later output.
                     startEscapeSequence();
                 } else if (mEscapeState == ESC_P) {
-                    // XXX: Ignore escape when reading device control sequence, since it may be part of string terminator.
-                    return;
+                    mEscapeState = ESC_P_ESC;
                 } else if (mEscapeState != ESC_OSC) {
                     startEscapeSequence();
                 } else {
@@ -1001,128 +1005,138 @@ public final class TerminalEmulator {
     private void doDeviceControl(int b) {
         if (mStringOverflowed) {
             continueSequence(mEscapeState);
-            return;
+        } else if (mOSCOrDeviceControlArgs.length() > MAX_OSC_STRING_LENGTH) {
+            discardRestOfString();
+        } else {
+            mOSCOrDeviceControlArgs.appendCodePoint(b);
+            continueSequence(mEscapeState);
         }
-        switch (b) {
-            case (byte) '\\': // End of ESC \ string Terminator
-            {
-                String dcs = mOSCOrDeviceControlArgs.toString();
-                // DCS $ q P t ST. Request Status String (DECRQSS)
-                if (dcs.startsWith("$q")) {
-                    if (dcs.equals("$q\"p")) {
-                        // DECSCL, conformance level, http://www.vt100.net/docs/vt510-rm/DECSCL:
-                        String csiString = "64;1\"p";
-                        mSession.write("\033P1$r" + csiString + "\033\\");
-                    } else {
-                        finishSequenceAndLogError("Unrecognized DECRQSS string: '" + dcs + "'");
-                    }
-                } else if (dcs.startsWith("+q")) {
-                    // Request Termcap/Terminfo String. The string following the "q" is a list of names encoded in
-                    // hexadecimal (2 digits per character) separated by ; which correspond to termcap or terminfo key
-                    // names.
-                    // Two special features are also recognized, which are not key names: Co for termcap colors (or colors
-                    // for terminfo colors), and TN for termcap name (or name for terminfo name).
-                    // xterm responds with DCS 1 + r P t ST for valid requests, adding to P t an = , and the value of the
-                    // corresponding string that xterm would send, or DCS 0 + r P t ST for invalid requests. The strings are
-                    // encoded in hexadecimal (2 digits per character).
-                    // Example:
-                    // :kr=\EOC: ks=\E[?1h\E=: ku=\EOA: le=^H:mb=\E[5m:md=\E[1m:\
-                    // where
-                    // kd=down-arrow key
-                    // kl=left-arrow key
-                    // kr=right-arrow key
-                    // ku=up-arrow key
-                    // #2=key_shome, "shifted home"
-                    // #4=key_sleft, "shift arrow left"
-                    // %i=key_sright, "shift arrow right"
-                    // *7=key_send, "shifted end"
-                    // k1=F1 function key
+    }
 
-                    // Example: Request for ku is "ESC P + q 6 b 7 5 ESC \", where 6b7d=ku in hexadecimal.
-                    // Xterm response in normal cursor mode:
-                    // "<27> P 1 + r 6 b 7 5 = 1 B 5 B 4 1" where 0x1B 0x5B 0x41 = 27 91 65 = ESC [ A
-                    // Xterm response in application cursor mode:
-                    // "<27> P 1 + r 6 b 7 5 = 1 B 5 B 4 1" where 0x1B 0x4F 0x41 = 27 91 65 = ESC 0 A
+    /** When in {@link #ESC_P_ESC}: only ESC \ ends the string, a backslash alone is data (as in Sixel). */
+    private void doDeviceControlEscape(int b) {
+        if (b == '\\') {
+            finishDeviceControl();
+        } else if (b == 27 && mOSCOrDeviceControlArgs.length() >= 5 && mOSCOrDeviceControlArgs.substring(0, 5).equals("tmux;")) {
+            // tmux passthrough doubles the ESC of the sequence it wraps.
+            mEscapeState = ESC_P;
+            doDeviceControl(b);
+        } else {
+            // The string was cut off: drop it, and read the byte as the start of the next sequence.
+            startEscapeSequence();
+            processCodePoint(b);
+        }
+    }
 
-                    // #4 is "shift arrow left":
-                    // *** Device Control (DCS) for '#4'- 'ESC P + q 23 34 ESC \'
-                    // Response: <27> P 1 + r 2 3 3 4 = 1 B 5 B 3 1 3 B 3 2 4 4 <27> \
-                    // where 0x1B 0x5B 0x31 0x3B 0x32 0x44 = ESC [ 1 ; 2 D
-                    // which we find in: TermKeyListener.java: KEY_MAP.put(KEYMOD_SHIFT | KEYCODE_DPAD_LEFT, "\033[1;2D");
-
-                    // See http://h30097.www3.hp.com/docs/base_doc/DOCUMENTATION/V40G_HTML/MAN/MAN4/0178____.HTM for what to
-                    // respond, as well as http://www.freebsd.org/cgi/man.cgi?query=termcap&sektion=5#CAPABILITIES for
-                    // the meaning of e.g. "ku", "kd", "kr", "kl"
-
-                    for (String part : dcs.substring(2).split(";")) {
-                        if (part.length() % 2 == 0) {
-                            StringBuilder transBuffer = new StringBuilder();
-                            boolean validHex = true;
-                            for (int i = 0; i < part.length(); i += 2) {
-                                int hi = asciiHexDigit(part.charAt(i));
-                                int lo = asciiHexDigit(part.charAt(i + 1));
-                                if (hi < 0 || lo < 0) {
-                                    validHex = false;
-                                    break;
-                                }
-                                transBuffer.append((char) ((hi << 4) | lo));
-                            }
-                            if (!validHex) {
-                                Logger.logError(mClient, LOG_TAG, "Invalid hex in device termcap/terminfo query: " + part);
-                                continue;
-                            }
-                            String trans = transBuffer.toString();
-                            String responseValue;
-                            switch (trans) {
-                                case "Co":
-                                case "colors":
-                                    responseValue = "256"; // Number of colors.
-                                    break;
-                                case "TN":
-                                case "name":
-                                    responseValue = "xterm";
-                                    break;
-                                default:
-                                    responseValue = KeyHandler.getCodeFromTermcap(trans, isDecsetInternalBitSet(DECSET_BIT_APPLICATION_CURSOR_KEYS),
-                                        isDecsetInternalBitSet(DECSET_BIT_APPLICATION_KEYPAD));
-                                    break;
-                            }
-                            if (responseValue == null) {
-                                switch (trans) {
-                                    case "%1": // Help key - ignore
-                                    case "&8": // Undo key - ignore.
-                                        break;
-                                    default:
-                                        Logger.logWarn(mClient, LOG_TAG, "Unhandled termcap/terminfo name: '" + trans + "'");
-                                }
-                                // Respond with invalid request:
-                                mSession.write("\033P0+r" + part + "\033\\");
-                            } else {
-                                StringBuilder hexEncoded = new StringBuilder();
-                                for (int j = 0; j < responseValue.length(); j++) {
-                                    hexEncoded.append(String.format(Locale.US, "%02X", (int) responseValue.charAt(j)));
-                                }
-                                mSession.write("\033P1+r" + part + "=" + hexEncoded + "\033\\");
-                            }
-                        } else {
-                            Logger.logError(mClient, LOG_TAG, "Invalid device termcap/terminfo name of odd length: " + part);
-                        }
-                    }
-                } else {
-                    if (LOG_ESCAPE_SEQUENCES)
-                        Logger.logError(mClient, LOG_TAG, "Unrecognized device control string: " + dcs);
-                }
-                finishSequence();
+    /** A device control string ended with ESC \. */
+    private void finishDeviceControl() {
+        String dcs = mOSCOrDeviceControlArgs.toString();
+        // DCS $ q P t ST. Request Status String (DECRQSS)
+        if (dcs.startsWith("$q")) {
+            if (dcs.equals("$q\"p")) {
+                // DECSCL, conformance level, http://www.vt100.net/docs/vt510-rm/DECSCL:
+                String csiString = "64;1\"p";
+                mSession.write("\033P1$r" + csiString + "\033\\");
+            } else {
+                finishSequenceAndLogError("Unrecognized DECRQSS string: '" + dcs + "'");
             }
-            break;
-            default:
-                if (mOSCOrDeviceControlArgs.length() > MAX_OSC_STRING_LENGTH) {
-                    discardRestOfString();
+        } else if (dcs.startsWith("+q")) {
+            // Request Termcap/Terminfo String. The string following the "q" is a list of names encoded in
+            // hexadecimal (2 digits per character) separated by ; which correspond to termcap or terminfo key
+            // names.
+            // Two special features are also recognized, which are not key names: Co for termcap colors (or colors
+            // for terminfo colors), and TN for termcap name (or name for terminfo name).
+            // xterm responds with DCS 1 + r P t ST for valid requests, adding to P t an = , and the value of the
+            // corresponding string that xterm would send, or DCS 0 + r P t ST for invalid requests. The strings are
+            // encoded in hexadecimal (2 digits per character).
+            // Example:
+            // :kr=\EOC: ks=\E[?1h\E=: ku=\EOA: le=^H:mb=\E[5m:md=\E[1m:\
+            // where
+            // kd=down-arrow key
+            // kl=left-arrow key
+            // kr=right-arrow key
+            // ku=up-arrow key
+            // #2=key_shome, "shifted home"
+            // #4=key_sleft, "shift arrow left"
+            // %i=key_sright, "shift arrow right"
+            // *7=key_send, "shifted end"
+            // k1=F1 function key
+
+            // Example: Request for ku is "ESC P + q 6 b 7 5 ESC \", where 6b7d=ku in hexadecimal.
+            // Xterm response in normal cursor mode:
+            // "<27> P 1 + r 6 b 7 5 = 1 B 5 B 4 1" where 0x1B 0x5B 0x41 = 27 91 65 = ESC [ A
+            // Xterm response in application cursor mode:
+            // "<27> P 1 + r 6 b 7 5 = 1 B 5 B 4 1" where 0x1B 0x4F 0x41 = 27 91 65 = ESC 0 A
+
+            // #4 is "shift arrow left":
+            // *** Device Control (DCS) for '#4'- 'ESC P + q 23 34 ESC \'
+            // Response: <27> P 1 + r 2 3 3 4 = 1 B 5 B 3 1 3 B 3 2 4 4 <27> \
+            // where 0x1B 0x5B 0x31 0x3B 0x32 0x44 = ESC [ 1 ; 2 D
+            // which we find in: TermKeyListener.java: KEY_MAP.put(KEYMOD_SHIFT | KEYCODE_DPAD_LEFT, "\033[1;2D");
+
+            // See http://h30097.www3.hp.com/docs/base_doc/DOCUMENTATION/V40G_HTML/MAN/MAN4/0178____.HTM for what to
+            // respond, as well as http://www.freebsd.org/cgi/man.cgi?query=termcap&sektion=5#CAPABILITIES for
+            // the meaning of e.g. "ku", "kd", "kr", "kl"
+
+            for (String part : dcs.substring(2).split(";")) {
+                if (part.length() % 2 == 0) {
+                    StringBuilder transBuffer = new StringBuilder();
+                    boolean validHex = true;
+                    for (int i = 0; i < part.length(); i += 2) {
+                        int hi = asciiHexDigit(part.charAt(i));
+                        int lo = asciiHexDigit(part.charAt(i + 1));
+                        if (hi < 0 || lo < 0) {
+                            validHex = false;
+                            break;
+                        }
+                        transBuffer.append((char) ((hi << 4) | lo));
+                    }
+                    if (!validHex) {
+                        Logger.logError(mClient, LOG_TAG, "Invalid hex in device termcap/terminfo query: " + part);
+                        continue;
+                    }
+                    String trans = transBuffer.toString();
+                    String responseValue;
+                    switch (trans) {
+                        case "Co":
+                        case "colors":
+                            responseValue = "256"; // Number of colors.
+                            break;
+                        case "TN":
+                        case "name":
+                            responseValue = "xterm";
+                            break;
+                        default:
+                            responseValue = KeyHandler.getCodeFromTermcap(trans, isDecsetInternalBitSet(DECSET_BIT_APPLICATION_CURSOR_KEYS),
+                                isDecsetInternalBitSet(DECSET_BIT_APPLICATION_KEYPAD));
+                            break;
+                    }
+                    if (responseValue == null) {
+                        switch (trans) {
+                            case "%1": // Help key - ignore
+                            case "&8": // Undo key - ignore.
+                                break;
+                            default:
+                                Logger.logWarn(mClient, LOG_TAG, "Unhandled termcap/terminfo name: '" + trans + "'");
+                        }
+                        // Respond with invalid request:
+                        mSession.write("\033P0+r" + part + "\033\\");
+                    } else {
+                        StringBuilder hexEncoded = new StringBuilder();
+                        for (int j = 0; j < responseValue.length(); j++) {
+                            hexEncoded.append(String.format(Locale.US, "%02X", (int) responseValue.charAt(j)));
+                        }
+                        mSession.write("\033P1+r" + part + "=" + hexEncoded + "\033\\");
+                    }
                 } else {
-                    mOSCOrDeviceControlArgs.appendCodePoint(b);
-                    continueSequence(mEscapeState);
+                    Logger.logError(mClient, LOG_TAG, "Invalid device termcap/terminfo name of odd length: " + part);
                 }
+            }
+        } else {
+            if (LOG_ESCAPE_SEQUENCES)
+                Logger.logError(mClient, LOG_TAG, "Unrecognized device control string: " + dcs);
         }
+        finishSequence();
     }
 
     private static int asciiHexDigit(char c) {
@@ -2163,6 +2177,11 @@ public final class TerminalEmulator {
         switch (b) {
             case '\\':
                 finishOsc("\033\\");
+                break;
+            case 'c':
+                // RIS has to work in every state.
+                mEscapeState = ESC;
+                doEsc(b);
                 break;
             default:
                 // The ESC character was not followed by a \, so insert the ESC and
