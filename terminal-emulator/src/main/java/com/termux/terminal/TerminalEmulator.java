@@ -1405,7 +1405,13 @@ public final class TerminalEmulator {
                         }
                     }
                     // Check if buffer size needs to be updated:
-                    if (resized) resizeScreen();
+                    if (resized) {
+                        int row = mCursorRow;
+                        int col = mCursorCol;
+                        resizeScreen();
+                        // The alternate screen is blanked below, so the text it had must not move the cursor.
+                        if (setting) setCursorRowCol(row, col);
+                    }
                     // Clear new screen if alt buffer:
                     if (newScreen == mAltBuffer)
                         newScreen.blockSet(0, 0, mColumns, mRows, ' ', getStyle());

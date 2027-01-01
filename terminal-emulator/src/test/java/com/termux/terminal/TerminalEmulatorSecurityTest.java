@@ -608,6 +608,23 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void alternateScreenAfterResize_keepsTheCursor() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 8, 100, new RecordingClient());
+        feed(emu, "\u001b[?1049hold program\r\nmore\u001b[?1049l");
+        emu.resize(15, 4);
+        feed(emu, "\u001b[4;3H\u001b[?1049h");
+        assertEquals(3, emu.getCursorRow());
+        assertEquals(2, emu.getCursorCol());
+
+        feed(emu, "\u001b[?1049l");
+        emu.resize(15, 10);
+        feed(emu, "\u001b[9;4H\u001b[?1049hhi");
+        assertEquals(8, emu.getCursorRow());
+        assertEquals(5, emu.getCursorCol());
+        assertEquals("hi", rowText(emu, 8));
+    }
+
+    @Test
     public void bug010_rowWrapReset_onScrollRecycleResizeAndRightEdgeClear() {
         // 1. Alt-screen ring buffer recycling: wrapped row scrolled past buffer capacity must not stay wrapped.
         TerminalBuffer alt = new TerminalBuffer(10, 4, 4);
