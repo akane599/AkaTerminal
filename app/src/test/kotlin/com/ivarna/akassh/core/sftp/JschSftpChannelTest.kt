@@ -203,6 +203,67 @@ class JschSftpChannelTest {
     }
 
     @Test
+    fun closeDuringAListing_endsItWithTheEntriesAtHand() {
+        val stub = StubChannelSftp(AtomicInteger(0))
+        val sftp = JschSftpChannel(RecordingSftpLease(AtomicInteger(0)) { stub }, 5_000, closeWaitMs = 10_000)
+        val listing = CountDownLatch(1)
+        val finishBatch = CountDownLatch(1)
+        var answer: Int? = null
+        var wasConnected = false
+        stub.onList = { selector ->
+            listing.countDown()
+            assertTrue(finishBatch.await(5, TimeUnit.SECONDS))
+            answer = selector.select(stub.entry("file"))
+            wasConnected = stub.isConnected
+        }
+        var failure: Throwable? = null
+        val lister = thread { failure = runCatching { sftp.list("/remote") }.exceptionOrNull() }
+        assertTrue(listing.await(5, TimeUnit.SECONDS))
+
+        val closer = thread { sftp.close() }
+        awaitBlockedOrDone(closer)
+        finishBatch.countDown()
+        lister.join(5_000)
+        closer.join(5_000)
+
+        assertEquals("JSch would ask for the next batch", ChannelSftp.LsEntrySelector.BREAK, answer)
+        assertTrue("The channel was closed while the listing could still send", wasConnected)
+        assertFalse(stub.isConnected)
+        assertEquals("The SFTP session is closed", failure?.message)
+    }
+
+    @Test
+    fun closeDuringAWrite_sendsNoFurtherPacket() {
+        val stub = StubChannelSftp(AtomicInteger(0))
+        val sftp = JschSftpChannel(RecordingSftpLease(AtomicInteger(0)) { stub }, 5_000, closeWaitMs = 10_000)
+        val writing = CountDownLatch(1)
+        val finishWrite = CountDownLatch(1)
+        val written = ByteArrayOutputStream()
+        stub.outputToReturn = object : OutputStream() {
+            override fun write(b: Int) = error("Too slow")
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writing.countDown()
+                assertTrue(finishWrite.await(5, TimeUnit.SECONDS))
+                written.write(b, off, len)
+            }
+        }
+        val output = sftp.openWrite("/remote/file")
+        var failure: Throwable? = null
+        val writer = thread { failure = runCatching { output.write(ByteArray(64 * 1024)) }.exceptionOrNull() }
+        assertTrue(writing.await(5, TimeUnit.SECONDS))
+
+        val closer = thread { sftp.close() }
+        awaitBlockedOrDone(closer)
+        finishWrite.countDown()
+        writer.join(5_000)
+        closer.join(5_000)
+
+        assertTrue("More than one packet: ${written.size()}", written.size() in 1..32 * 1024)
+        assertEquals("The SFTP session is closed", failure?.message)
+    }
+
+    @Test
     fun closeDuringAStuckRead_disconnectsAfterAShortWait() {
         val stub = StubChannelSftp(AtomicInteger(0))
         val sftp = JschSftpChannel(RecordingSftpLease(AtomicInteger(0)) { stub }, 5_000, closeWaitMs = 20)
@@ -425,6 +486,7 @@ class JschSftpChannelTest {
         val recordedOps = mutableListOf<String>()
         val disconnected = CountDownLatch(1)
         var chgrpError: SftpException? = null
+        var onList: (LsEntrySelector) -> Unit = {}
         var inputToReturn: InputStream = ByteArrayInputStream(ByteArray(0))
         var outputToReturn: OutputStream = ByteArrayOutputStream()
 
@@ -443,9 +505,20 @@ class JschSftpChannelTest {
 
         override fun pwd(): String = "/remote"
 
-        override fun ls(path: String): Vector<LsEntry> {
+        fun entry(name: String): LsEntry = LsEntry::class.java.declaredConstructors.single()
+            .apply { isAccessible = true }
+            .newInstance(name, name, SftpATTRS()) as LsEntry
+
+        override fun ls(path: String): Vector<LsEntry> = Vector<LsEntry>().also { entries ->
+            ls(path) {
+                entries += it
+                LsEntrySelector.CONTINUE
+            }
+        }
+
+        override fun ls(path: String, selector: LsEntrySelector) {
             recordedOps += "ls:$path"
-            return Vector()
+            onList(selector)
         }
 
         override fun stat(path: String): SftpATTRS {

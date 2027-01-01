@@ -42,7 +42,16 @@ internal class JschSftpChannel(
     override fun pwd(): String = call(".") { it.pwd() }
 
     override fun list(path: String): List<SftpItem> =
-        call(path) { sftp -> sftp.ls(literal(path)).map { SftpItem(it.filename, it.attrs.toAttributes()) } }
+        call(path) { sftp ->
+            val items = ArrayList<SftpItem>()
+            // A large directory takes many requests, more than [close] waits for.
+            sftp.ls(literal(path)) {
+                items += SftpItem(it.filename, it.attrs.toAttributes())
+                if (isClosed) ChannelSftp.LsEntrySelector.BREAK else ChannelSftp.LsEntrySelector.CONTINUE
+            }
+            ensureOpen()
+            items
+        }
 
     override fun stat(path: String): SftpAttributes = call(path) { it.stat(literal(path)).toAttributes() }
 
@@ -128,9 +137,13 @@ internal class JschSftpChannel(
         }
     }
 
+    private fun ensureOpen() {
+        if (isClosed) throw IOException("The SFTP session is closed")
+    }
+
     /** For the streams of [sftp], which end with it. */
     private inline fun <T> streaming(sftp: ChannelSftp, operation: () -> T): T = inUse.withLock {
-        if (isClosed) throw IOException("The SFTP session is closed")
+        ensureOpen()
         if (!sftp.isConnected) throw IOException("The SFTP channel was closed")
         operation()
     }
@@ -183,8 +196,12 @@ internal class JschSftpChannel(
 
         override fun write(b: Int) = guard.run { streaming(sftp) { stream.write(b) } }
 
-        override fun write(b: ByteArray, off: Int, len: Int) =
-            guard.run { streaming(sftp) { stream.write(b, off, len) } }
+        // Packet by packet: on a slow connection, [close] may not wait for more than the one being sent.
+        override fun write(b: ByteArray, off: Int, len: Int) = guard.run {
+            for (start in off until off + len step PACKET_BYTES) {
+                streaming(sftp) { stream.write(b, start, minOf(PACKET_BYTES, off + len - start)) }
+            }
+        }
 
         override fun close() = guard.close { streaming(sftp) { stream.close() } }
     }
@@ -194,6 +211,9 @@ internal class JschSftpChannel(
         fun literal(path: String): String = path.replace(WILDCARDS) { "\\" + it.value }
 
         private const val CLOSE_WAIT_MS = 1_000L
+
+        /** Less than JSch puts into one packet, which is 32 KiB with its headers. */
+        private const val PACKET_BYTES = 32_000
 
         /** 07777 */
         const val MODE_BITS = 0xfff
