@@ -28,6 +28,7 @@ public class TerminalEmulatorSecurityTest {
         final List<String> clipboardCopies = new ArrayList<>();
         final List<String> titles = new ArrayList<>();
         int colorChanges;
+        int bells;
 
         @Override
         public void write(byte[] data, int offset, int count) {
@@ -50,6 +51,7 @@ public class TerminalEmulatorSecurityTest {
 
         @Override
         public void onBell() {
+            bells++;
         }
 
         @Override
@@ -511,6 +513,26 @@ public class TerminalEmulatorSecurityTest {
 
         assertEquals(List.of("hello", "merhaba-ş", ""), out.clipboardCopies);
         assertTrue("Malformed OSC 52 inputs should be logged as errors", client.errors.size() >= 2);
+    }
+
+    @Test
+    public void controlsInsideAString_areNotExecuted() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        for (int i = 0; i < 30; i++) feed(emu, "line " + i + "\r\n");
+        int transcriptRows = emu.getScreen().getActiveTranscriptRows();
+        // base64 breaks its output into lines.
+        feed(emu, "\u001b]52;c;" + "YWFh\n".repeat(200) + "\u0007");
+        assertEquals(List.of("a".repeat(600)), out.clipboardCopies);
+        assertEquals(transcriptRows, emu.getScreen().getActiveTranscriptRows());
+
+        TerminalEmulator title = new TerminalEmulator(out, 80, 24, 100, new RecordingClient());
+        feed(title, "abcdef\u001b]0;a\rb\u0007Z\u001bPq\n\b\t\u0007\u001b\\");
+        assertEquals("abcdefZ", rowText(title, 0));
+        assertEquals(List.of("ab"), out.titles);
+        assertEquals(0, title.getCursorRow());
+        assertEquals(7, title.getCursorCol());
+        assertEquals(0, out.bells);
     }
 
     @Test(timeout = 5000)

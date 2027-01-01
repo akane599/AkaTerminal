@@ -658,6 +658,12 @@ public final class TerminalEmulator {
             return;
         }
 
+        boolean inString = mEscapeState == ESC_OSC || mEscapeState == ESC_OSC_ESC || mEscapeState == ESC_P;
+        if (inString && b < 32 && b != 24 && b != 26 && b != 27 && !(b == 7 && mEscapeState == ESC_OSC)) {
+            // Neither executed nor part of the string: base64 in OSC 52 may be broken into lines.
+            return;
+        }
+
         switch (b) {
             case 0: // Null character (NUL, ^@). Do nothing.
                 break;
