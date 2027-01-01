@@ -121,6 +121,21 @@ Its IDs start again from 001 and are unrelated to those above.
 | `ARCH-002` | `TerminalBuffer.java`, `TerminalEmulator.java` | One reader of visible text, see above. |
 | `fix-regressions-2` | `TerminalEmulator.java`, `TerminalBuffer.java` | Clearing the screen (ED 2) ends a line that starts in the transcript, so that the new first row isn't joined to it. |
 
+### Patches of the Audit of 2027-01-01 (Terminal Parser)
+
+Its IDs are those of that audit's `vt-parser` lane.
+
+| Audit ID | File(s) | Summary |
+| --- | --- | --- |
+| `vt-parser-1` | `TerminalEmulator.java` | A DCS ends only at `ESC \` (a backslash alone is Sixel data), any other byte after its ESC drops it, tmux passthrough keeps doubled ESCs, and `ESC c` resets also inside an unterminated OSC. |
+| `vt-parser-2` | `TerminalEmulator.java` | C0 controls other than BEL (OSC end), CAN, SUB and ESC are ignored inside OSC and DCS strings, so line-wrapped OSC 52 base64 does not scroll. |
+| `vt-parser-3` | `TerminalEmulator.java` | IL, DL, ICH and DCH stay inside the left and right margins and do nothing outside them; CUF, CUB, CR, tab stops and printing stop at a margin only when the cursor starts on its inner side. |
+| `vt-parser-4` | `TerminalEmulator.java` | The line-drawing `d` and `h` show as U+240D and U+2424, DEL prints nothing, and CAN/SUB no longer emit DEL. |
+| `vt-parser-5` | `TerminalEmulator.java` | Unsupported CSI and ESC sequences with intermediate bytes are consumed up to their final byte, and PM/SOS strings are ignored like APC. |
+| `vt-parser-6` | `TerminalEmulator.java` | Entering the alternate screen after a resize keeps the cursor where it was. |
+| `vt-parser-7` | `TerminalEmulator.java` | CPR, DECXCPR and VPA count from the margins in origin mode, and resetting origin mode homes the cursor. |
+| `vt-parser-8` | `TerminalEmulator.java` | Reverse index and insert line drop a pending wrap. |
+
 ## Re-Syncing with Future Upstream Releases
 
 1. Inspect `git diff v0.118.3 <new-tag> -- terminal-emulator/src/main/java/ terminal-view/src/main/java/` in `termux/termux-app`.
