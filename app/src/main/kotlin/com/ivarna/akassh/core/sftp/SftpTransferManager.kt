@@ -155,9 +155,17 @@ class SftpTransferManager internal constructor(
             remotePath = remotePath,
             openSession = openSession,
             openOutput = { openOutput(resolver, target) },
-            isTargetEmpty = { describe(resolver, target).sizeBytes == 0L },
-            deleteTarget = { runCatching { DocumentsContract.deleteDocument(resolver, target) } },
+            isTargetEmpty = { isEmpty(resolver, target) },
+            deleteTarget = { delete(resolver, target) },
         )
+    }
+
+    /** Deletes the file that the picker made for a download that won't start, unless something is in it. */
+    fun discardEmptyTarget(context: Context, target: Uri) {
+        val resolver = context.applicationContext.contentResolver
+        scope.launch(ioDispatcher) {
+            if (isEmpty(resolver, target)) delete(resolver, target)
+        }
     }
 
     internal fun downloadToStream(
@@ -557,6 +565,13 @@ class SftpTransferManager internal constructor(
             resolver.openOutputStream(target)
         }
         return output ?: throw IOException("Couldn't write to the chosen file")
+    }
+
+    private fun isEmpty(resolver: ContentResolver, target: Uri): Boolean =
+        describe(resolver, target).sizeBytes == 0L
+
+    private fun delete(resolver: ContentResolver, target: Uri) {
+        runCatching { DocumentsContract.deleteDocument(resolver, target) }
     }
 
     private fun describe(resolver: ContentResolver, uri: Uri): SftpUploadSource {

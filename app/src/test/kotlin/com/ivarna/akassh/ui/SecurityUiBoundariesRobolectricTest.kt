@@ -3,10 +3,16 @@ package com.ivarna.akassh.ui
 import android.app.Application
 import android.app.KeyguardManager
 import android.content.ComponentName
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.hardware.biometrics.BiometricManager as FrameworkBiometricManager
 import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -90,6 +96,7 @@ import org.junit.Test
 import org.junit.rules.ExternalResource
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
@@ -97,6 +104,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowBiometricManager
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.shadows.ShadowToast
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
@@ -407,6 +415,7 @@ class SecurityUiBoundariesRobolectricTest {
     @Test
     fun sftpScreen_safUploadAndDownloadCallbacks_blockedWhenLockedOrCovered_andAllowedWhenUnlocked() {
         val fakeRegistry = CapturingActivityResultRegistry()
+        val documents = Robolectric.buildContentProvider(FakeDocuments::class.java).create("test").get()
         val registryOwner = object : ActivityResultRegistryOwner {
             override val activityResultRegistry: ActivityResultRegistry = fakeRegistry
         }
@@ -454,6 +463,7 @@ class SecurityUiBoundariesRobolectricTest {
         composeRule.waitForIdle()
         fakeRegistry.dispatchResult(uploadLockedReq, listOf(Uri.parse("content://test/upload.txt")))
         composeRule.waitForIdle()
+        assertRefusedTransferToast()
         assertNull(transferManager.transferState.value)
         assertEquals(opensBeforeTransfers, openCount.get())
 
@@ -466,6 +476,7 @@ class SecurityUiBoundariesRobolectricTest {
         composeRule.waitForIdle()
         fakeRegistry.dispatchResult(uploadCoveredReq, listOf(Uri.parse("content://test/upload2.txt")))
         composeRule.waitForIdle()
+        assertRefusedTransferToast()
         assertNull(transferManager.transferState.value)
         assertEquals(opensBeforeTransfers, openCount.get())
 
@@ -479,6 +490,7 @@ class SecurityUiBoundariesRobolectricTest {
         composeRule.waitForIdle()
         fakeRegistry.dispatchResult(downloadLockedReq, Uri.parse("content://test/download-locked.txt"))
         composeRule.waitForIdle()
+        assertRefusedTransferToast()
         assertNull(transferManager.transferState.value)
         assertEquals(opensBeforeTransfers, openCount.get())
 
@@ -492,8 +504,12 @@ class SecurityUiBoundariesRobolectricTest {
         composeRule.waitForIdle()
         fakeRegistry.dispatchResult(downloadCoveredReq, Uri.parse("content://test/download-covered.txt"))
         composeRule.waitForIdle()
+        assertRefusedTransferToast()
         assertNull(transferManager.transferState.value)
         assertEquals(opensBeforeTransfers, openCount.get())
+
+        // The empty file that the picker made goes, but never one with something in it.
+        assertEquals(listOf("download-locked.txt"), documents.deleted)
 
         // 5. Positive control: when unlocked & uncovered, the SAF download callback DOES dispatch.
         isCovered = false
@@ -903,6 +919,11 @@ class SecurityUiBoundariesRobolectricTest {
         composeRule.onNodeWithText("Vault locked").assertDoesNotExist()
     }
 
+    private fun assertRefusedTransferToast() {
+        assertEquals("The app was locked. Start the transfer again.", ShadowToast.getTextOfLatestToast())
+        ShadowToast.reset()
+    }
+
     private fun fakeSftpRepository(
         channel: SftpChannelApi,
         openCount: AtomicInteger,
@@ -934,6 +955,38 @@ class SecurityUiBoundariesRobolectricTest {
             cleanupScope = scope,
             openChannel = { _, _ -> channel },
         )
+    }
+
+    /** Documents by the last segment of their Uri. */
+    class FakeDocuments : ContentProvider() {
+        private val sizes = mapOf("download-locked.txt" to 0L, "download-covered.txt" to 12L)
+        val deleted = mutableListOf<String>()
+
+        override fun onCreate() = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
+            val name = uri.lastPathSegment
+            addRow(arrayOf(name, sizes[name]))
+        }
+
+        @Suppress("DEPRECATION")
+        override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+            if (method == "android:deleteDocument") {
+                deleted += extras?.getParcelable<Uri>("uri")?.lastPathSegment.orEmpty()
+            }
+            return Bundle()
+        }
+
+        override fun getType(uri: Uri): String? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
     }
 
     private class CapturingActivityResultRegistry : ActivityResultRegistry() {

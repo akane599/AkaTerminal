@@ -425,6 +425,10 @@ internal class SftpBrowser(
         transferManager.download(context, host, remotePath, target, openSession)
     }
 
+    fun discardDownloadTarget(target: Uri) {
+        transferManager.discardEmptyTarget(context, target)
+    }
+
     fun upload(sources: List<Uri>, dir: String) {
         transferManager.upload(context, host, sources, dir, openSession)
     }
@@ -575,6 +579,11 @@ private fun sftpDetails(entry: RemoteFileEntry): String = listOfNotNull(
 internal fun canDispatchSafTransfer(isCovered: Boolean, vaultAccessGate: VaultAccessGate): Boolean =
     !isCovered && vaultAccessGate.isVaultAccessible()
 
+/** A toast, as the lock screen is about to cover the snackbar. */
+private fun showTransferRefused(context: Context) {
+    Toast.makeText(context, "The app was locked. Start the transfer again.", Toast.LENGTH_LONG).show()
+}
+
 internal data class SftpPreviewCopyResult(
     val copiedText: String,
     val wasTruncated: Boolean,
@@ -678,15 +687,22 @@ private fun SftpBrowserContent(
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val path = downloadPath
         downloadPath = null
-        if (uri != null && path != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+        if (uri == null || path == null) return@rememberLauncherForActivityResult
+        if (canDispatchSafTransfer(isCovered, vaultAccessGate)) {
             browser.download(path, uri)
+        } else {
+            browser.discardDownloadTarget(uri)
+            showTransferRefused(context)
         }
     }
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val dir = uploadDir
         uploadDir = null
-        if (dir != null && canDispatchSafTransfer(isCovered, vaultAccessGate)) {
+        if (uris.isEmpty() || dir == null) return@rememberLauncherForActivityResult
+        if (canDispatchSafTransfer(isCovered, vaultAccessGate)) {
             browser.upload(uris, dir)
+        } else {
+            showTransferRefused(context)
         }
     }
 
