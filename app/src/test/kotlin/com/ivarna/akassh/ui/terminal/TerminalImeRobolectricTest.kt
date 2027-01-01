@@ -94,6 +94,13 @@ class TerminalImeRobolectricTest {
         assertEquals("héllo \uD83D\uDE00", sent())
     }
 
+    @Test
+    fun imeCommitOfALoneSurrogate_isAReplacementCharacter() {
+        ime.commitText("\uDE00", 1)
+        ime.commitText("\uD83Da", 1)
+        assertEquals("\uFFFD\uFFFDa", sent())
+    }
+
     /** Everything sent so far; the marker shows that the writer thread caught up. */
     private fun sent(): String {
         val marker = "<end>"

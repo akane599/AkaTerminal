@@ -447,13 +447,12 @@ public final class TerminalView extends View {
                 for (int i = 0; i < textLengthInChars; i++) {
                     char firstChar = text.charAt(i);
                     int codePoint;
-                    if (Character.isHighSurrogate(firstChar)) {
-                        if (++i < textLengthInChars) {
-                            codePoint = Character.toCodePoint(firstChar, text.charAt(i));
-                        } else {
-                            // At end of string, with no low surrogate following the high:
-                            codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
-                        }
+                    if (Character.isHighSurrogate(firstChar) && i + 1 < textLengthInChars
+                        && Character.isLowSurrogate(text.charAt(i + 1))) {
+                        codePoint = Character.toCodePoint(firstChar, text.charAt(++i));
+                    } else if (Character.isSurrogate(firstChar)) {
+                        // Half of a pair, which no code point is.
+                        codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
                     } else {
                         codePoint = firstChar;
                     }
