@@ -3,6 +3,7 @@ package com.ivarna.akassh.core.ssh
 import com.ivarna.akassh.RealServerTestGate
 import com.ivarna.akassh.core.sftp.SftpRepository
 import com.ivarna.akassh.core.tunnel.TunnelManager
+import com.ivarna.akassh.core.tunnel.TunnelStatus
 import com.ivarna.akassh.core.vault.AuthMethod
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostLookup
@@ -39,7 +40,9 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /** Talks to an sshd that it starts for itself; skips locally when absent, fails in CI. */
@@ -198,6 +201,39 @@ class SshRealServerIntegrationTest {
         }
         assertTrue(terminal.isConnected)
         assertEquals(0, manager.execCommand(profile, lookup, FakeInteraction(), "true").exitCode)
+    }
+
+    /** Nothing else fails an idle tunnel whose connection of its own is gone. */
+    @Test(timeout = TIMEOUT_MS)
+    fun tunnelWhoseConnectionTheNetworkEnds_failsByItself_whileOneTheAppClosesIsNotReported() = runBlocking {
+        val lost = AtomicInteger()
+        val dialer = JschDialer(HostKeyVerifier(FakeKnownHosts()))
+        val closedByApp = dialer.dial(profile, lookup, FakeInteraction(), SshConnectOptions(), via = null)
+        closedByApp.setOnLost { lost.incrementAndGet() }
+        closedByApp.disconnect()
+        assertEquals(0, lost.get())
+
+        val counts = LinkedBlockingQueue<Int>()
+        lateinit var tunnels: TunnelManager
+        val connections = SshConnectionManager(
+            dialer,
+            Dispatchers.IO,
+            onConnectionLost = {
+                lost.incrementAndGet()
+                tunnels.refreshLiveness()
+            },
+        )
+        tunnels = TunnelManager(connections, { counts += it })
+        val rule = PortForwardRule("r", "r", profile.id, ForwardDirection.LOCAL, localPort = 0, remotePort = 9)
+        tunnels.startTunnel(rule, profile, lookup, FakeInteraction()).getOrThrow()
+        assertEquals(1, counts.poll(5, TimeUnit.SECONDS))
+
+        network.close()
+
+        assertEquals(0, counts.poll(5, TimeUnit.SECONDS))
+        assertEquals(TunnelStatus.ERROR, tunnels.activeTunnels.value.single().status)
+        assertEquals(1, lost.get())
+        connections.closeAll()
     }
 
     @Test(timeout = TIMEOUT_MS)

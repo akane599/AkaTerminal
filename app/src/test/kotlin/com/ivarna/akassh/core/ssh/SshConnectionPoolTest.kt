@@ -501,6 +501,24 @@ class SshConnectionPoolTest {
     }
 
     @Test
+    fun connectionEndedByTheServer_isReportedInTheBackground() = runTest {
+        var lost = 0
+        val manager = SshConnectionManager(
+            dialer,
+            StandardTestDispatcher(testScheduler),
+            onConnectionLost = { lost++ },
+        )
+        val lease = manager.acquire(a, FakeLookup(a), interaction)
+        val link = dialer.links.single()
+
+        link.endByItself()
+        assertEquals("not on the thread that ended it", 0, lost)
+        testScheduler.runCurrent()
+        assertEquals(1, lost)
+        assertFalse(lease.isConnected)
+    }
+
+    @Test
     fun unansweredProbe_isNoProofWhileTheReaderIsBusy_orInTheBackground() = runTest {
         val manager = managerOn(testScheduler)
         val lookup = FakeLookup(a)
@@ -824,6 +842,16 @@ class SshConnectionPoolTest {
         var onBeforeDisconnect: () -> Unit = {}
         var onAbort: () -> Unit = {}
         var customSession: Session? = null
+        private var onLost: () -> Unit = {}
+
+        fun endByItself() {
+            isConnected = false
+            onLost()
+        }
+
+        override fun setOnLost(listener: () -> Unit) {
+            onLost = listener
+        }
 
         override var lastReadAtNanos = System.nanoTime()
         override var isAwaitingData = true

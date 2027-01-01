@@ -91,6 +91,12 @@ internal interface SshLink {
      */
     fun setKeepAliveSeconds(seconds: Int): Boolean
 
+    /**
+     * [listener] runs once if the connection ends without [disconnect] or [abort]: the server or the
+     * network ended it. On the thread that noticed, mostly JSch's reader, or at once if it has ended already.
+     */
+    fun setOnLost(listener: () -> Unit)
+
     /** Sends one keepalive, which the server answers. Network I/O. */
     fun probe()
 
@@ -124,6 +130,8 @@ internal fun interface SshDialer {
  *
  * @param onDeadSessionDetected called in the background after a connection that didn't answer its
  *   [probe][SshLink.probe] was cut off. Its leases aren't connected any more by then.
+ * @param onConnectionLost called in the background once for each connection that the server or the
+ *   network ended, not this pool. Its leases aren't connected any more by then.
  */
 class SshConnectionManager internal constructor(
     private val dialer: SshDialer,
@@ -131,10 +139,18 @@ class SshConnectionManager internal constructor(
     private val onDeadSessionDetected: () -> Unit = {},
     private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
     private val closeTimeoutMs: Long = CLOSE_TIMEOUT_MS,
+    private val onConnectionLost: () -> Unit = {},
 ) : SshConnector {
 
-    constructor(knownHosts: KnownHostsStore, onDeadSessionDetected: () -> Unit = {}) :
-        this(JschDialer(HostKeyVerifier(knownHosts)), onDeadSessionDetected = onDeadSessionDetected)
+    constructor(
+        knownHosts: KnownHostsStore,
+        onDeadSessionDetected: () -> Unit = {},
+        onConnectionLost: () -> Unit = {},
+    ) : this(
+        JschDialer(HostKeyVerifier(knownHosts)),
+        onDeadSessionDetected = onDeadSessionDetected,
+        onConnectionLost = onConnectionLost,
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
@@ -355,6 +371,8 @@ class SshConnectionManager internal constructor(
             connection.hop.poolKey?.let { pool[it] = connection }
             keepAlivePolicy?.let { keepAlivePolicyCount to it }
         }
+        // Not on JSch's reader, which the listener must not hold up.
+        connection.link.setOnLost { scope.launch { onConnectionLost() } }
         if (currentPolicy != null) {
             val (policyCount, policy) = currentPolicy
             applyKeepAlivePolicy(

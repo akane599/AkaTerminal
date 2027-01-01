@@ -125,7 +125,12 @@ object AppRuntime {
             vaultFile = File(appContext.filesDir, "vault/vault.enc"),
             cipher = AndroidKeystoreVaultCipher(),
         )
-        ssh = SshConnectionManager(vault, onDeadSessionDetected = ::onDeadSession)
+        ssh = SshConnectionManager(
+            vault,
+            onDeadSessionDetected = ::onDeadSession,
+            // A tunnel's connection is its own: no terminal session ends with it.
+            onConnectionLost = { tunnels.refreshLiveness() },
+        )
         interactionBridge = SshInteractionBridge()
         tunnels = TunnelManager(
             connector = ssh,

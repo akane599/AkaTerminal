@@ -321,9 +321,14 @@ private class JschLink(
         return new > 0 && (old == 0 || new < old)
     }
 
+    override fun setOnLost(listener: () -> Unit) = sockets.setOnLost(listener)
+
     override fun probe() = session.sendKeepAliveMsg()
 
-    override fun disconnect() = session.disconnect()
+    override fun disconnect() {
+        sockets.expectClose()
+        session.disconnect()
+    }
 
     override fun abort() {
         // First, as it ends any I/O on the socket: JSch says goodbye to every channel, and would wait
@@ -368,6 +373,39 @@ internal class TrackingSocketFactory(
     @Volatile
     var isBroken = false
         private set
+
+    private val isEnded = AtomicBoolean()
+
+    @Volatile
+    private var isCloseExpected = false
+
+    // Guarded by this.
+    private var onLost: (() -> Unit)? = null
+    private var isLost = false
+
+    /** See [SshLink.setOnLost]. */
+    fun setOnLost(listener: () -> Unit) {
+        val hasEnded = synchronized(this) {
+            onLost = listener
+            isLost
+        }
+        if (hasEnded) listener()
+    }
+
+    /** The connection is about to be closed on purpose, which [setOnLost]'s listener isn't told. */
+    fun expectClose() {
+        isCloseExpected = true
+    }
+
+    /** JSch closes the input whenever the session ends, whoever ended it. */
+    private fun onInputClosed() {
+        if (!isEnded.compareAndSet(false, true) || isCloseExpected) return
+        val listener = synchronized(this) {
+            isLost = true
+            onLost
+        }
+        listener?.invoke()
+    }
 
     override fun createSocket(host: String, port: Int): Socket {
         val addresses = resolveAddresses(host)
@@ -430,6 +468,7 @@ internal class TrackingSocketFactory(
     /** Closes the socket, which ends any I/O on it, and refuses to open another. */
     @Synchronized
     fun abort() {
+        isCloseExpected = true
         isAborted = true
         runCatching { current?.close() }
     }
@@ -446,6 +485,14 @@ internal class TrackingSocketFactory(
         override fun read(): Int = watch { super.read() }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int = watch { super.read(b, off, len) }
+
+        override fun close() {
+            try {
+                super.close()
+            } finally {
+                onInputClosed()
+            }
+        }
 
         private inline fun watch(read: () -> Int): Int {
             isAwaitingData = true

@@ -226,6 +226,8 @@ class AppRuntimeWiringRobolectricTest {
             return false
         }
 
+        override fun setOnLost(listener: () -> Unit) = Unit
+
         override fun probe() = Unit
 
         override fun disconnect() {
