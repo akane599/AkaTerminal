@@ -125,6 +125,86 @@ public class TerminalEmulatorUpstreamSyncTest {
         assertEquals(TextStyle.COLOR_INDEX_BACKGROUND, TextStyle.decodeBackColor(emu.getScreen().getStyleAt(2, 0)));
     }
 
+    /** 12x3 with DECLRMM on and the margins at columns 3 to 8 (1-based): the cursor can be left of, inside or right of them. */
+    private static TerminalEmulator marginScreen(boolean leftRightMarginMode) {
+        TerminalEmulator emu = new TerminalEmulator(new TerminalEmulatorSecurityTest.RecordingOutput(), 12, 3, 100, null);
+        TerminalEmulatorSecurityTest.feed(emu, "abcdefghijkl\r\nABCDEFGHIJKL\r\n0123456789xy");
+        if (leftRightMarginMode) TerminalEmulatorSecurityTest.feed(emu, "\u001b[?69h\u001b[3;8s");
+        return emu;
+    }
+
+    private static String afterAt(boolean leftRightMarginMode, int column, String sequence) {
+        TerminalEmulator emu = marginScreen(leftRightMarginMode);
+        TerminalEmulatorSecurityTest.feed(emu, "\u001b[2;" + column + "H" + sequence);
+        return emu.getScreen().getTranscriptTextWithoutJoinedLines();
+    }
+
+    private static int columnAfter(boolean leftRightMarginMode, int column, String sequence) {
+        TerminalEmulator emu = marginScreen(leftRightMarginMode);
+        TerminalEmulatorSecurityTest.feed(emu, "\u001b[2;" + column + "H" + sequence);
+        return emu.getCursorCol();
+    }
+
+    @Test
+    public void horizontalMargins_limitLineAndCharacterEditing() {
+        String unchanged = "abcdefghijkl\nABCDEFGHIJKL\n0123456789xy";
+        assertEquals("abcdefghijkl\nAB234567IJKL\n01      89xy", afterAt(true, 5, "\u001b[M"));
+        assertEquals("abcdefghijkl\nAB      IJKL\n01CDEFGH89xy", afterAt(true, 5, "\u001b[L"));
+        assertEquals("abcdefghijkl\nABCD  EFIJKL\n0123456789xy", afterAt(true, 5, "\u001b[2@"));
+        assertEquals("abcdefghijkl\nABCDGH  IJKL\n0123456789xy", afterAt(true, 5, "\u001b[2P"));
+        for (int outside : new int[]{1, 10}) {
+            for (String sequence : new String[]{"\u001b[M", "\u001b[L", "\u001b[2@", "\u001b[2P"}) {
+                assertEquals(outside + sequence, unchanged, afterAt(true, outside, sequence));
+            }
+        }
+
+        // Without DECLRMM the same operations span the whole width.
+        assertEquals("abcdefghijkl\n0123456789xy", afterAt(false, 5, "\u001b[M").trim());
+        assertEquals("abcdefghijkl\n\nABCDEFGHIJKL", afterAt(false, 5, "\u001b[L"));
+        assertEquals("abcdefghijkl\nABCD  EFGHIJ\n0123456789xy", afterAt(false, 5, "\u001b[2@"));
+        assertEquals("abcdefghijkl\nABCDGHIJKL\n0123456789xy", afterAt(false, 5, "\u001b[2P"));
+    }
+
+    @Test
+    public void horizontalMargins_limitCursorMovesAndPrintingThatStartInside() {
+        // {start column (1-based), expected column (0-based)} for the left of, inside and right of the margins.
+        String[] sequences = {"\t", "\u001b[I", "\u001b[20C", "\u001b[20D", "\r"};
+        int[][] expected = {
+            {7, 7, 11}, // HT
+            {7, 7, 11}, // CHT
+            {7, 7, 11}, // CUF
+            {0, 2, 2}, // CUB
+            {0, 2, 2}, // CR
+        };
+        int[] starts = {2, 5, 10};
+        for (int i = 0; i < sequences.length; i++) {
+            for (int j = 0; j < starts.length; j++) {
+                assertEquals(i + "/" + starts[j], expected[i][j], columnAfter(true, starts[j], sequences[i]));
+            }
+        }
+        assertEquals(10, columnAfter(true, 10, "\u001b[C"));
+
+        // Printing right of the margins goes on to the edge of the screen.
+        assertEquals("abcdefghijkl\nABCDEFGHIxyz\n0123456789xy", afterAt(true, 10, "xyz"));
+        assertEquals(11, columnAfter(true, 10, "xyz"));
+        // Inside and left of them it wraps at the right margin to the left margin.
+        assertEquals("abcdefghijkl\nABCDEFtuIJKL\n01v3456789xy", afterAt(true, 7, "tuv"));
+        assertEquals("abcdefghijkl\nrstuvwxyIJKL\n01z3456789xy", afterAt(true, 1, "rstuvwxyz"));
+
+        // Without DECLRMM: whole width, and a full line wraps onto the next one.
+        int[][] fullWidth = {{8, 8, 11}, {8, 8, 11}, {11, 11, 11}, {0, 0, 0}, {0, 0, 0}};
+        for (int i = 0; i < sequences.length; i++) {
+            for (int j = 0; j < starts.length; j++) {
+                assertEquals(i + "/" + starts[j], fullWidth[i][j], columnAfter(false, starts[j], sequences[i]));
+            }
+        }
+        TerminalEmulator emu = marginScreen(false);
+        TerminalEmulatorSecurityTest.feed(emu, "\u001b[2;10Hxyz!");
+        assertEquals("abcdefghijkl\nABCDEFGHIxyz!123456789xy", emu.getScreen().getTranscriptText());
+        assertTrue(emu.getScreen().getLineWrap(1));
+        assertEquals(1, emu.getCursorCol());
+    }
+
     @Test
     public void terminalBuffer_getSelectedTextRespectsJoinBackLines_andRejectsNegativeCoords() {
         TerminalEmulator emu = new TerminalEmulator(

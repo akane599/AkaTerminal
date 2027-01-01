@@ -701,7 +701,7 @@ public final class TerminalEmulator {
                 doLinefeed();
                 break;
             case 13: // Carriage return (CR, \r).
-                setCursorCol(mLeftMargin);
+                setCursorCol(leftEdge());
                 break;
             case 14: // Shift Out (Ctrl-N, SO) → Switch to Alternate Character Set. This invokes the G1 character set.
                 mUseLineDrawingUsesG0 = false;
@@ -1181,9 +1181,24 @@ public final class TerminalEmulator {
     }
 
     private int nextTabStop(int numTabs) {
-        for (int i = mCursorCol + 1; i < mColumns; i++)
-            if (mTabStop[i] && --numTabs == 0) return Math.min(i, mRightMargin);
-        return mRightMargin - 1;
+        final int lastColumn = rightEdge() - 1;
+        for (int i = mCursorCol + 1; i < lastColumn; i++)
+            if (mTabStop[i] && --numTabs == 0) return i;
+        return lastColumn;
+    }
+
+    /** Moving right, the cursor stops before the right margin, or before the screen edge when it is beyond the margin. */
+    private int rightEdge() {
+        return mCursorCol < mRightMargin ? mRightMargin : mColumns;
+    }
+
+    /** Moving left, the cursor stops at the left margin, or at the screen edge when it is left of the margin. */
+    private int leftEdge() {
+        return mCursorCol >= mLeftMargin ? mLeftMargin : 0;
+    }
+
+    private boolean isCursorOutsideHorizontalMargins() {
+        return mCursorCol < mLeftMargin || mCursorCol >= mRightMargin;
     }
 
     /**
@@ -1676,7 +1691,8 @@ public final class TerminalEmulator {
             case '@': {
                 // "CSI{n}@" - Insert ${n} space characters (ICH) - http://www.vt100.net/docs/vt510-rm/ICH.
                 mAboutToAutoWrap = false;
-                int columnsAfterCursor = mColumns - mCursorCol;
+                if (isCursorOutsideHorizontalMargins()) break;
+                int columnsAfterCursor = mRightMargin - mCursorCol;
                 int spacesToInsert = Math.min(getArg0(1), columnsAfterCursor);
                 int charsToMove = columnsAfterCursor - spacesToInsert;
                 mScreen.blockCopy(mCursorCol, mCursorRow, charsToMove, 1, mCursorCol + spacesToInsert, mCursorRow);
@@ -1691,10 +1707,10 @@ public final class TerminalEmulator {
                 break;
             case 'C': // "CSI${n}C" - Cursor forward (CUF).
             case 'a': // "CSI${n}a" - Horizontal position relative (HPR). From ISO-6428/ECMA-48.
-                setCursorCol(Math.min(mRightMargin - 1, mCursorCol + getArg0(1)));
+                setCursorCol(Math.min(rightEdge() - 1, mCursorCol + getArg0(1)));
                 break;
             case 'D': // "CSI${n}D" - Cursor backward (CUB) ${n} columns.
-                setCursorCol(Math.max(mLeftMargin, mCursorCol - getArg0(1)));
+                setCursorCol(Math.max(leftEdge(), mCursorCol - getArg0(1)));
                 break;
             case 'E': // "CSI{n}E - Cursor Next Line (CNL). From ISO-6428/ECMA-48.
             {
@@ -1763,23 +1779,25 @@ public final class TerminalEmulator {
                 break;
             case 'L': // "${CSI}{N}L" - insert ${N} lines (IL).
             {
-                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin) break;
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin || isCursorOutsideHorizontalMargins()) break;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToInsert = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToInsert;
-                mScreen.blockCopy(0, mCursorRow, mColumns, linesToMove, 0, mCursorRow + linesToInsert);
-                blockClear(0, mCursorRow, mColumns, linesToInsert);
+                int width = mRightMargin - mLeftMargin;
+                mScreen.blockCopy(mLeftMargin, mCursorRow, width, linesToMove, mLeftMargin, mCursorRow + linesToInsert);
+                blockClear(mLeftMargin, mCursorRow, width, linesToInsert);
             }
             break;
             case 'M': // "${CSI}${N}M" - delete N lines (DL).
             {
                 mAboutToAutoWrap = false;
-                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin) break;
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin || isCursorOutsideHorizontalMargins()) break;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToDelete = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToDelete;
-                mScreen.blockCopy(0, mCursorRow + linesToDelete, mColumns, linesToMove, 0, mCursorRow);
-                blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
+                int width = mRightMargin - mLeftMargin;
+                mScreen.blockCopy(mLeftMargin, mCursorRow + linesToDelete, width, linesToMove, mLeftMargin, mCursorRow);
+                blockClear(mLeftMargin, mCursorRow + linesToMove, width, linesToDelete);
             }
             break;
             case 'P': // "${CSI}{N}P" - delete ${N} characters (DCH).
@@ -1790,7 +1808,8 @@ public final class TerminalEmulator {
                 // Character attributes move with the characters. The terminal adds blank spaces with no visual character
                 // attributes at the right margin. DCH has no effect outside the scrolling margins."
                 mAboutToAutoWrap = false;
-                int cellsAfterCursor = mColumns - mCursorCol;
+                if (isCursorOutsideHorizontalMargins()) break;
+                int cellsAfterCursor = mRightMargin - mCursorCol;
                 int cellsToDelete = Math.min(getArg0(1), cellsAfterCursor);
                 int cellsToMove = cellsAfterCursor - cellsToDelete;
                 mScreen.blockCopy(mCursorCol + cellsToDelete, mCursorRow, cellsToMove, 1, mCursorCol, mCursorRow);
@@ -2610,7 +2629,7 @@ public final class TerminalEmulator {
 
         final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
         final int displayWidth = WcWidth.width(codePoint);
-        final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1 || mCursorCol == mColumns - 1;
+        final boolean cursorInLastColumn = mCursorCol == rightEdge() - 1;
 
         if (autoWrap) {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {
@@ -2628,11 +2647,12 @@ public final class TerminalEmulator {
             return;
         }
 
+        final int rightEdge = rightEdge();
         if (mInsertMode && displayWidth > 0) {
             // Move character to right one space.
             int destCol = mCursorCol + displayWidth;
-            if (destCol < mRightMargin)
-                mScreen.blockCopy(mCursorCol, mCursorRow, mRightMargin - destCol, 1, destCol, mCursorRow);
+            if (destCol < rightEdge)
+                mScreen.blockCopy(mCursorCol, mCursorRow, rightEdge - destCol, 1, destCol, mCursorRow);
         }
 
         int offsetDueToCombiningChar = ((displayWidth <= 0 && mCursorCol > 0 && !mAboutToAutoWrap) ? 1 : 0);
@@ -2641,9 +2661,9 @@ public final class TerminalEmulator {
         mScreen.setChar(column, mCursorRow, codePoint, getStyle());
 
         if (autoWrap && displayWidth > 0)
-            mAboutToAutoWrap = (mCursorCol == mRightMargin - displayWidth);
+            mAboutToAutoWrap = (mCursorCol == rightEdge - displayWidth);
 
-        mCursorCol = Math.min(mCursorCol + displayWidth, mRightMargin - 1);
+        mCursorCol = Math.min(mCursorCol + displayWidth, rightEdge - 1);
     }
 
     private void setCursorRow(int row) {
