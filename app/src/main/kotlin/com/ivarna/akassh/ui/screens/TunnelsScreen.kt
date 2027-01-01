@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import com.ivarna.akassh.core.tunnel.ActiveTunnel
 import com.ivarna.akassh.core.tunnel.TunnelStatus
+import com.ivarna.akassh.core.vault.ConnectionProtocol
 import com.ivarna.akassh.core.vault.ForwardDirection
 import com.ivarna.akassh.core.vault.HostProfile
 import com.ivarna.akassh.core.vault.PortForwardRule
@@ -644,7 +645,11 @@ private fun PortForwardEditorDialog(
             CompositionLocalProvider(LocalInTile provides true) {
                 SettingsPageSwitchRow(
                     title = "Auto-start with SSH session",
-                    supporting = "Starts when you open a terminal on this host",
+                    supporting = if (selectedHost?.protocol == ConnectionProtocol.MOSH) {
+                        "Mosh sessions don't start it. Use the switch in the list."
+                    } else {
+                        "Starts when you open a terminal on this host"
+                    },
                     checked = autoStart,
                     onCheckedChange = { autoStart = it },
                 )
