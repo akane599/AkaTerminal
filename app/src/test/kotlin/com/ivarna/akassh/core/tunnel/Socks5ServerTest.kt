@@ -218,6 +218,15 @@ class Socks5ServerTest {
     }
 
     @Test
+    fun `the port is free as soon as close returns`() {
+        repeat(100) {
+            val server = server(unused())
+            server.close()
+            ServerSocket(server.boundPort, 1, LOOPBACK).close()
+        }
+    }
+
+    @Test
     fun `a connection that comes up after closing is closed`() {
         val isConnecting = CountDownLatch(1)
         val mayConnect = CountDownLatch(1)

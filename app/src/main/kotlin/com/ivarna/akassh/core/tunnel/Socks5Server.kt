@@ -18,6 +18,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A TCP connection made from the far end of the tunnel. */
@@ -77,6 +79,7 @@ class Socks5Server internal constructor(
     /** Guards itself and [isClosed]. */
     private val clients = HashSet<Client>()
     private var isClosed = false
+    private val acceptEnded = CountDownLatch(1)
 
     init {
         val releaseServer = acquireSharedServer()
@@ -86,10 +89,13 @@ class Socks5Server internal constructor(
             } finally {
                 releaseServer()
             }
-        }.invokeOnCompletion { releaseServer() }
+        }.invokeOnCompletion {
+            releaseServer()
+            acceptEnded.countDown()
+        }
     }
 
-    /** Stops listening and drops every connection. */
+    /** Stops listening and drops every connection. Waits up to a second until the port is free again. */
     override fun close() {
         val open = synchronized(clients) {
             isClosed = true
@@ -98,6 +104,12 @@ class Socks5Server internal constructor(
         runCatching { serverSocket.close() }
         open.forEach { it.close() }
         scope.cancel()
+        // The kernel keeps the port until the thread in accept() has left it.
+        try {
+            acceptEnded.await(ACCEPT_END_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     private suspend fun acceptClients() {
@@ -278,6 +290,7 @@ class Socks5Server internal constructor(
         const val BUFFER_BYTES = 8 * 1024
         const val HANDSHAKE_TIMEOUT_MS = 15_000
         const val ACCEPT_RETRY_MS = 200L
+        const val ACCEPT_END_TIMEOUT_MS = 1_000L
 
         private val sharedDispatcher = Dispatchers.IO.limitedParallelism(MAX_SHARED_THREADS)
         private val sharedPoolLock = Any()
