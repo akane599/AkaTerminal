@@ -447,6 +447,16 @@ class TerminalScrollRobolectricTest {
         assertEquals(0, sentCount(view, "\u001b[<"))
     }
 
+    @Test
+    fun liftingTheFingersAfterAPinch_isNoClick() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+
+        pinch(view)
+        idle(600)
+
+        assertEquals(0, sentCount(view, "\u001b[<0;"))
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */
@@ -512,6 +522,35 @@ class TerminalScrollRobolectricTest {
     private fun mouse(view: TerminalView, action: Int, y: Float) = touch(
         view, action, y, InputDevice.SOURCE_MOUSE, if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_PRIMARY,
     )
+
+    /** Two fingers that move apart around a midpoint that stays where it is. */
+    private fun pinch(view: TerminalView) {
+        val downTime = SystemClock.uptimeMillis()
+        fun send(action: Int, vararg xs: Float) {
+            val pointers = Array(xs.size) { i -> MotionEvent.PointerProperties().apply { id = i } }
+            val positions = Array(xs.size) { i ->
+                MotionEvent.PointerCoords().apply { x = xs[i]; y = 300f; pressure = 1f; size = 1f }
+            }
+            val event = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), action, xs.size, pointers, positions,
+                0, 0, 1f, 1f, 1, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            try {
+                view.dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 200f)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 200f, 280f)
+        for (step in 1..5) {
+            ShadowLooper.idleMainLooper(10, TimeUnit.MILLISECONDS)
+            send(MotionEvent.ACTION_MOVE, 200f - step * 10, 280f + step * 10)
+        }
+        send(MotionEvent.ACTION_POINTER_UP or second, 150f, 330f)
+        send(MotionEvent.ACTION_UP, 150f)
+    }
 
     private fun middleButton(view: TerminalView, action: Int, y: Float) =
         touch(view, action, y, InputDevice.SOURCE_MOUSE, if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_TERTIARY)

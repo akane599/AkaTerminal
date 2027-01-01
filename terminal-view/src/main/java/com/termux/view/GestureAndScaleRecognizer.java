@@ -30,6 +30,8 @@ final class GestureAndScaleRecognizer {
     private final ScaleGestureDetector mScaleDetector;
     final Listener mListener;
     boolean isAfterLongPress;
+    /** Whether another finger came down since ACTION_DOWN: lifting the fingers after a pinch is no tap. */
+    boolean isMultiTouch;
 
     public GestureAndScaleRecognizer(Context context, Listener listener) {
         mListener = listener;
@@ -91,12 +93,16 @@ final class GestureAndScaleRecognizer {
     public void onTouchEvent(MotionEvent event) {
         mGestureDetector.onTouchEvent(event);
         mScaleDetector.onTouchEvent(event);
-        switch (event.getAction()) {
+        switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 isAfterLongPress = false;
+                isMultiTouch = false;
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                isMultiTouch = true;
                 break;
             case MotionEvent.ACTION_UP:
-                if (!isAfterLongPress) {
+                if (!isAfterLongPress && !isMultiTouch) {
                     // This behaviour is desired when in e.g. vim with mouse events, where we do not
                     // want to move the cursor when lifting finger after a long press.
                     mListener.onUp(event);
