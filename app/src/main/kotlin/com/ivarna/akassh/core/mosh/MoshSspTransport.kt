@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.DatagramPacket
@@ -1036,10 +1037,8 @@ class MoshSspTransport private constructor(
 
         if (isApplicable) {
             val includeBlank = instruction.oldNum == 0L && diff.isNotEmpty()
-            var totalBytes = if (includeBlank) BLANK_SCREEN.size else 0
-            for (action in screen) {
-                if (action is HostAction.HostBytes) totalBytes += action.bytes.size
-            }
+            val hostBytes = screen.sumOf { if (it is HostAction.HostBytes) it.bytes.size else 0 }
+            val totalBytes = hostBytes + if (includeBlank) BLANK_SCREEN.size else 0
             if (totalBytes > 0) {
                 val frame = ByteArray(totalBytes)
                 var pos = 0
@@ -1053,7 +1052,8 @@ class MoshSspTransport private constructor(
                         pos += action.bytes.size
                     }
                 }
-                outputFrame(frame, listener)
+                val isFromOlderState = java.lang.Long.compareUnsigned(instruction.oldNum, remoteNum) < 0
+                outputFrame(if (isFromOlderState) withoutReplay(frame, totalBytes - hostBytes) else frame, listener)
             }
         }
 
@@ -1080,6 +1080,44 @@ class MoshSspTransport private constructor(
      */
     private fun isApplicable(instruction: TransportInstruction, screen: List<HostAction>): Boolean =
         instruction.oldNum == remoteNum || instruction.oldNum == 0L || screen.any { it is HostAction.Resize }
+
+    /**
+     * The [frame] of a diff that starts from an older state than the shown one, without the bell and the
+     * clipboard: mosh-server sends them ahead of its reset if they changed since that older state, so they
+     * may have been output already. New ones look the same and are lost too, which is better than replacing
+     * what the user has copied since. Title and reverse video are only sent if they differ from the older
+     * state, so the ones here have to stay, and reverse video is off unless the server turns it on.
+     *
+     * Without a reset in the server's bytes, which begin at [start], the frame stays as it is.
+     */
+    private fun withoutReplay(frame: ByteArray, start: Int): ByteArray {
+        val kept = ByteArrayOutputStream(frame.size + NORMAL_VIDEO.size)
+        kept.write(frame, 0, start)
+        kept.write(NORMAL_VIDEO, 0, NORMAL_VIDEO.size)
+        var pos = start
+        while (pos < frame.size) {
+            if (frame.hasAt(pos, RESET)) {
+                kept.write(frame, pos, frame.size - pos)
+                return kept.toByteArray()
+            }
+            val next = if (frame.hasAt(pos, OSC)) oscEnd(frame, pos) else pos + 1
+            if (frame[pos] != BEL && !frame.hasAt(pos, OSC_CLIPBOARD)) kept.write(frame, pos, next - pos)
+            pos = next
+        }
+        return frame
+    }
+
+    /** Where the OSC string at [start] ends, by the terminal's rules: after a BEL or `ESC \`. */
+    private fun oscEnd(frame: ByteArray, start: Int): Int {
+        for (pos in start + OSC.size until frame.size) {
+            if (frame[pos] == BEL) return pos + 1
+            if (frame.hasAt(pos, STRING_TERMINATOR)) return pos + STRING_TERMINATOR.size
+        }
+        return frame.size
+    }
+
+    private fun ByteArray.hasAt(pos: Int, sequence: ByteArray): Boolean =
+        size - pos >= sequence.size && sequence.indices.all { this[pos + it] == sequence[it] }
 
     /** Blocks while the terminal is behind, and with it the receiving: what gets lost is sent again. */
     private fun output(bytes: ByteArray, listener: TerminalTransport.Listener) = synchronized(receiveLock) {
@@ -1140,6 +1178,15 @@ class MoshSspTransport private constructor(
 
         val EMPTY = ByteArray(0)
         val APPLICATION_CURSOR_KEYS = "\u001b[?1h".encodeToByteArray()
+
+        const val BEL: Byte = 7
+        val OSC = "\u001b]".encodeToByteArray()
+        val OSC_CLIPBOARD = "\u001b]52;".encodeToByteArray()
+        val STRING_TERMINATOR = "\u001b\\".encodeToByteArray()
+        val NORMAL_VIDEO = "\u001b[?5l".encodeToByteArray()
+
+        /** With what mosh-server begins to draw the whole screen. */
+        val RESET = "\u001b[r\u001b[0m\u001b[H\u001b[2J".encodeToByteArray()
 
         /** A blank screen in the modes that state 0 stands for. */
         val BLANK_SCREEN = (

@@ -1031,6 +1031,51 @@ class MoshSspTransportTest {
         assertEquals(listOf(UserAction.Resize(100, 30)), server.received.last().actions)
     }
 
+    /** What the terminal gets for a diff from [old], with state 2 shown and the bell and a copy behind it. */
+    private fun shownAfterBellAndCopy(old: Long, vararg actions: HostAction): String {
+        val mosh = started()
+        sendAndAwaitProcessed(mosh) { server.send(0, 1, screen("one")) }
+        sendAndAwaitProcessed(mosh) { server.send(1, 2, screen("\u0007${COPY}two")) }
+        assertTrue(listener.output.endsWith("\u0007${COPY}two"))
+        val before = listener.output.length
+        sendAndAwaitProcessed(mosh) { server.send(old, 9, HostAction.Resize(99, 30), *actions) }
+        return listener.output.substring(before)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun resizeFromAnOlderState_repeatsNeitherBellNorCopy() {
+        val title = "\u001b]0;title\u0007"
+        assertEquals(
+            "\u001b[?5l$title\u001b[?5h${RESET}all\u0007",
+            shownAfterBellAndCopy(1, screen("\u0007$title$COPY\u001b[?5h$RESET" + "all\u0007")),
+        )
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun resizeFromAnOlderState_findsTheResetAcrossActions() {
+        val pieces = "\u0007$COPY${RESET}all".map { screen(it.toString()) }.toTypedArray()
+        assertEquals("\u001b[?5l${RESET}all", shownAfterBellAndCopy(1, *pieces))
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun resizeFromTheBlankScreen_repeatsNeitherBellNorCopy() {
+        val shown = shownAfterBellAndCopy(0, screen("\u0007$COPY${RESET}all"))
+        assertTrue(shown, shown.endsWith("${RESET}all"))
+        assertFalse(shown, "\u0007" in shown)
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun resizeWithoutAReset_isShownInFull() {
+        val diff = "\u0007$COPY\u001b]0;$RESET\u0007all"
+        assertEquals(diff, shownAfterBellAndCopy(1, screen(diff)))
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun resizeFromALostState_keepsItsBellAndCopy() {
+        val diff = "\u0007$COPY${RESET}all"
+        assertEquals(diff, shownAfterBellAndCopy(5, screen(diff)))
+    }
+
     @Test(timeout = TIMEOUT_MS)
     fun atomicFrameOutput_deliversBlankScreenAndMultipleHostBytesInOneCallback() {
         val frames = CopyOnWriteArrayList<String>()
@@ -1158,5 +1203,9 @@ class MoshSspTransportTest {
         const val RETRY_ADVANCE_MS = 1_200L
         const val MAX_PENDING_KEY_BYTES = 1024 * 1024
         const val WRITE_BYTES = 4096
+
+        /** How mosh-server sets the clipboard, and how it begins to draw everything. */
+        const val COPY = "\u001b]52;c;dHdv\u0007"
+        const val RESET = "\u001b[r\u001b[0m\u001b[H\u001b[2J"
     }
 }
