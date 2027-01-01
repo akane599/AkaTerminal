@@ -148,7 +148,7 @@ public final class TerminalSession extends TerminalOutput {
             initializeEmulator(columns, rows, 0, 0);
         } else {
             // The remote pty follows once the size settles (PtySizeCoalescer); the grid follows now.
-            if (mPtySize != null) mPtySize.request(columns, rows);
+            if (mPtySize != null && (columns != mEmulator.mColumns || rows != mEmulator.mRows)) mPtySize.request(columns, rows);
             mEmulator.resize(columns, rows);
         }
     }
@@ -159,7 +159,7 @@ public final class TerminalSession extends TerminalOutput {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
             // The remote pty follows once the size settles (PtySizeCoalescer); the grid follows now.
-            if (mPtySize != null) mPtySize.request(columns, rows);
+            if (mPtySize != null && (columns != mEmulator.mColumns || rows != mEmulator.mRows)) mPtySize.request(columns, rows);
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }
@@ -194,8 +194,16 @@ public final class TerminalSession extends TerminalOutput {
         if (mStarted || mEnded.get()) return;
         mStarted = true;
 
-        mPtySize = new PtySizeCoalescer(mMainThreadHandler, (cols, newRows) -> {
-            if (isRunning()) mTransport.resize(cols, newRows);
+        mPtySize = new PtySizeCoalescer(mMainThreadHandler, new PtySizeCoalescer.Sink() {
+            @Override
+            public void apply(int cols, int newRows) {
+                if (isRunning()) mTransport.resize(cols, newRows);
+            }
+
+            @Override
+            public void restored(int cols, int newRows) {
+                if (isRunning()) mTransport.refreshSize(cols, newRows);
+            }
         }, PtySizeCoalescer.DELAY_MS, columns, rows);
 
         new Thread(this::forwardInput, "TermSessionOutputWriter[" + mHandle + "]").start();

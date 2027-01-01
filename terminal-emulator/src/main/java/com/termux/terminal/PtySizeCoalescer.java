@@ -26,6 +26,12 @@ public final class PtySizeCoalescer {
 
     public interface Sink {
         void apply(int columns, int rows);
+
+        /**
+         * The size changed and came back to the one the pty has, which then heard of nothing. The grid in between
+         * may have lost rows, as the alternate screen keeps none that scroll out, so the program has to redraw.
+         */
+        default void restored(int columns, int rows) {}
     }
 
     private final Scheduler mScheduler;
@@ -47,6 +53,7 @@ public final class PtySizeCoalescer {
         mAppliedRows = rows;
     }
 
+    /** Call it only for a size that the grid has just changed to. */
     public void request(int columns, int rows) {
         mPendingColumns = columns;
         mPendingRows = rows;
@@ -71,7 +78,10 @@ public final class PtySizeCoalescer {
     void flush() {
         if (!mPending) return;
         mPending = false;
-        if (mPendingColumns == mAppliedColumns && mPendingRows == mAppliedRows) return;
+        if (mPendingColumns == mAppliedColumns && mPendingRows == mAppliedRows) {
+            mSink.restored(mAppliedColumns, mAppliedRows);
+            return;
+        }
         mAppliedColumns = mPendingColumns;
         mAppliedRows = mPendingRows;
         mSink.apply(mAppliedColumns, mAppliedRows);

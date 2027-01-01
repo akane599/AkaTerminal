@@ -127,6 +127,32 @@ public class TerminalSessionTransportTest {
     }
 
     @Test
+    public void resizeBurstThatEndsWhereItStarted_asksForARedraw() {
+        // The alternate screen keeps no rows that a smaller grid pushed out.
+        session.updateSize(COLUMNS, 10);
+        transport.receive("\u001b[?1049hline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5\r\nline-6");
+        mainThread.runMessages(session);
+        session.updateSize(COLUMNS, 6);
+        session.updateSize(COLUMNS, 10);
+        mainThread.runDelayed();
+
+        assertTrue(transport.resizes.toString(), transport.resizes.isEmpty());
+        assertEquals(List.of("40x10"), transport.refreshes);
+    }
+
+    @Test
+    public void sizeOfTheGrid_orOneChange_asksForNoRedraw() {
+        session.updateSize(COLUMNS, ROWS);
+        session.updateSize(COLUMNS, ROWS);
+        mainThread.runDelayed();
+        session.updateSize(COLUMNS, 8);
+        mainThread.runDelayed();
+
+        assertEquals(List.of("40x8"), transport.resizes);
+        assertTrue(transport.refreshes.toString(), transport.refreshes.isEmpty());
+    }
+
+    @Test
     public void pendingResize_isDroppedWhenTheSessionEnds() {
         session.updateSize(COLUMNS, ROWS);
         session.updateSize(COLUMNS, 20);
