@@ -66,6 +66,9 @@ interface SshInteraction {
 /**
  * Tunable connection options reflecting current battery/foreground policy.
  *
+ * @property connectTimeoutMs for the TCP connect and the key exchange, up to the host key check.
+ * @property loginTimeoutMs how long each answer of the server may take once its host key was accepted. As
+ *   sshd's LoginGraceTime: a second factor such as a push to a phone holds the answer until it is approved.
  * @property isolated connect separately, jump hosts included, instead of sharing the host's connection.
  *   JSch has one reader per connection: a forward whose client stops reading holds up everything on it.
  */
@@ -73,6 +76,7 @@ data class SshConnectOptions(
     val foregroundKeepAliveSeconds: Int = 45,
     val backgroundKeepAliveSeconds: Int = 0,
     val connectTimeoutMs: Int = 15_000,
+    val loginTimeoutMs: Int = 120_000,
     val isInBackground: Boolean = false,
     val isolated: Boolean = false,
 ) {

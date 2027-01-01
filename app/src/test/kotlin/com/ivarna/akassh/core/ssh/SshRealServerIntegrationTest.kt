@@ -54,6 +54,10 @@ class SshRealServerIntegrationTest {
     private lateinit var manager: SshConnectionManager
     private lateinit var profile: HostProfile
     private lateinit var lookup: HostLookup
+    private lateinit var baseConfig: String
+    private lateinit var config: File
+    private lateinit var sshdLog: File
+    private var serverPort = 0
 
     @Before
     fun startServer() {
@@ -67,30 +71,21 @@ class SshRealServerIntegrationTest {
         }
         val key = SshKeyManager.generateKey("user", KeyAlgorithm.ED25519)
         val authorized = temp.newFile("authorized_keys").apply { writeText(key.publicKeyOpenSsh + "\n") }
-        val port = ServerSocket(0).use { it.localPort }
-        val config = temp.newFile("sshd_config").apply {
-            writeText(
-                """
-                ListenAddress 127.0.0.1:$port
-                HostKey $hostKey
-                AuthorizedKeysFile $authorized
-                PidFile none
-                StrictModes no
-                UsePAM no
-                Subsystem sftp $SFTP_SERVER
-                """.trimIndent() + "\n",
-            )
-        }
-        val sshdLog = temp.newFile("sshd.log")
-        server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
-            .redirectErrorStream(true).redirectOutput(sshdLog).start()
-        awaitTrue { runCatching { Socket("127.0.0.1", port).close() }.isSuccess || !server.isAlive }
-        checkSshServerPrerequisite(
-            server.isAlive,
-            if (server.isAlive) "" else "sshd doesn't run without root here: ${sshdLog.readText().trim()}",
-        )
+        serverPort = ServerSocket(0).use { it.localPort }
+        baseConfig = """
+            ListenAddress 127.0.0.1:$serverPort
+            HostKey $hostKey
+            AuthorizedKeysFile $authorized
+            PidFile none
+            StrictModes no
+            UsePAM no
+            Subsystem sftp $SFTP_SERVER
+        """.trimIndent() + "\n"
+        config = temp.newFile("sshd_config")
+        sshdLog = temp.newFile("sshd.log")
+        launchServer()
 
-        network = Network(port)
+        network = Network(serverPort)
         profile = HostProfile(
             id = "local",
             name = "local",
@@ -109,6 +104,23 @@ class SshRealServerIntegrationTest {
             Dispatchers.IO,
             onDeadSessionDetected = deaths::countDown,
             probeTimeoutMs = 1_000,
+        )
+    }
+
+    /** Starts sshd with [extraConfig] ahead of the base settings, which it overrides, in place of any that runs. */
+    private fun launchServer(extraConfig: String = "") {
+        if (::server.isInitialized) {
+            server.destroy()
+            server.waitFor()
+        }
+        // sshd keeps the first value it reads for a keyword.
+        config.writeText(extraConfig + baseConfig)
+        server = ProcessBuilder(SSHD, "-D", "-e", "-f", config.path)
+            .redirectErrorStream(true).redirectOutput(sshdLog).start()
+        awaitTrue { runCatching { Socket("127.0.0.1", serverPort).close() }.isSuccess || !server.isAlive }
+        checkSshServerPrerequisite(
+            server.isAlive,
+            if (server.isAlive) "" else "sshd doesn't run without root here: ${sshdLog.readText().trim()}",
         )
     }
 
@@ -274,7 +286,7 @@ class SshRealServerIntegrationTest {
     fun connectionLostDuringLogin_isNotARefusal() {
         fun failure(timeoutMs: Int = 15_000): Throwable? {
             val connections = SshConnectionManager(JschDialer(HostKeyVerifier(FakeKnownHosts())), Dispatchers.IO)
-            val options = SshConnectOptions(connectTimeoutMs = timeoutMs)
+            val options = SshConnectOptions(connectTimeoutMs = timeoutMs, loginTimeoutMs = timeoutMs)
             return runCatching { runBlocking { connections.acquire(profile, lookup, FakeInteraction(), options) } }
                 .exceptionOrNull().also { connections.closeAll() }
         }
@@ -296,6 +308,21 @@ class SshRealServerIntegrationTest {
             assertTrue(what, error != null)
             assertFalse("$what: $error", isLoginRefused(checkNotNull(error)))
         }
+    }
+
+    /** Like a push that has to be approved on a phone: the server answers the login after the connect timeout. */
+    @Test(timeout = TIMEOUT_MS)
+    fun slowLoginAnswer_isWaitedForBeyondTheConnectTimeout() {
+        val authorized = File(config.parentFile, "authorized_keys")
+        launchServer(
+            "AuthorizedKeysFile none\n" +
+                "AuthorizedKeysCommand /bin/sh -c \"sleep 2; cat $authorized\"\n" +
+                "AuthorizedKeysCommandUser ${profile.username}\n",
+        )
+        val options = SshConnectOptions(connectTimeoutMs = 1_000, loginTimeoutMs = 10_000)
+        val lease = runBlocking { manager.acquire(profile, lookup, FakeInteraction(), options) }
+        assertTrue(lease.isConnected)
+        lease.close()
     }
 
     /** Else the stored password, which the server has refused, would be sent again without being asked for. */

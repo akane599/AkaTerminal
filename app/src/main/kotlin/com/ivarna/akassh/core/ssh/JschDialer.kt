@@ -32,6 +32,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -205,7 +206,10 @@ internal class JschDialer(private val verifier: HostKeyVerifier) : SshDialer {
         session.setDaemonThread(true)
         // The real target, never the tunnel's 127.0.0.1:<port>.
         session.hostKeyAlias = canonicalHostKeyId(profile.hostname, profile.port)
-        session.hostKeyRepository = TofuHostKeyRepository(verifier, profile.hostname, profile.port, interaction)
+        // JSch reads the login with the connect timeout and sets its own again once logged in.
+        session.hostKeyRepository = TofuHostKeyRepository(verifier, profile.hostname, profile.port, interaction) {
+            sockets.setReadTimeout(options.loginTimeoutMs)
+        }
         // The repository asks the user; JSch then only has to obey.
         session.setConfig("StrictHostKeyChecking", "yes")
         session.setConfig(
@@ -411,6 +415,16 @@ internal class TrackingSocketFactory(
     override fun getInputStream(socket: Socket): InputStream = WatchedInput(socket.getInputStream())
 
     override fun getOutputStream(socket: Socket): OutputStream = WatchedOutput(socket.getOutputStream())
+
+    /** For reads on the current socket from now on. */
+    @Synchronized
+    fun setReadTimeout(timeoutMs: Int) {
+        try {
+            current?.soTimeout = timeoutMs
+        } catch (_: SocketException) {
+            // Closed: the login fails on its next read.
+        }
+    }
 
     /** Closes the socket, which ends any I/O on it, and refuses to open another. */
     @Synchronized

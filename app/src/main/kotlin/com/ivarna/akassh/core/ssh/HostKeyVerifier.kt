@@ -122,12 +122,15 @@ class HostKeyVerifier(
  *
  * Meant for `StrictHostKeyChecking=yes`: asking the user and saving happen inside [check], on the
  * connecting thread, which must not be the main thread.
+ *
+ * @param onAccepted called once, on the connecting thread, when the connection's host key was first accepted.
  */
 internal class TofuHostKeyRepository(
     private val verifier: HostKeyVerifier,
     private val hostname: String,
     private val port: Int,
     private val interaction: SshInteraction,
+    private val onAccepted: () -> Unit = {},
 ) : HostKeyRepository {
 
     private class VerifiedKey(val blob: ByteArray, val hostKey: HostKey?)
@@ -154,6 +157,7 @@ internal class TofuHostKeyRepository(
                 null
             }
             verifiedKey = VerifiedKey(copy, hostKey)
+            onAccepted()
         }
         return when (outcome) {
             TrustOutcome.TRUSTED, TrustOutcome.NEW_ACCEPTED, TrustOutcome.CHANGED_ACCEPTED -> HostKeyRepository.OK
