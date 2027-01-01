@@ -214,6 +214,24 @@ class SshKeyManagerTest {
         assertUsable(record)
     }
 
+    /** A throwaway key whose base64 spells `BEGI`, as about one Ed25519 key in 50,000 does. */
+    @Test
+    fun import_openSshKey_whoseBodySpellsAMarker() {
+        val body = """
+            b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUx
+            OQAAACDopD94HKfWxJvoTCqHeI2mfQg+X1scDf7oFqbuQRBiDAAAAIgSgzRdEoM0XQAAAAtzc2gt
+            ZWQyNTUxOQAAACDopD94HKfWxJvoTCqHeI2mfQg+X1scDf7oFqbuQRBiDAAAAEBzNffZ1yJSQRKJ
+            miKwpe2OYsAH/2XcPcZ5Pim1qeJt3eikP3gcp9bEm+hMKod4jaZ9CD5fWxwN/ugWpu5BEGIMAAAA
+            AAECAwQF
+        """.trimIndent()
+        val pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n$body\n-----END OPENSSH PRIVATE KEY-----\n"
+        assertUsable(imported(pem))
+
+        // JSch takes the type from a marker before the header, so that stays refused.
+        assertTrue(import("-----\nBEGIN RSA\n$pem") is KeyImportResult.InvalidKey)
+        assertTrue(import("$pem-----BEGIN RSA PRIVATE KEY-----\n") is KeyImportResult.InvalidKey)
+    }
+
     @Test
     fun import_rejectsWhatIsNotAPrivateKey() {
         val key = SshKeyManager.generateKey("a", KeyAlgorithm.ED25519)

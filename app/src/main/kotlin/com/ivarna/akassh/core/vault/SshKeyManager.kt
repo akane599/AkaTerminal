@@ -284,12 +284,10 @@ object SshKeyManager {
             // Scan EVERY `BEGI` marker in the full buffer so JSch's IV-skipping branches
             // (`CBC,`, `AES-128-`, `AES-192-`, `AES-256-`) or a second `BEGIN RSA` line can never
             // mask a `BEGIN ENCRYPTED PRIVATE KEY` or `BEGIN OPENSSH PRIVATE KEY` block.
-            var begiCount = 0
             var detectedVendor = PemVendor.NONE
             var idx = 0
             while (idx + 3 < len) {
                 if (matchesAscii(bytes, idx, "BEGI")) {
-                    begiCount++
                     val kindPos = idx + 6
                     if (kindPos < len) {
                         when {
@@ -316,7 +314,6 @@ object SshKeyManager {
 
             // RFC 7468 PKCS#8 encrypted keys and OpenSSH v1 keys must have exactly one BEGIN marker,
             // exact BEGIN/END boundary lines, and NO PEM header lines (no `:` / `CBC,` / `AES-*`).
-            if (begiCount != 1) return UNREADABLE_KEY_ERROR
             val expectedBegin = if (detectedVendor == PemVendor.PKCS8_ENCRYPTED) {
                 "-----BEGIN ENCRYPTED PRIVATE KEY-----"
             } else {
@@ -333,6 +330,11 @@ object SshKeyManager {
             if (beginLineIdx < 0) return UNREADABLE_KEY_ERROR
             val endLineIdx = lines.indexOfFirst { it.trim() == expectedEnd }
             if (endLineIdx <= beginLineIdx) return UNREADABLE_KEY_ERROR
+            // Not in the body: base64 spells `BEGI` by chance, and JSch looks for no marker there.
+            val markerCount = lines.withIndex()
+                .filter { it.index <= beginLineIdx || it.index >= endLineIdx }
+                .sumOf { it.value.split("BEGI").size - 1 }
+            if (markerCount != 1) return UNREADABLE_KEY_ERROR
 
             // Reject any extra BEGIN/END markers or header/cipher directives anywhere in the block.
             val b64Builder = StringBuilder()
