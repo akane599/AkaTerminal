@@ -296,7 +296,8 @@ private val MoshBackgroundMode.explanation: String
         MoshBackgroundMode.ECO ->
             "Sends nothing until you come back, then catches up. A held wakelock keeps the full heartbeat instead."
         MoshBackgroundMode.NAT_KEEPALIVE_60S ->
-            "Fetches output for about 40 seconds of every minute while the phone is awake. Uses more battery than Eco."
+            "Keeps the connection open with one packet a minute while the phone is awake. Shows about one screen " +
+                "update each time and the rest when you come back. Uses more battery than Eco."
         MoshBackgroundMode.ALWAYS_ACTIVE -> "The full heartbeat, which uses the most battery"
     }
 

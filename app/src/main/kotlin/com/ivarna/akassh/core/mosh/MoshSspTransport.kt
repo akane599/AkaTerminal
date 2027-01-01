@@ -38,14 +38,15 @@ enum class MoshPowerState {
 
     /**
      * No timers and no packets, so the radio stays asleep. Nothing is acknowledged either: after 40
-     * seconds without a word from us, mosh-server falls silent too. What arrives until then is still shown.
+     * seconds without a word from us, mosh-server falls silent too. Until then usually only its first diff
+     * is shown: the later ones start from the last acknowledged state again, which is no longer the shown one.
      */
     BACKGROUND_ECO,
 
     /**
      * Like [BACKGROUND_ECO], but with one packet a minute, which also keeps NAT mappings open. mosh-server
-     * takes it as a sign of life and sends again for 40 seconds: output is shown for that part of every
-     * minute, at the cost of far more traffic than in [BACKGROUND_ECO].
+     * takes it as a sign of life and sends again for 40 seconds, which costs far more traffic than
+     * [BACKGROUND_ECO]. As there, usually only the first diff after each packet is shown.
      */
     BACKGROUND_NAT_60S,
 

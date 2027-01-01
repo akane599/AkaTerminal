@@ -8,8 +8,8 @@ enum class MoshBackgroundMode {
     ECO,
 
     /**
-     * One packet a minute, which keeps NAT mappings open and has the server send its output for about 40 s
-     * each time. The timer stands still while the phone sleeps.
+     * One packet a minute, which keeps NAT mappings open. Usually only the first screen update after each one
+     * is shown, and the rest when the app is back. The timer stands still while the phone sleeps.
      */
     NAT_KEEPALIVE_60S,
 

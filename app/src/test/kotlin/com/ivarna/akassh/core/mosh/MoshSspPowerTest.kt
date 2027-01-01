@@ -103,6 +103,37 @@ class MoshSspPowerTest {
         }
     }
 
+    /** Without acknowledgements, mosh-server starts every diff from the last acknowledged state. */
+    @Test(timeout = TIMEOUT_MS)
+    fun eco_showsOnlyTheFirstDiffFromTheAcknowledgedState() {
+        val transport = connected()
+        transport.setPowerState(MoshPowerState.BACKGROUND_ECO)
+        assertNoPacketsSent(steps = 5, stepMs = 1_000L) {
+            sendAndAwaitProcessed(transport) { server.send(2, 3, screen("first")) }
+            sendAndAwaitProcessed(transport) { server.send(2, 4, screen("second")) }
+        }
+        assertTrue(listener.output.endsWith("first"))
+    }
+
+    @Test(timeout = TIMEOUT_MS)
+    fun nat_showsOneDiffAfterEachKeepAlive() {
+        val transport = connected()
+        transport.setPowerState(MoshPowerState.BACKGROUND_NAT_60S)
+        awaitQuiescent(transport)
+        sendAndAwaitProcessed(transport) { server.send(2, 3, screen("first")) }
+        sendAndAwaitProcessed(transport) { server.send(2, 4, screen("[dropped]")) }
+
+        val before = server.received.size
+        advance(60_000L)
+        await { server.received.size == before + 1 }
+        assertEquals(3L, server.received.last().instruction.ackNum)
+        assertNoPacketsSent(steps = 5, stepMs = 10_000L) {
+            sendAndAwaitProcessed(transport) { server.send(3, 5, screen("second")) }
+            sendAndAwaitProcessed(transport) { server.send(3, 6, screen("[dropped]")) }
+        }
+        assertTrue(listener.output.endsWith("firstsecond"))
+    }
+
     @Test(timeout = TIMEOUT_MS)
     fun eco_doesNotAnswerAGapInTheRemoteStates() {
         val transport = connected()
