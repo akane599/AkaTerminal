@@ -148,7 +148,8 @@ public final class TerminalView extends View {
      */
     private String[] mAutoFillHints = new String[0];
 
-    private final boolean mAccessibilityEnabled;
+    /** Asked each time: a screen reader can be turned on while the view exists. */
+    private final AccessibilityManager mAccessibilityManager;
 
     private static final String LOG_TAG = "TerminalView";
 
@@ -313,8 +314,7 @@ public final class TerminalView extends View {
             }
         });
         mScroller = new Scroller(context);
-        AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        mAccessibilityEnabled = am.isEnabled();
+        mAccessibilityManager = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
     }
 
 
@@ -559,7 +559,11 @@ public final class TerminalView extends View {
         notifyTopRowChangedIfNeeded();
 
         invalidate();
-        if (mAccessibilityEnabled) setContentDescription(getText());
+        updateContentDescription();
+    }
+
+    private void updateContentDescription() {
+        if (mAccessibilityManager.isEnabled()) setContentDescription(getText());
     }
 
     /** Jumps the local scrollback viewport back to the live bottom row (mTopRow == 0). */
@@ -714,6 +718,7 @@ public final class TerminalView extends View {
     void doScroll(MotionEvent event, int rowsDown) {
         boolean up = rowsDown < 0;
         int amount = Math.abs(rowsDown);
+        int topRowBefore = mTopRow;
         for (int i = 0; i < amount; i++) {
             if (mEmulator.isMouseTrackingActive()) {
                 sendMouseEventCode(event, up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON, true);
@@ -733,6 +738,7 @@ public final class TerminalView extends View {
                 if (!awakenScrollBars()) invalidate();
             }
         }
+        if (mTopRow != topRowBefore) updateContentDescription();
     }
 
     /** Overriding {@link View#onGenericMotionEvent(MotionEvent)}. */

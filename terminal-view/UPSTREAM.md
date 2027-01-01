@@ -54,6 +54,7 @@ Patches* are not and must be merged by hand when syncing.
 | Mouse | What a mouse gesture does is decided once on its press: a middle click pastes and a right click opens the menu with nothing sent to the program; only a primary-button drag is reported, with every move once and no fling, long-press selection or stray release; a button-less touchpad scroll scrolls | `view-2`, `view-4`, `view-9`, `view-13` (2027-01-01) |
 | Selection | `getCursorX`/`getCursorY` take the cell edge nearest to a handle, also in scrollback | `view-1` (2027-01-01) |
 | Accessibility | The spoken text leaves out hidden (SGR 8) cells | `ARCH-002` |
+| Accessibility | The spoken text follows a screen reader turned on later and a scroll into the history | `view-12` (2027-01-01) |
 
 Tests for these are in `:app` (`TerminalScrollRobolectricTest`, `TerminalSelectLineRobolectricTest`, `TerminalImeRobolectricTest`), as this module has none of its own.
 

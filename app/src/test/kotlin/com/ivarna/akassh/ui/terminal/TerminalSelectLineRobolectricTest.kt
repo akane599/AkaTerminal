@@ -2,6 +2,7 @@ package com.ivarna.akassh.ui.terminal
 
 import android.app.Activity
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityManager
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import java.util.concurrent.TimeUnit
@@ -300,6 +302,27 @@ class TerminalSelectLineRobolectricTest {
 
         val sel = IntArray(4).also(controller::getSelectors)
         assertEquals("selected: ${controller.selectedText}", listOf(3, 3), listOf(sel[2], sel[3]))
+    }
+
+    @Test
+    fun screenReaderTurnedOnLater_hearsTheScreen_alsoAfterScrolling() {
+        val view = createLaidOutView(columns = 20, rows = 5, output = lines("line"))
+        view.onScreenUpdated()
+
+        shadowOf(view.context.getSystemService(AccessibilityManager::class.java)).setEnabled(true)
+        view.onScreenUpdated()
+        assertTrue("spoken: ${view.contentDescription}", view.contentDescription.toString().contains("line-30"))
+
+        val now = SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 0f, 0f, 0)
+        try {
+            TerminalView::class.java.getDeclaredMethod("doScroll", MotionEvent::class.java, Int::class.java)
+                .apply { isAccessible = true }
+                .invoke(view, event, -10)
+        } finally {
+            event.recycle()
+        }
+        assertTrue("spoken: ${view.contentDescription}", view.contentDescription.toString().contains("line-17"))
     }
 
     private fun lines(prefix: String) = (1..30).joinToString("") { "$prefix-$it\r\n" }
