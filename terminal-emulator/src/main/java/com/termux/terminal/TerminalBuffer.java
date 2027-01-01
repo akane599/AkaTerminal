@@ -131,6 +131,9 @@ public final class TerminalBuffer {
             if (x2Index == x1Index && x2 < columns) {
                 // Selected the start of a wide character.
                 x2Index = lineObject.findStartOfColumn(x2 + 1);
+            } else if (x2 < columns && x2 > x1 && lineObject.findStartOfColumn(x2 - 1) == x2Index) {
+                // Ends on the start of a wide character, after other ones.
+                x2Index = lineObject.findStartOfColumn(x2 + 1);
             }
             char[] line = onlyVisible ? visibleChars(lineObject) : lineObject.mText;
             int lastPrintingCharIndex = -1;

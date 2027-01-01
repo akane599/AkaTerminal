@@ -209,6 +209,16 @@ public class TerminalBufferTest {
     }
 
     @Test
+    public void selectionEndingOnTheFirstCellOfAWideCharacter_copiesIt() {
+        TerminalEmulator e = emulator(20, 5);
+        feed(e, "ab\u4e2dcd\r\n\u4e2d\u6587\u5b57");
+        String[] ends = {"a", "ab", "ab\u4e2d", "ab\u4e2d", "ab\u4e2dc", "ab\u4e2dcd"};
+        for (int x2 = 0; x2 < ends.length; x2++) assertEquals(ends[x2], e.getScreen().getVisibleText(0, 0, x2, 0));
+        assertEquals("\u4e2d\u6587", e.getScreen().getVisibleText(0, 1, 2, 1));
+        assertEquals("\u6587\u5b57", e.getScreen().getVisibleText(2, 1, 4, 1));
+    }
+
+    @Test
     public void wideCharacter_givesItsStyleToBothCells() {
         TerminalEmulator e = emulator(10, 3);
         // A narrow character over the first cell leaves the second one as a space.
