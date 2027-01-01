@@ -711,11 +711,7 @@ public final class TerminalEmulator {
                 break;
             case 24: // CAN.
             case 26: // SUB.
-                if (mEscapeState != ESC_NONE) {
-                    // FIXME: What is this??
-                    mEscapeState = ESC_NONE;
-                    emitCodePoint(127);
-                }
+                mEscapeState = ESC_NONE;
                 break;
             case 27: // ESC
                 // Starts an escape sequence unless we're parsing a string
@@ -734,7 +730,7 @@ public final class TerminalEmulator {
                 mContinueSequence = false;
                 switch (mEscapeState) {
                     case ESC_NONE:
-                        if (b >= 32) emitCodePoint(b);
+                        if (b >= 32 && b != 127) emitCodePoint(b);
                         break;
                     case ESC:
                         doEsc(b);
@@ -2587,11 +2583,11 @@ public final class TerminalEmulator {
             case 'a': return '▒'; // Checker board.
             case 'b': return '␉'; // Horizontal tab.
             case 'c': return '␌'; // Form feed.
-            case 'd': return '\r'; // Carriage return.
+            case 'd': return '␍'; // Carriage return.
             case 'e': return '␊'; // Linefeed.
             case 'f': return '°'; // Degree.
             case 'g': return '±'; // Plus-minus.
-            case 'h': return '\n'; // Newline.
+            case 'h': return '␤'; // Newline.
             case 'i': return '␋'; // Vertical tab.
             case 'j': return '┘'; // Lower right corner.
             case 'k': return '┐'; // Upper right corner.

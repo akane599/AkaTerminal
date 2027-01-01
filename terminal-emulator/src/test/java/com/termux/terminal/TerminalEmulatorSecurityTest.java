@@ -1356,6 +1356,16 @@ public class TerminalEmulatorSecurityTest {
     }
 
     @Test
+    public void controlCharacters_areNotStoredInCells() {
+        TerminalEmulator emu = new TerminalEmulator(new RecordingOutput(), 20, 3, 100, new RecordingClient());
+        // The line-drawing set shows CR and NL as symbols; DEL prints nothing, and neither does a cancelled sequence.
+        feed(emu, "ls\u001b(0dh\u001b(B rest\r\nab\u007fc\r\nx\u001b[\u0018y");
+        assertEquals("ls\u240d\u2424 rest", rowText(emu, 0));
+        assertEquals("abc", rowText(emu, 1));
+        assertEquals("xy", rowText(emu, 2));
+    }
+
+    @Test
     public void unassignedCodePoint_keepsItsWidth() {
         // Reserved for ideographs, so wide, but no Unicode version assigns it (like a new emoji on an old phone).
         int codePoint = 0x2FFFD;
