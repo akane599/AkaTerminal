@@ -136,6 +136,14 @@ Its IDs are those of that audit's `vt-parser` lane.
 | `vt-parser-7` | `TerminalEmulator.java` | CPR, DECXCPR and VPA count from the margins in origin mode, and resetting origin mode homes the cursor. |
 | `vt-parser-8` | `TerminalEmulator.java` | Reverse index and insert line drop a pending wrap. |
 
+### Patches of the Audit of 2027-01-01
+
+Its IDs name the audit's lanes and are unrelated to those above.
+
+| Audit ID | File(s) | Summary |
+| --- | --- | --- |
+| `buffer-5` | `TerminalRow.java` | A wide character gives its style to both of its cells. |
+
 ## Re-Syncing with Future Upstream Releases
 
 1. Inspect `git diff v0.118.3 <new-tag> -- terminal-emulator/src/main/java/ terminal-view/src/main/java/` in `termux/termux-app`.

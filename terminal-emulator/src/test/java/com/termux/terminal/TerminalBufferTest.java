@@ -208,6 +208,18 @@ public class TerminalBufferTest {
         assertEquals("\u4e2d", e.getScreen().getSelectedText(0, 0, 0, 0));
     }
 
+    @Test
+    public void wideCharacter_givesItsStyleToBothCells() {
+        TerminalEmulator e = emulator(10, 3);
+        // A narrow character over the first cell leaves the second one as a space.
+        feed(e, "\u001b[41mAB\u001b[m\r\u4e2d\rx");
+        assertEquals(TextStyle.COLOR_INDEX_BACKGROUND, TextStyle.decodeBackColor(e.getScreen().getStyleAt(0, 1)));
+
+        // A selective erase spares a protected wide character.
+        feed(e, "\r\n\u001b[1\"q\u4e2dab\u001b[0\"q\u001b[?2K");
+        assertEquals("\u4e2dab", rows(e, 1, 1));
+    }
+
     /** Wide, combining and surrogate characters, all of them hidden, between two visible words. */
     private static final String HIDDEN = "\u001b[8m;\u4e2de\u0301\ud83d\ude00x\u001b[0m";
 

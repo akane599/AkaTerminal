@@ -213,6 +213,7 @@ public final class TerminalRow {
         }
 
         mStyle[columnToSet] = style;
+        if (newCodePointDisplayWidth == 2) mStyle[columnToSet + 1] = style;
 
         // Fast path when we don't have any chars with width != 1
         if (!mHasNonOneWidthOrSurrogateChars) {
