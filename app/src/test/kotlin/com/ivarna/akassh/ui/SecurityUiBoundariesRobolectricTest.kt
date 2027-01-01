@@ -66,7 +66,9 @@ import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.utils.BatteryPreferences
 import com.ivarna.akassh.core.vault.HostLookup
 import com.ivarna.akassh.core.vault.HostProfile
+import com.ivarna.akassh.core.vault.SoftwareAesGcmVaultCipher
 import com.ivarna.akassh.core.vault.VaultAccessGate
+import com.ivarna.akassh.core.vault.VaultRepository
 import com.ivarna.akassh.core.vault.VaultState
 import com.ivarna.akassh.ui.components.SshPromptHost
 import com.ivarna.akassh.ui.screens.ConfirmOpenLinkDialog
@@ -900,6 +902,28 @@ class SecurityUiBoundariesRobolectricTest {
         }
     }
 
+    @Test
+    fun mainActivity_recreatedWhileLocked_returnsToTheSftpScreenOfASavedHost() {
+        BatteryPreferences.setBiometricLockEnabled(app, false)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
+            val saved = unreachableHost()
+            useSoftwareVaultCipher()
+            runBlocking { AppRuntime.vault.upsertHost(saved) }
+            awaitCondition { AppRuntime.vault.findHost(saved.id) != null }
+            composeRule.onNodeWithContentDescription("Open SFTP on ${saved.displayTitle}").performClick()
+            composeRule.onNodeWithText("${saved.displayTitle} · SFTP").assertIsDisplayed()
+
+            BatteryPreferences.setBiometricLockEnabled(app, true)
+            lockAndUnlockVault(whileLocked = {
+                assertNull("The host holds secrets", AppRuntime.sftpQuickHost.value)
+                scenario.recreate()
+            })
+
+            composeRule.onNodeWithText("${saved.displayTitle} · SFTP").assertIsDisplayed()
+        }
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
     private fun configureOsBiometricCapability(canAuthenticate: Boolean) {
@@ -918,6 +942,16 @@ class SecurityUiBoundariesRobolectricTest {
         awaitCondition { AppRuntime.vault.state.value is VaultState.Unlocked }
         composeRule.onNodeWithText("Vault locked").assertDoesNotExist()
     }
+
+    /** Robolectric has no AndroidKeyStore. */
+    private fun useSoftwareVaultCipher() {
+        VaultRepository::class.java.getDeclaredField("cipher").apply {
+            isAccessible = true
+            set(AppRuntime.vault, SoftwareAesGcmVaultCipher(ByteArray(32)))
+        }
+    }
+
+    private fun unreachableHost(): HostProfile = host("web").copy(hostname = "127.0.0.1", port = 1)
 
     private fun assertRefusedTransferToast() {
         assertEquals("The app was locked. Start the transfer again.", ShadowToast.getTextOfLatestToast())

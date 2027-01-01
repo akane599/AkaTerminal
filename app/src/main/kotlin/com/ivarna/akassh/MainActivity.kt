@@ -286,8 +286,9 @@ private fun AkaSshRoot(
     LaunchedEffect(currentScreen, vaultState is VaultState.Unlocked) {
         if (!shouldRetainSftpHost(currentScreen, vaultState is VaultState.Unlocked)) {
             sftpQuickHost.value = null
-            sftpHostId = null
         }
+        // Only an id, so the SFTP screen of a saved host comes back after a lock.
+        if (currentScreen != AppScreen.SFTP) sftpHostId = null
     }
 
     LaunchedEffect(externalScreen, isCovered, vaultState) {
