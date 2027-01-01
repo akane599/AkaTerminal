@@ -468,6 +468,28 @@ class TerminalScrollRobolectricTest {
         assertEquals(3, sentCount(view, "\u001b[<65;26;17M"))
     }
 
+    @Test
+    fun horizontalWheel_doesNotScroll() {
+        val view = createViewInWindow(lines(60))
+        view.topRow = -20
+
+        wheel(view, 100f, 100f, vertical = 0f, horizontal = 1f)
+
+        assertEquals(-20, view.topRow)
+    }
+
+    @Test
+    fun shiftPageUp_withMouseTracking_isOnePageOfWheelTicks() {
+        val view = createViewInWindow("\u001b[?1000h\u001b[?1006h")
+
+        view.onKeyDown(
+            KeyEvent.KEYCODE_PAGE_UP,
+            KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_UP, 0, KeyEvent.META_SHIFT_ON),
+        )
+
+        assertEquals(24 / 3, sentCount(view, "\u001b[<64;"))
+    }
+
     private fun lines(count: Int) = (1..count).joinToString("") { "line-$it\r\n" }
 
     /** A view of 40 x 24 cells in a resumed activity: only there do flings, focus and the selection toolbar work. */

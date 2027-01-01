@@ -740,8 +740,10 @@ public final class TerminalView extends View {
     public boolean onGenericMotionEvent(MotionEvent event) {
         if (mEmulator != null && event.isFromSource(InputDevice.SOURCE_MOUSE) && event.getAction() == MotionEvent.ACTION_SCROLL) {
             // Handle mouse wheel scrolling.
-            boolean up = event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0.0f;
-            doScroll(event, up ? -3 : 3);
+            float vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            // A tilt wheel turns only AXIS_HSCROLL.
+            if (vertical == 0.0f) return false;
+            doScroll(event, vertical > 0.0f ? -3 : 3);
             return true;
         }
         return false;
@@ -1084,7 +1086,10 @@ public final class TerminalView extends View {
                 if (shiftDown) {
                     long time = SystemClock.uptimeMillis();
                     MotionEvent motionEvent = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, 0, 0, 0);
-                    doScroll(motionEvent, keyCode == KeyEvent.KEYCODE_PAGE_UP ? -mEmulator.mRows : mEmulator.mRows);
+                    // With mouse tracking each step is a wheel tick, which moves the program several rows.
+                    int steps = mEmulator.isMouseTrackingActive()
+                        ? Math.max(1, mEmulator.mRows / MOUSE_WHEEL_ROWS_PER_TICK) : mEmulator.mRows;
+                    doScroll(motionEvent, keyCode == KeyEvent.KEYCODE_PAGE_UP ? -steps : steps);
                     motionEvent.recycle();
                     return true;
                 }
