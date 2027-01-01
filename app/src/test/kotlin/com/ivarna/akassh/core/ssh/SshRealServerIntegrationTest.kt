@@ -341,6 +341,40 @@ class SshRealServerIntegrationTest {
         lease.close()
     }
 
+    /** A command, as Mosh's start, and a second tab, while a server that allows one channel per connection has one. */
+    @Test(timeout = TIMEOUT_MS)
+    fun fullMaxSessions_opensTheNextChannelsOnAConnectionOfTheirOwn() {
+        launchServer("MaxSessions 1\n")
+        val terminal = runBlocking { acquire() }
+        val held = terminal.openChannel("shell").apply { connect(5_000) }
+
+        val result = runBlocking { manager.execCommand(profile, lookup, FakeInteraction(), "echo hi") }
+        assertEquals("hi\n", result.stdout)
+
+        val output = StringBuffer()
+        val secondTab = SshShellTransport(manager, profile, lookup, FakeInteraction())
+        secondTab.start(
+            80, 24,
+            object : TerminalTransport.Listener {
+                override fun onOutput(data: ByteArray, offset: Int, length: Int) {
+                    output.append(String(data, offset, length))
+                }
+
+                override fun onClosed(exitCode: Int, reason: String?) {
+                    output.append("CLOSED $reason")
+                }
+            },
+        )
+        val command = "echo SECOND TAB\n".toByteArray()
+        secondTab.write(command, 0, command.size)
+        awaitTrue { "SECOND TAB" in output || "CLOSED" in output }
+        assertFalse(output.toString(), "CLOSED" in output)
+
+        secondTab.close()
+        held.disconnect()
+        terminal.close()
+    }
+
     /** Else the stored password, which the server has refused, would be sent again without being asked for. */
     @Test(timeout = TIMEOUT_MS)
     fun connectionLostAfterTheStoredPasswordWasRefused_isARefusal() {

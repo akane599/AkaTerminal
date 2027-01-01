@@ -226,36 +226,52 @@ class SshShellTransport internal constructor(
     private fun connect(): ShellChannel {
         val target = connectProfile ?: throw IOException("The connection is closed")
         try {
-            runBlocking {
-                connecting = coroutineContext.job
-                throwIfClosed()
-                // Stored from inside: a cancellation at the last moment would drop a returned lease.
-                lease = connector.acquire(target, lookup, interaction, options)
-            }
-            val opened = openShell(checkNotNull(lease))
-            channel = opened
-            // [close] either saw the channel, or is seen here.
-            throwIfClosed()
-            val size = wantedSize
-            opened.connect(size, options.connectTimeoutMs)
-            if (target.startupCommand.isNotBlank()) {
-                val startupBytes = "${target.startupCommand}\n".encodeToByteArray()
+            var connectOptions = options
+            while (true) {
+                runBlocking {
+                    connecting = coroutineContext.job
+                    throwIfClosed()
+                    // Stored from inside: a cancellation at the last moment would drop a returned lease.
+                    lease = connector.acquire(target, lookup, interaction, connectOptions)
+                }
+                val current = checkNotNull(lease)
                 try {
-                    opened.output.write(startupBytes)
-                    opened.output.flush()
-                } finally {
-                    startupBytes.fill(0)
+                    return startShell(current, target)
+                } catch (e: SshChannelRefusedException) {
+                    if (!isRetryableIsolated(e, current)) throw e
+                    release()
+                    channel = null
+                    lease = null
+                    connectOptions = connectOptions.copy(isolated = true)
                 }
             }
-            synchronized(resizeLock) { appliedSize = size }
-            shell = opened
-            inputDecided.countDown()
-            // The size may have changed while connecting.
-            applySize()
-            return opened
         } finally {
             connectProfile = null
         }
+    }
+
+    private fun startShell(lease: SshSessionLease, target: HostProfile): ShellChannel {
+        val opened = openShell(lease)
+        channel = opened
+        // [close] either saw the channel, or is seen here.
+        throwIfClosed()
+        val size = wantedSize
+        opened.connect(size, options.connectTimeoutMs)
+        if (target.startupCommand.isNotBlank()) {
+            val startupBytes = "${target.startupCommand}\n".encodeToByteArray()
+            try {
+                opened.output.write(startupBytes)
+                opened.output.flush()
+            } finally {
+                startupBytes.fill(0)
+            }
+        }
+        synchronized(resizeLock) { appliedSize = size }
+        shell = opened
+        inputDecided.countDown()
+        // The size may have changed while connecting.
+        applySize()
+        return opened
     }
 
     /** Sends the latest size unless the remote end has it. Network I/O. */
@@ -318,7 +334,7 @@ private class JschShellChannel(private val lease: SshSessionLease) : ShellChanne
         channel.setEnv("LANG", "en_US.UTF-8")
         channel.setInputStream(null)
         channel.setOutputStream(pipe.sink)
-        channel.connect(timeoutMs)
+        channel.connectOrRefused(timeoutMs)
     }
 
     /** The pixel width the server has, whoever sent it. */

@@ -55,6 +55,23 @@ fun resolveJumpChain(target: HostProfile, lookup: HostLookup): List<HostProfile>
     return chain.toList()
 }
 
+/** The server turned a channel down, as it does once its MaxSessions are in use. */
+class SshChannelRefusedException internal constructor(cause: JSchException) : IOException(cause.message, cause)
+
+/** [Channel.connect], telling a refusal by the server from other failures. */
+internal fun Channel.connectOrRefused(timeoutMs: Int) {
+    try {
+        connect(timeoutMs)
+    } catch (e: JSchException) {
+        // For a refused channel, the exit status holds the server's reason.
+        throw if (exitStatus >= 0) SshChannelRefusedException(e) else e
+    }
+}
+
+/** Whether to try a channel that [error] says was refused on [lease] once more, on a connection of its own. */
+internal fun isRetryableIsolated(error: Throwable, lease: SshSessionLease): Boolean =
+    error is SshChannelRefusedException && lease.isShared && lease.isConnected
+
 /** An established SSH connection, as the pool sees it. */
 internal interface SshLink {
     val session: Session
@@ -181,9 +198,12 @@ class SshConnectionManager internal constructor(
         val lease = acquire(profile, lookup, interaction, options)
         try {
             return withContext(ioDispatcher) { exec(lease, command, timeoutMs) }
+        } catch (e: SshChannelRefusedException) {
+            if (!isRetryableIsolated(e, lease)) throw e
         } finally {
             lease.close()
         }
+        return execCommand(profile, lookup, interaction, command, timeoutMs, options.copy(isolated = true))
     }
 
     /** Applies a new keepalive policy to every connection, also to those still being set up. */
@@ -412,7 +432,7 @@ class SshConnectionManager internal constructor(
             channel.setOutputStream(stdout)
             channel.setErrStream(stderr)
             withTimeoutOrNull(timeoutMs) {
-                runInterruptible { channel.connect(timeoutMs.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()) }
+                runInterruptible { channel.connectOrRefused(timeoutMs.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()) }
                 // Closed comes after all output and the exit status.
                 while (!channel.isClosed) delay(EXEC_POLL_MS)
                 true
@@ -504,6 +524,7 @@ class SshConnectionManager internal constructor(
 
         override val resolvedRemoteAddress: String get() = connection.link.remoteAddress
         override val isConnected: Boolean get() = !isReleased.get() && connection.link.isConnected
+        override val isShared: Boolean get() = connection.hop.poolKey != null
 
         override fun setKeepAliveSeconds(seconds: Int) {
             if (!isReleased.get()) synchronized(connection.keepAliveLock) { setKeepAlive(connection, seconds) }

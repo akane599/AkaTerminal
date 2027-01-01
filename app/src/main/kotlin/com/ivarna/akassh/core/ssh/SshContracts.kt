@@ -110,6 +110,9 @@ interface SshSessionLease : Closeable {
 
     val isConnected: Boolean
 
+    /** Others may use the same connection, so a channel its server refused may open on one of its own. */
+    val isShared: Boolean get() = false
+
     /** Adjusts SSH keepalive interval dynamically when app moves between foreground/background. */
     fun setKeepAliveSeconds(seconds: Int)
 
