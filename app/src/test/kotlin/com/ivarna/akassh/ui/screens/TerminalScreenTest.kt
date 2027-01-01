@@ -1,10 +1,17 @@
 package com.ivarna.akassh.ui.screens
 
 import android.content.ClipboardManager
+import android.graphics.Insets
+import android.graphics.Rect
 import android.os.SystemClock
+import android.view.DisplayCutout
 import android.view.MotionEvent
-import androidx.activity.compose.BackHandler
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.test.onNodeWithContentDescription
 import com.ivarna.akassh.core.ssh.host
 import com.ivarna.akassh.core.terminal.SessionConnectionState
 import com.ivarna.akassh.core.utils.TerminalPreferences
@@ -57,6 +64,30 @@ class TerminalScreenTest : TerminalScreenHarness() {
             .apply { isAccessible = true }
             .getInt(terminal.mRenderer)
         assertEquals(TerminalPreferences.FONT_DEFAULT * 3, size)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w800dp-h360dp-land-mdpi")
+    fun landscape_keepsClearOfTheNavigationBarAndTheCutout() {
+        openConnected()
+        val root = compose.activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        val width = root.width
+        val insets = WindowInsets.Builder()
+            .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 48, 0))
+            .setDisplayCutout(DisplayCutout(Insets.of(40, 0, 0, 0), Rect(0, 150, 40, 210), null, null, null))
+            .build()
+        compose.runOnUiThread { root.dispatchApplyWindowInsets(insets) }
+        compose.waitForIdle()
+
+        val left = IntArray(2).also { terminal.getLocationInWindow(it) }[0]
+        assertEquals("terminal", 40 to width - 48, left to left + terminal.width)
+        val paste = compose.onNodeWithContentDescription("Paste").fetchSemanticsNode().boundsInWindow
+        assertTrue("Paste at $paste", paste.right <= width - 48)
+
+        // The Back gesture starts at the edge of the window, not where the terminal begins.
+        val excluded = generateSequence(terminal.parent) { it.parent }.filterIsInstance<View>()
+            .flatMap { it.systemGestureExclusionRects }.single()
+        assertEquals(0 to 60, excluded.left to excluded.right)
     }
 
     /** The strip for the drawer lies over the edge of the terminal and gets the touches there. */

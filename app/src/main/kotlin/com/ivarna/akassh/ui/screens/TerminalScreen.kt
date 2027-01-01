@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -92,11 +93,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -392,6 +396,12 @@ fun TerminalScreen(
                 // Black under the status bar too, the colour TerminalView paints.
                 .background(if (sessions.isEmpty()) MaterialTheme.colorScheme.background else TerminalBackground)
                 .windowInsetsPadding(WindowInsets.statusBars)
+                // In landscape the navigation bar and the cutout are at the sides.
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Horizontal),
+                )
                 // The keyboard resizes the terminal once per show/hide, not on every animation
                 // frame: a burst of sizes makes tmux panes and full-screen programs re-anchor until
                 // they no longer fill the screen. The larger of the animation's start and end
@@ -847,7 +857,17 @@ private fun DrawerEdgeZone(
         modifier = modifier
             .width(EDGE_ZONE_WIDTH)
             .height(EDGE_ZONE_HEIGHT)
-            .systemGestureExclusion()
+            // From the edge of the window, where the Back gesture starts: beside a cutout or a
+            // navigation bar the terminal begins further in.
+            .systemGestureExclusion { zone ->
+                val x = zone.positionInRoot().x
+                Rect(
+                    left = if (rtl) 0f else -x,
+                    top = 0f,
+                    right = if (rtl) zone.findRootCoordinates().size.width - x else zone.size.width.toFloat(),
+                    bottom = zone.size.height.toFloat(),
+                )
+            }
             .pointerInput(drawerState, rtl) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
