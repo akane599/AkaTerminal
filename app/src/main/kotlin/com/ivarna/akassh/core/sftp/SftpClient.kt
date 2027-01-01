@@ -279,7 +279,13 @@ class SftpSession internal constructor(
         val target = if (existing == null) path else channel.realpath(path)
         val staged = existing?.let { createStaged(target) }
         if (existing == null || staged == null) {
-            channel.openWrite(path).use { copy(input, it, totalBytes, onProgress) }
+            val output = channel.openWrite(path)
+            try {
+                output.use { copy(input, it, totalBytes, onProgress) }
+            } catch (e: IOException) {
+                if (existing == null) throw e
+                throw IOException("${e.message ?: e}. $path was overwritten in place and may be incomplete.", e)
+            }
             return@onChannel
         }
         try {

@@ -328,7 +328,7 @@ class SftpTransferManager internal constructor(
                 isUpload = current.isUpload,
                 uploadDir = uploadDir,
                 message = if (current.isUpload) {
-                    "Upload cancelled. A new file may be incomplete on the server."
+                    "Upload cancelled. A new or replaced file may be incomplete on the server."
                 } else {
                     "Download cancelled"
                 },

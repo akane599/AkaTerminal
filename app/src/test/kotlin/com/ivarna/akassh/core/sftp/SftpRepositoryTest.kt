@@ -455,6 +455,20 @@ class SftpRepositoryTest {
     }
 
     @Test
+    fun `an upload that fails while it overwrites a file in place says so`() = runTest {
+        remote.file("/home/akane/a", content(10))
+        remote.canCreate = { false }
+        val input = object : InputStream() {
+            override fun read(): Int = error("Too slow")
+            override fun read(b: ByteArray, off: Int, len: Int): Int = throw IOException("Read failed")
+        }
+
+        val failure = runCatching { open().upload(input, "a") }.exceptionOrNull()
+
+        assertEquals("Read failed. /home/akane/a was overwritten in place and may be incomplete.", failure?.message)
+    }
+
+    @Test
     fun `an upload does not downgrade a 0600 file when chmod is refused`() = runTest {
         remote.file("/home/akane/secret", "old".encodeToByteArray(), mode = 0x180)
         remote.canChmod = { false }

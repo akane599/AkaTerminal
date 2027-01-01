@@ -388,7 +388,7 @@ class SftpTransferManagerTest {
                         hostId = "web",
                         isUpload = true,
                         uploadDir = "/remote",
-                        message = "Upload cancelled. A new file may be incomplete on the server.",
+                        message = "Upload cancelled. A new or replaced file may be incomplete on the server.",
                     ),
                 ),
                 events,
