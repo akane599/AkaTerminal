@@ -1,21 +1,39 @@
 package com.ivarna.akassh.ui.terminal
 
+import android.graphics.Canvas
+import android.graphics.PorterDuff
+import android.graphics.Typeface
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import com.ivarna.akassh.ui.theme.Iro
 import com.ivarna.akassh.ui.theme.TerminalBackground
+import com.ivarna.akassh.AppRuntimeResetRule
 import com.termux.terminal.TerminalColorScheme
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.TerminalTransport
+import com.termux.view.TerminalRenderer
 import com.termux.terminal.TerminalColors
 import com.termux.terminal.TextStyle
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.lang.reflect.Proxy
 
 /**
  * The vendored emulator's default text, background and cursor colours are the app's Compose
  * tokens (the app never loads a colors.properties into it), so the shell can't drift back to an
  * older palette when the theme changes: the risograph Bone/Red outlived the Akane-iro redesign.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class TerminalDefaultColorsTest {
+
+    @get:Rule
+    val runtimeReset = AppRuntimeResetRule()
 
     private fun hex(argb: Int) = "%08x".format(argb)
 
@@ -33,4 +51,35 @@ class TerminalDefaultColorsTest {
 
     @Test
     fun cursor_isAkane() = assertDefault(Iro.Akane, TextStyle.COLOR_INDEX_CURSOR)
+
+    /** Light themes set it with OSC 11 at login; nothing behind the view paints it. */
+    @Test
+    fun backgroundSetByTheProgram_isPainted() {
+        val transport = object : TerminalTransport {
+            override fun start(columns: Int, rows: Int, listener: TerminalTransport.Listener) = Unit
+            override fun write(data: ByteArray, offset: Int, length: Int) = Unit
+            override fun resize(columns: Int, rows: Int) = Unit
+            override fun close() = Unit
+        }
+        val client = Proxy.newProxyInstance(
+            TerminalSessionClient::class.java.classLoader, arrayOf(TerminalSessionClient::class.java),
+        ) { _, _, _ -> null } as TerminalSessionClient
+        val session = TerminalSession(transport, 100, client)
+        try {
+            session.updateSize(20, 4, 0, 0)
+            val osc = "\u001b]11;#ffffff\u0007\u001b]10;#000000\u0007hello".toByteArray()
+            session.emulator.append(osc, osc.size)
+            val painted = mutableListOf<String>()
+            val canvas = object : Canvas() {
+                override fun drawColor(color: Int, mode: PorterDuff.Mode) {
+                    painted += hex(color)
+                }
+            }
+            TerminalRenderer(24, Typeface.MONOSPACE).render(session.emulator, canvas, 0, -1, -1, -1, -1)
+
+            assertEquals(listOf("ffffffff"), painted)
+        } finally {
+            session.finishIfRunning()
+        }
+    }
 }
